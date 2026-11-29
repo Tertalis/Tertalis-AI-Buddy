@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointH.py ; version: 1
+# file: tests/first_party/applications/aiBuddy/test_checkpointH.py ; version: 2
 """Checkpoint H: platform-managed llama.cpp (ER-03 host composition) with model selection.
 
 The actual llama.cpp Pack, execution adapter and ER-01/02 resources run; only
@@ -10,6 +10,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import threading
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -293,3 +295,70 @@ def test_launcher_records_requested_model_without_loading_it(fakeLlama, tmp_path
     assert result == 0
     assert "* B (8192 tokens)" in capsys.readouterr().out
     assert server["processes"] == [], "startup selection should stay lazy"
+
+
+@pytest.mark.parametrize("savedModel,requestedModel,expected", [("A", "B", "B"), ("B", None, "B")])
+def test_launcher_selects_model_before_resuming_saved_inference(
+        makeHarness, fakeLlama, tmp_path, monkeypatch, savedModel, requestedModel, expected):
+    config, server = fakeLlama
+    first = makeHarness([], llama=config, settings={"breakpointsAtStart": True})
+    first.developer("aiBuddy.debug.llm.select@1", {"model": savedModel, "load": False})
+    first.run("Resume this after restarting")
+    applicationId = first.runtime.applicationRun.application.applicationId
+    first.close()
+
+    path = tmp_path / "llama.json5"
+    path.write_text(json.dumps({"llamaCpp": config}), encoding="utf-8")
+    launcher = _launcher()
+    started = threading.Event()
+    adapter = launcher.managedModule.loadAdapter()
+    originalPopen = adapter._impl.subprocess.Popen
+
+    def popen(*args, **kwargs):
+        process = originalPopen(*args, **kwargs)
+        started.set()
+        return process
+
+    originalLoad = launcher.RuntimeHost.loadApplication
+
+    def loadBeforeLauncherContinues(*args, **kwargs):
+        runtime = originalLoad(*args, **kwargs)
+        assert started.wait(5), "saved work should resume before the launcher takes another action"
+        return runtime
+
+    monkeypatch.setattr(adapter._impl.subprocess, "Popen", popen)
+    monkeypatch.setattr(launcher.RuntimeHost, "loadApplication", loadBeforeLauncherContinues)
+    monkeypatch.setattr("builtins.input", lambda: "/quit")
+    arguments = ["--no-ui", "--load", applicationId, "--llama-config", str(path),
+                 "--saves", str(tmp_path / "saves")]
+    if requestedModel is not None:
+        arguments += ["--model", requestedModel]
+    assert launcher.main(arguments) == 0
+    assert _modelOf(server["processes"][0], server) == expected
+
+
+@pytest.mark.parametrize("drained", [False, True])
+def test_shutdown_only_writes_final_save_after_adapter_drain(drained):
+    launcher = _launcher()
+    calls = []
+    diagnostics = []
+
+    def stop(_timeout):
+        calls.append("stop")
+        return SimpleNamespace(complete=True)
+
+    def waitQuiet(_timeout):
+        calls.append("drain")
+        return drained
+
+    def save():
+        calls.append("save")
+        return SimpleNamespace(generation=1)
+
+    driver = SimpleNamespace(executor=SimpleNamespace(stop=stop), busy=False,
+                             cancelRunning=lambda: calls.append("cancel"), waitQuiet=waitQuiet,
+                             close=lambda: calls.append("close"))
+    assert launcher._shutdown(driver, SimpleNamespace(executor=driver.executor, saveApplication=save),
+                              SimpleNamespace(diagnostic=diagnostics.append), managed=False) is drained
+    assert calls == ["cancel", "stop", "drain", "close"] + (["save"] if drained else [])
+    assert any("did not drain" in text for text in diagnostics) is not drained

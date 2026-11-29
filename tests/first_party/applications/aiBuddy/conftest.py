@@ -1,5 +1,10 @@
-# file: tests/first_party/applications/aiBuddy/conftest.py ; version: 7
-"""Shared AI Buddy test harness: RuntimeHost, AI Buddy and a scripted stub provider."""
+# file: tests/first_party/applications/aiBuddy/conftest.py ; version: 8
+"""Shared AI Buddy test harness: RuntimeHost with a ManualClock, AI Buddy and a scripted stub provider.
+
+AI Buddy runs executor-driven: the platform executor runs its step and the
+Jobs the host adapter submits on its own worker. settle() waits until the
+executor has nothing to do now and the adapter has mirrored everything.
+"""
 from __future__ import annotations
 
 import importlib.util
@@ -12,6 +17,7 @@ import pytest
 
 from backend.packs.runtime import ManualActivationPlan, PackResolver
 from backend.runtime import RuntimeHost
+from backend.runtime.clock import ManualClock
 from backend.save import ApplicationStore
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -126,7 +132,8 @@ class Harness:
         self.log = tmp_path / "provider-log.jsonl"
         self.store = ApplicationStore(tmp_path / "saves")
         self.managed = None if llama is None else managedModule.ManagedLlama(llama)
-        self.host = RuntimeHost(applicationStore=self.store,
+        self.manualClock = ManualClock(datetime(2026, 11, 24, 21, 0, 0, tzinfo=timezone(timedelta(hours=1))))
+        self.host = RuntimeHost(applicationStore=self.store, clock=self.manualClock,
                                 packResolver=PackResolver(roots=(stubRoot, APP_ROOT / "pack", *FRONTEND_ROOTS, DRIVER_ROOT)),
                                 **({} if self.managed is None else {"providerComposers": (self.managed.composer,)}))
         self.host.start()
@@ -135,7 +142,6 @@ class Harness:
         if memory is not None:
             aiBuddy["memory"] = memory
         aiBuddy.update(settings or {})
-        self.now = datetime(2026, 11, 24, 21, 0, 0, tzinfo=timezone(timedelta(hours=1)))
         config = {"aiBuddy": aiBuddy,
                   "stubProvider": {"responses": list(responses), "log": str(self.log)}}
         plan = FRONTEND_PLAN if frontend else PLAN
@@ -149,6 +155,7 @@ class Harness:
         else:
             self.runtime = self.host.loadApplication(appPackId="aiBuddy", applicationId=applicationId,
                                                      plan=plan, config=config)
+        self._queueHeld = False
         self.spoken: list[str] = []
         self.diagnostics: list[str] = []
         self.pauses: list[dict] = []
@@ -157,13 +164,15 @@ class Harness:
         events = driverModule.DriverEvents(
             speak=self.spoken.append, diagnostic=self.diagnostics.append,
             paused=self._paused, inferenceFinished=self.finished.append)
-        self.driver = driverModule.BuddyLoop(self.runtime, events=events, clock=self.clock,
-                                               interruptPolicy=interruptPolicy)
+        self.driver = driverModule.BuddyLoop(self.runtime, events=events, interruptPolicy=interruptPolicy,
+                                               start=False)
         self.channel = self.bridge = None
         if frontend:
-            self.channel = self.runtime.invokeCapability("frontend.host.channel@1")
+            # Obtained by AI Buddy's onApplicationRun hook, read from its HostLink.
+            self.channel = self.driver.link.service("channel")
             self.bridge = bridgeModule.FrontendBridge(self.driver, self.channel)
             self.driver.events = self.bridge.wrap(self.driver.events)
+        self.driver.start()
 
     def _paused(self, info: dict) -> None:
         """Records breakpoint pauses: prompt phase in pauses, response phase in outputPauses."""
@@ -177,23 +186,42 @@ class Harness:
             self.driver.continueExecution()
             self.settle()
 
+    @property
+    def now(self) -> datetime:
+        return self.manualClock.now()
+
     def clock(self) -> str:
-        """Test-controlled wall clock; advance() moves it."""
+        """Test-controlled wall clock (the host's ManualClock); advance() moves it."""
         return self.now.isoformat(timespec="seconds")
 
     def advance(self, seconds: float) -> None:
-        self.now += timedelta(seconds=seconds)
+        """Moves the host clock; a step due by then runs (settle to wait for it)."""
+        self.manualClock.advance(seconds)
 
     @property
     def state(self):
         return self.runtime.applicationRun.application.committedState
 
-    def settle(self, limit: int = 20) -> None:
-        """Runs the driver until it reports idle or paused."""
-        for _ in range(limit):
-            if not self.driver.runOnce():
-                return
-        raise AssertionError("driver did not settle")
+    def holdQueue(self) -> None:
+        """Pauses the executor so the next submissions queue up together (as one batch of
+        commands); the next settle resumes it, and the queued Jobs run in order before any step."""
+        if not self._queueHeld:
+            self._queueHeld = True
+            self.runtime.executor.pause()
+
+    def settle(self, timeout: float = 15.0) -> None:
+        """Releases a queue or stepping hold, then waits until the executor has nothing to do
+        now (idle, sleeping before a due time, paused or faulted) and all is mirrored."""
+        if self._queueHeld:
+            self._queueHeld = False
+            self.runtime.executor.resume()
+        self.driver.releaseHold()
+        assert self.driver.waitQuiet(timeout), f"driver did not settle: {self.runtime.executor.snapshot()}"
+
+    def stepInferences(self, count: int = 1) -> None:
+        """Lets the executor run until count inferences are processed, then holds it there.
+        Register before submitting the work that leads to them; the next settle releases it."""
+        self.driver.holdAfterInferences(count)
 
     def providerPrompts(self) -> list[str]:
         if not self.log.exists():
@@ -203,6 +231,7 @@ class Harness:
     def close(self) -> None:
         if not self.closed:
             self.closed = True
+            self.driver.close()
             self.host.stop()
 
     def run(self, *messages: str) -> None:
@@ -221,8 +250,8 @@ class Harness:
         return self.read("aiBuddy.debug.record.describe@1", {"id": workId})
 
     def read(self, capabilityId: str, payload=None):
-        """Reads through a capability directly (tests only; no driver thread running)."""
-        return self.runtime.invokeCapability(capabilityId, payload)
+        """Reads through inspection (waits for a running Job; tests read when settled)."""
+        return self.runtime.invokeInspection(capabilityId, payload)
 
 
 

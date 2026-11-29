@@ -1,8 +1,8 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointG.py ; version: 2
+# file: tests/first_party/applications/aiBuddy/test_checkpointG.py ; version: 3
 """Checkpoint G: browser frontend - the bridge maps Invocations to the loop and loop events to tracks.
 
 HTTP and browser behaviour of frontend.host/frontend.kit are platform-tested;
-here the channel is driven directly and the loop is settled synchronously.
+here the channel is driven directly and the executor is settled before each check.
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def test_messages_from_the_browser_reach_ai_buddy_and_the_conversation_track(mak
     assert track(h, "aibuddy.inference")["last"]["state"] == "completed"
     assert track(h, "aibuddy.status")["buddy"]["experiences"] >= 1
     assert track(h, "aibuddy.loop") == {"busy": False, "quiescent": False, "paused": False, "breakpoints": False,
-                                        "interruptPolicy": "finish"}
+                                        "interruptPolicy": "finish", "phase": "idle"}
 
 
 def test_breakpoints_from_the_browser_carry_pause_ids_and_reject_stale_actions(makeHarness):

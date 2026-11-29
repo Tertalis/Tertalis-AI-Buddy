@@ -1,10 +1,15 @@
-# file: first-party/applications/aiBuddy/run.py ; version: 11
+# file: first-party/applications/aiBuddy/run.py ; version: 13
 """Launcher for AI Buddy: terminal plus browser UI (materialization Checkpoints A-H).
 
-Starts a Tertalis RuntimeHost, creates or loads one AI Buddy Application,
-runs the host-side loop on a background thread, and reads terminal
-input. Plain lines are messages to AI Buddy; lines starting with "/" are
-developer commands (see /help).
+Starts a Tertalis RuntimeHost and creates or loads one AI Buddy Application.
+The platform executor runs AI Buddy (its declared step and submitted Jobs);
+the host adapter (host/buddyLoop.py) submits work and mirrors what happens.
+The launcher reads terminal input: plain lines are messages to AI Buddy;
+lines starting with "/" are developer commands (see /help).
+
+Quit stops the executor first: with the managed server the running step may
+finish (up to 30 s) before it is cancelled; then the final save, then the
+host. An incomplete shutdown is reported and the exit code is 1.
 
 Unless --no-ui is given, the browser UI (frontend.kit + frontend.host) is
 activated too and its launch link is printed. The link carries a private
@@ -39,6 +44,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from backend.packs.runtime import ManualActivationPlan, PackResolver  # noqa: E402
 from backend.runtime import RuntimeHost  # noqa: E402
+from backend.runtime.runtimeHost import RuntimeHostStopIncomplete  # noqa: E402
 from backend.save import ApplicationStore  # noqa: E402
 
 APP_PACK_ID = "aiBuddy"
@@ -173,11 +179,13 @@ def _config(args, managedLlama=None) -> dict:
     if args.max_tokens is not None:
         options["maxTokens"] = args.max_tokens
     aiBuddy = {"providerName": "llama.cpp", "model": None if managedLlama is not None else args.model,
-               "providerOptions": options}
+               "providerOptions": options, "breakpointsAtStart": bool(args.breakAtStart)}
     if args.settings is not None:
         aiBuddy.update(args.settings)
     if args.memory is not None:
         aiBuddy["memory"] = args.memory
+    if managedLlama is not None and args.model is not None:
+        aiBuddy["modelAtStart"] = args.model
     config = {"llamaCpp": llama, "aiBuddy": aiBuddy}
     if args.ui:
         config["frontendHost"] = {"title": "AI Buddy", "port": args.ui_port,
@@ -292,7 +300,7 @@ def main(argv=None) -> int:
             runtime = host.createApplication(appPackId=APP_PACK_ID, plan=plan, config=config)
             print(f"Created AI Buddy instance {runtime.applicationRun.application.applicationId}")
         if managedLlama is not None:
-            selected = runtime.invokeCapability("aiBuddy.debug.llm.describe@1")["selected"]
+            selected = runtime.invokeInspection("aiBuddy.debug.llm.describe@1")["selected"]
             print(f"Inference: managed llama.cpp from {llamaPath.name}; models: {', '.join(managedLlama.models)}; "
                   f"selected: {args.model or selected} (loads on first use). Type /help for commands.")
             if args.interrupt_policy == "cancel":
@@ -301,36 +309,36 @@ def main(argv=None) -> int:
         else:
             print(f"Inference: llama.cpp at {args.llama_url or 'http://127.0.0.1:18761'}. Type /help for commands.")
 
-        personality = runtime.invokeCapability("aiBuddy.debug.personality.describe@1")
+        personality = runtime.invokeInspection("aiBuddy.debug.personality.describe@1")
         console = Console(personality["name"])
+        # Breakpoint mode at start comes from the configuration (aiBuddy.breakpointsAtStart),
+        # so the first step of the run already honours it.
         driver = loopModule.BuddyLoop(runtime, events=loopModule.DriverEvents(
             speak=console.speak, diagnostic=console.diagnostic,
-            paused=console.paused, inferenceFinished=console.finished), interruptPolicy=args.interrupt_policy)
-        if args.breakAtStart:
-            driver.setBreakBeforeInference(True)
-        if managedLlama is not None and args.model:
-            # Recorded now, loaded by the first inference.
-            driver.developerJob("aiBuddy.debug.llm.select@1", {"model": args.model, "load": False})
-
+            paused=console.paused, inferenceFinished=console.finished), interruptPolicy=args.interrupt_policy,
+            start=False)
         stop = threading.Event()
         uiLink = None
         if args.ui:
-            # Before the loop thread starts: these calls use the ApplicationRun lane from this thread.
-            channel = runtime.invokeCapability("frontend.host.channel@1")
+            # Obtained (and the browser sources sealed) by AI Buddy's onApplicationRun hook.
+            channel = driver.link.service("channel")
             bridge = bridgeModule.FrontendBridge(driver, channel)
             driver.events = bridge.wrap(driver.events)
-            uiLink = runtime.invokeCapability("frontend.host.connection@1")["url"]
+            uiLink = driver.link.service("connection")["url"]
             threading.Thread(target=bridge.run, args=(stop,), name="aiBuddyFrontend", daemon=True).start()
+        driver.start()
+        if args.ui:
             print(f"Browser UI: {uiLink}\n  (private link with an access token; do not share it)")
             if args.openBrowser:
                 webbrowser.open(uiLink)
-        worker = threading.Thread(target=driver.run, args=(stop,), name="aiBuddyLoop", daemon=True)
-        worker.start()
 
         def intervene(capabilityId, payload):
             future = driver.developerJob(capabilityId, payload)
             if driver.quiescent:
                 console.diagnostic("the application is quiescent; this runs after /unquiesce")
+                return
+            if driver.executor.phase in ("faulted", "paused"):
+                console.diagnostic(f"AI Buddy's executor is {driver.executor.phase}; this runs after /continue")
                 return
             try:
                 console.showRecord(future.result())
@@ -594,23 +602,59 @@ def main(argv=None) -> int:
             pass
         finally:
             stop.set()
-            if managedLlama is None or not driver.busy:
-                driver.interrupt()
-            else:
-                # Cancelling mid-answer can leave the managed server unusable (known limitation):
-                # let the running step finish first, then cancel only if it takes too long.
-                console.diagnostic("waiting up to 30s for the current step to finish...")
-                worker.join(timeout=30)
-                driver.interrupt()
-            worker.join(timeout=30)
-            if worker.is_alive():
-                console.diagnostic("loop did not stop within 30s; exiting without final save")
-            else:
-                bundle = runtime.saveApplication()
-                console.diagnostic(f"saved generation {bundle.generation}")
-    finally:
-        host.stop()
-    return 0
+            clean = _shutdown(driver, runtime, console, managed=managedLlama is not None)
+    except BaseException:
+        _stopHost(host)
+        raise
+    return 0 if _stopHost(host) and clean else 1
+
+
+STOP_SECONDS = 30.0
+
+
+def _shutdown(driver, runtime, console, *, managed: bool) -> bool:
+    """Stops the executor, then saves. Returns False (after saying why) when incomplete.
+
+    External server: the running step is cancelled at once. Managed server:
+    cancelling mid-answer can leave it unusable (known limitation), so the
+    running step may finish first and is cancelled only after STOP_SECONDS.
+    """
+    executor = runtime.executor
+    if managed and driver.busy:
+        console.diagnostic(f"waiting up to {STOP_SECONDS:.0f}s for the current step to finish...")
+        outcome = executor.stop(STOP_SECONDS)
+        if not outcome.complete:
+            driver.cancelRunning()
+            outcome = executor.stop(STOP_SECONDS)
+    else:
+        driver.cancelRunning()
+        outcome = executor.stop(STOP_SECONDS)
+    drained = driver.waitQuiet(STOP_SECONDS)
+    driver.close()
+    if not outcome.complete:
+        console.diagnostic(f"AI Buddy did not stop within {STOP_SECONDS:.0f}s ({outcome.reason}; running Job "
+                           f"{outcome.runningJobId}); exiting without final save")
+        return False
+    if not drained:
+        console.diagnostic("AI Buddy's host adapter did not drain pending work; exiting without final save")
+        return False
+    try:
+        bundle = runtime.saveApplication()
+    except Exception as error:  # noqa: BLE001 - reported; the previous generation stays.
+        console.diagnostic(f"final save failed: {type(error).__name__}: {error}")
+        return False
+    console.diagnostic(f"saved generation {bundle.generation}")
+    return True
+
+
+def _stopHost(host) -> bool:
+    """Stops the host; reports an incomplete stop instead of exiting silently."""
+    try:
+        host.stop(timeout=STOP_SECONDS)
+    except RuntimeHostStopIncomplete as error:
+        print(f"  [diag] shutdown incomplete: {error}", flush=True)
+        return False
+    return True
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
   "packId": "aiBuddy",
   "kind": "appPack",
   "version": "0.1.0",
+  "application": {"step": "aiBuddy.step@1"},
   "codeEntries": [
     {"id": "buddy", "source": "codeEntry.py"},
     {"id": "ui", "source": "ui/main.mjs", "format": "js-module-source@1"},

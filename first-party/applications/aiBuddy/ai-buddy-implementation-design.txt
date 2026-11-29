@@ -1,5 +1,5 @@
 AI BUDDY - IMPLEMENTATION DESIGN
-Version 1.2 | 2026-11-27
+Version 1.3 | 2026-11-29
 
 Companion to the AI Buddy conceptual design, initial materialization
 requirements and handoff. This document records how the initial
@@ -17,14 +17,12 @@ gaps, workflow state and defects are tracked in the coordination records.
        library CodeEntry loader yet. The browser UI is a js-module-source@1
        main CodeEntry (ui/main.mjs) with library entries for its modules
        (17).
-01.02. Host loop (host/buddyLoop.py, formerly host/driver.py, renamed to
-       avoid confusion with LLM drivers): sequences capabilities as Tertalis
-       Jobs, holds debugger state and delivers committed speech. It carries
-       no AI Buddy semantics. It exists in host code because Tertalis has no
-       long-lived application scheduler: lifecycle hook Contexts end when
-       the hook returns. Exactly one thread calls the ApplicationRuntime;
-       other threads only enqueue commands or request cancellation of the
-       running Job.
+01.02. Host adapter (host/buddyLoop.py): since application execution
+       (20) the platform executor runs AI Buddy. The adapter submits Jobs,
+       reads through inspection, mirrors what happened into events and
+       delivers committed speech. It carries no AI Buddy semantics and runs
+       no Job itself. (Before 20 this was a host loop that sequenced the
+       capabilities as Jobs on one thread.)
 01.03. Launcher (run.py, run.bat): RuntimeHost with the llama.cpp driver
        Pack, managed (19) or external, the AI Buddy AppPack and, unless --no-ui, the
        frontend.kit and frontend.host Packs; terminal input, developer
@@ -57,10 +55,11 @@ gaps, workflow state and defects are tracked in the coordination records.
 
 03. INFERENCE CYCLE
 
-03.01. Three Jobs per inference: prepare (select work, build a fresh
-       prompt, record a "prepared" inference), execute (call the model,
-       commit the raw output as "generated") and process (act on the
-       output). Nothing in an output is acted on before processing.
+03.01. Three phases per inference, each one step Job (20.02): prepare
+       (select work, build a fresh prompt, record a "prepared" inference),
+       execute (call the model, commit the raw output as "generated") and
+       process (act on the output). Nothing in an output is acted on before
+       processing.
 03.02. Breakpoint mode pauses at two committed boundaries: before execute
        (prompt can be shown and replaced) and before process (response can
        be shown and replaced). Replacements are recorded interventions; the
@@ -69,14 +68,18 @@ gaps, workflow state and defects are tracked in the coordination records.
        pause or restart; a generated one is processed without asking the
        model again.
 03.04. Provider failures are recorded as a failed inference and failed
-       thing to do; the loop continues. A Job that does not succeed pauses
-       the loop so it cannot hot-loop. Every capability is registered
+       thing to do; AI Buddy continues. A step Job that does not succeed
+       faults the executor, which pauses until /continue, so it cannot
+       hot-loop; a failed submitted Job does not. Every capability is registered
        through a guard that aborts transactions it opened if it raises, so
        a rejected request fails its own Job cleanly.
-03.05. Cancellation applies only to execution. A developer interrupt leaves
-       the inference prepared and pauses. Under the "cancel" input policy
-       (08.08) the partial output, collected in a caller-owned list that
-       survives the cancelled Job, is recorded by a separate Job.
+03.05. Cancellation applies only to execution: the host cancels the step
+       Job that is streaming. A developer interrupt first submits a hold
+       (pause before the still prepared inference), so the step does not
+       start it again. Under the "cancel" input policy (08.08) the partial
+       output, streamed to the HostLink and surviving the cancelled Job, is
+       recorded by aiBuddy.cycle.recordInterrupted@1, submitted before the
+       message.
 03.06. Speech is delivered only from the committed outbox, after the
        producing Job commits, and acknowledged afterwards. Speech delivered
        just before a crash may be delivered again after restore.
@@ -195,7 +198,7 @@ gaps, workflow state and defects are tracked in the coordination records.
        undertaking is escalated to Important (a periodic requirement making
        the game more important over time); passive activities are never
        escalated.
-08.08. Input during a running inference follows the loop's policy:
+08.08. Input during a running inference follows the interrupt policy:
        "finish" (default) lets it complete; "cancel" stops it and keeps its
        partial output as an incomplete step that is shown but never acted
        on, then rebuilds the prompt.
@@ -235,11 +238,11 @@ gaps, workflow state and defects are tracked in the coordination records.
        records when the scheduler last ran; the next active prompt states
        them. Passive prompts never consume notices. Activation does not
        recount passive work.
-10.04. Quiescence is loop-controlled until the platform offers it: it
+10.04. Quiescence is host-controlled until the platform offers it (G6): it
        first deactivates AI Buddy (active and quiescent is invalid), then
-       runs no Jobs; commands that would run Jobs are deferred in order;
+       pauses the executor; submissions wait in the executor, in order;
        ending quiescence reactivates AI Buddy only if quiescence
-       deactivated it.
+       deactivated it, then resumes the executor.
 
 11. RULES
 
@@ -294,10 +297,11 @@ gaps, workflow state and defects are tracked in the coordination records.
        output replacement, work changes, rule revisions, injected memories,
        lifecycle changes) and are distinguishable from AI Buddy's own
        actions in records and prompts.
-13.03. The loop stamps developer requests with its clock: orchestration
-       supplies time.
-13.04. Capabilities: aiBuddy.input.receive@1; aiBuddy.cycle.prepare@1,
-       execute@1, process@1, recordInterrupted@1; aiBuddy.outbox.pending@1,
+13.03. Time comes from the invocation Context's clock (the host's Clock;
+       a ManualClock in tests); a payload "now" is still accepted.
+13.04. Capabilities: aiBuddy.step@1 (declared step); aiBuddy.input.receive@1;
+       aiBuddy.cycle.recordInterrupted@1; aiBuddy.debug.breakpoint@1,
+       debugger.describe@1; aiBuddy.host.link@1; aiBuddy.outbox.pending@1,
        acknowledge@1; aiBuddy.game.minesweeper.state@1; developer:
        aiBuddy.debug.prompt.replace@1, output.replace@1, record.describe@1,
        status@1, schedule@1, personality.describe@1, memory.search@1,
@@ -348,13 +352,14 @@ Platform design: Tertalis design/working/browser-frontend-checkpoint-01.txt.
        Invocations; it holds no AI Buddy state. The terminal keeps working,
        and opening or closing tabs never changes AI Buddy behaviour.
 17.02. host/frontendBridge.py is the only module that knows the channel.
-       It wraps the loop's events (speech, received input, diagnostics,
-       pauses, finished inferences) into tracks and maps Invocations to the
-       loop's thread-safe requests, resolving each when the loop applies it.
-       It runs on its own thread and never calls the runtime; reads and
-       interventions complete at the loop's next safe boundary.
-17.03. Tracks: aibuddy.loop (flags, published at once), aibuddy.status and
-       aibuddy.game (refreshed through the loop when something changed),
+       It wraps the adapter's events (speech, received input, diagnostics,
+       pauses, finished inferences) into tracks and maps Invocations to
+       adapter requests: submitted Jobs and inspection reads, resolving each
+       when it completed. It runs on its own thread and never calls the
+       runtime. The channel comes from the onApplicationRun hook (20.05).
+17.03. Tracks: aibuddy.loop (flags from the executor snapshot and the
+       debugger state, with the executor phase, published at once), aibuddy.status and
+       aibuddy.game (re-read through inspection when something changed),
        aibuddy.breakpoint, aibuddy.inference (live partial output, last
        finished summary), aibuddy.inferences (summaries of the last 200
        finished inferences), aibuddy.conversation and aibuddy.diagnostics
@@ -370,8 +375,8 @@ Platform design: Tertalis design/working/browser-frontend-checkpoint-01.txt.
        they have not seen.
 17.06. A pause whose inference is no longer prepared (prompt phase) or
        generated (output phase), e.g. after a developer abandoned the
-       undertaking, is cleared with a diagnostic instead of executing and
-       stopping the loop. This applies to the terminal too.
+       undertaking, is cleared with a diagnostic by continue instead of
+       executing and faulting. This applies to the terminal too.
 17.07. The UI is plain ES modules with DOM text only (no HTML strings),
        styles as a constructed stylesheet, and every module declared in the
        manifest because the frontend host serves only declared sources.
@@ -431,3 +436,70 @@ Platform design: Tertalis design/working/browser-frontend-checkpoint-01.txt.
        an AI Buddy restart and a manual end of llama-server. Mitigations:
        finish interrupt policy by default, /interrupt! and a confirmation for
        Stop while managed, quitting waits up to 30 s for the current step.
+
+20. APPLICATION EXECUTION (Tertalis application-execution step 6)
+
+Platform design: Tertalis design/working/application-execution-implementation-plan-01.txt
+(section 5), on the adopted platform SHA named in the repository README.
+20.01. The manifest declares "application": {"step": "aiBuddy.step@1"}; the
+       platform ApplicationExecutor runs the step and every submitted Job
+       on its own worker. The public invokeCapability is refused on this
+       run; the host submits Jobs and reads through invokeInspection.
+20.02. The step runs one phase per call, calling the phase functions
+       directly in its own Job: a continued pause's phase, else process a
+       generated inference (unless the output breakpoint holds it), else
+       execute a prepared one (unless the prompt breakpoint holds it), else
+       prepare. It returns "now" after progress, "idle" at a breakpoint,
+       while held (/pause) or with nothing eligible and nothing due, and
+       "at" the next due time: notBefore of open, not suspended work
+       (delayed tasks, intentions, periodic checks) and expiry of unstarted
+       work. A check that changes nothing writes nothing, not even
+       lastSeenAt.
+20.03. Debugger state (aibuddy/debug: breakpoints, held, pause, pause
+       sequence) carries the applicationRunId it belongs to. It is saved
+       like other state, but a new run ignores and replaces it: breakpoints
+       as aiBuddy.breakpointsAtStart says (the launcher's --break), nothing
+       held or paused. Pause ids contain the run id. Breakpoint actions
+       (mode, pause, continue, replace-prompt, replace-output, hold) are
+       aiBuddy.debug.breakpoint@1 Jobs with the pauseId conflict rule.
+20.04. HostLink: an in-memory, run-scoped object of the loaded CodeEntry
+       (never saved), read once through aiBuddy.host.link@1. Every
+       non-inspection AI Buddy invocation publishes a batch (Job id,
+       capability, outcome, events, the step's directive) when it ends. The
+       batch describes work not yet published, so the adapter acts on it
+       only after the Job's outcome is known: done callbacks for its own
+       Jobs, the executor snapshot (last fault, unsafe) for steps. Batches
+       carry what the host shows (prepared, executed, processed with the
+       record and pending outbox, pauses), so the adapter never needs an
+       inspection while the next step streams. The running inference
+       streams its partial output to the HostLink.
+20.05. The onApplicationRun hook calls frontend.host.channel@1 (which seals
+       the served browser sources) and connection@1 when frontend.host is
+       active, stores them in the HostLink and seals it; the launcher reads
+       them from there. Nothing mutating goes through inspection.
+       Before obtaining these services, the hook applies aiBuddy.modelAtStart
+       (the managed launcher's --model override), with load=false. This is
+       before executor activation, so resumed work uses the requested model.
+       Without an override the stored selection is retained.
+20.06. Delivery: the step never marks delivered. The adapter speaks pending
+       entries above the highest id it delivered, then submits
+       aiBuddy.outbox.acknowledge@1; one acknowledgement is in flight at a
+       time. After a restart unacknowledged entries are delivered again
+       (at-least-once).
+20.07. Quit: the executor is stopped first (external server: the running
+       step is cancelled; managed: it may finish for up to 30 s, then it is
+       cancelled), then the final save, then RuntimeHost.stop. An
+       incomplete stop is reported and the launcher exits with 1.
+20.08. Known platform gaps, recorded for the platform: (a) hosts are not
+       notified when the executor publishes a step's outcome or changes
+       phase; the adapter re-reads the snapshot every 2 ms during the short
+       publication window and waitQuiet re-checks the same way. (b) An
+       inspection waits for the run lane, so it waits for a running
+       inference; the adapter reads on a reader thread and batches carry
+       what it shows. (c) Saves also wait for the lane, so a save after a
+       step can land after the next step's inference; durability of a step
+       is then as of that later save. Automatic and requested saves use a
+       separate serial worker, so waiting for the lane never blocks event
+       mirroring. Requests during a save coalesce into one follow-up save.
+       Save completions and errors return to the mirror; waitQuiet includes
+       pending saves so normal shutdown drains them before the final save.

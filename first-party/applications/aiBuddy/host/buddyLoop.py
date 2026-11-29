@@ -1,37 +1,55 @@
-# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 11
-"""Host-side AI Buddy loop (formerly host/driver.py; renamed to avoid confusion with LLM drivers).
+# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 13
+"""Host adapter for an executor-driven AI Buddy run (application-execution step 6).
 
-Tertalis currently has no long-lived application scheduler: lifecycle hook
-Contexts end when the hook returns, and Jobs are run by a caller. This
-loop is the application-owned caller. It keeps no AI Buddy semantics of
-its own: every decision and state change happens inside AppPack
-capabilities executed as Jobs, so state is transactional and persisted.
+The platform ApplicationExecutor runs AI Buddy: its declared step
+(aiBuddy.step@1) and the Jobs this adapter submits. The adapter keeps no AI
+Buddy semantics and never runs a Job itself. It
 
-Threading: exactly one thread (the one calling runOnce/run) touches the
-ApplicationRuntime. Other threads (a terminal, tests) only enqueue commands
-or request cancellation of the current Job, which Job supports from any
-thread.
+- submits user input, developer interventions, breakpoint actions and
+  delivery acknowledgements as Jobs (executor.submit);
+- reads through invokeInspection, on a reader thread, so a caller is never
+  blocked by a running inference (an inspection waits for the run lane);
+- mirrors what happened into DriverEvents: each AI Buddy invocation
+  publishes a batch to the run's HostLink, and the adapter acts on it once
+  the Job's terminal outcome is known (done callbacks for its own Jobs; the
+  executor snapshot for steps);
+- delivers deliberate communication on its own mirror thread, then submits
+  aiBuddy.outbox.acknowledge@1. One acknowledgement is in flight at a time
+  and nothing at or below the highest id already delivered is delivered
+  again; after a restart unacknowledged entries are delivered again
+  (at-least-once);
+- interrupts by cancelling the step Job that is streaming an inference;
+- stands in executor pause for application quiescence (until G6).
+
+Threads: done callbacks and HostLink listeners run on the executor worker
+and only take note (and, for quiescence and stepping, request an executor
+pause, which never blocks). DriverEvents callbacks run on the mirror thread.
+Saves run serially on a separate worker, with repeated requests coalesced;
+waiting for the run lane must not hold up mirroring or delivery.
+
+Known platform gap: the executor publishes a step's outcome without telling
+hosts. After a step's batch the mirror re-reads the snapshot until the step
+is no longer current (a window of microseconds, re-checked every
+PUBLICATION_RECHECK seconds); waitQuiet re-checks the same way.
 """
 from __future__ import annotations
 
 import queue
 import threading
-from concurrent.futures import Future
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime
 
-from backend.orchestration import Job, JobState
+from backend.orchestration import JobState
 
-__all__ = ["BuddyLoop", "DriverEvents", "StaleBreakpoint"]
+__all__ = ["BuddyLoop", "DriverEvents", "STEP_CAPABILITY"]
 
-
-class StaleBreakpoint(RuntimeError):
-    """A breakpoint action named a pause that is no longer current."""
-
-
-def _localNow() -> str:
-    """Returns local wall-clock time as an ISO-8601 string."""
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+STEP_CAPABILITY = "aiBuddy.step@1"
+PUBLICATION_RECHECK = 0.002
+PUBLICATION_LIMIT = 10.0
+_QUIET_PHASES = ("idle", "sleeping")
+_STOPPED_PHASES = ("paused", "faulted", "stopping", "stopped", "unsafe")
 
 
 @dataclass
@@ -47,451 +65,483 @@ class DriverEvents:
     pauseChanged: callable = lambda inference: None
 
 
-@dataclass
-class _DebugState:
-    breakBeforeInference: bool = False
-    paused: bool = False
-    pausedInference: dict | None = None
-    continueRequested: bool = False
-    pauseSequence: int = 0
+class _DebugView:
+    """Debugger flags as the host sees them (mirrored from AI Buddy's run-scoped state)."""
+
+    def __init__(self, loop: "BuddyLoop") -> None:
+        self._loop = loop
+        self.breakBeforeInference = False
+        self.held = False
+        self.pausedInference: dict | None = None
+
+    @property
+    def paused(self) -> bool:
+        """Held by the developer, or the executor stopped on a step fault."""
+        return self.held or self._loop.executor.phase == "faulted"
+
+
+def _outboxNumber(identifier: str) -> int:
+    return int(identifier[1:])
 
 
 class BuddyLoop:
-    """Runs AI Buddy capabilities as Jobs and exposes debugger controls.
+    """Host adapter: submissions, inspection reads and event mirroring for one AI Buddy run.
 
     Breakpoint actions may name the pause they were made against (pauseId,
     from pausedSnapshot or the paused event). A stale one completes its
-    Future with StaleBreakpoint instead of acting on a different pause.
+    Future with AI Buddy's StaleBreakpoint instead of acting on another pause.
     """
 
     INTERRUPT_POLICIES = ("finish", "cancel")
 
-    def __init__(self, runtime, *, events: DriverEvents | None = None, clock=_localNow,
-                 saveAfterChanges: bool = True, interruptPolicy: str = "finish") -> None:
+    def __init__(self, runtime, *, events: DriverEvents | None = None, saveAfterChanges: bool = True,
+                 interruptPolicy: str = "finish", start: bool = True) -> None:
         """interruptPolicy decides what new user input does to a running inference:
         "finish" lets it complete before the input is processed; "cancel" stops it,
         records its partial output as an interrupted step and rebuilds the prompt.
+
+        With start=False mirroring begins at start(), so events can be wired
+        first (the frontend bridge wraps them); nothing is lost meanwhile.
         """
         if interruptPolicy not in self.INTERRUPT_POLICIES:
             raise ValueError(f"interruptPolicy must be one of {self.INTERRUPT_POLICIES}.")
-        self.interruptPolicy = interruptPolicy
-        self._inputInterruptPending = False
-        self.quiescent = False
-        self._deferred: list = []
+        executor = runtime.executor
+        if executor is None or executor.stepCapabilityId != STEP_CAPABILITY:
+            raise RuntimeError("AI Buddy must run executor-driven (aiBuddy.step@1).")
         self.runtime = runtime
+        self.executor = executor
+        self.interruptPolicy = interruptPolicy
         self.events = events or DriverEvents()
-        self.clock = clock
         self.saveAfterChanges = saveAfterChanges
-        self.debug = _DebugState()
-        self._commands: queue.Queue = queue.Queue()
-        self._wake = threading.Event()
-        self._currentJob: Job | None = None
-        self._currentJobIsInference = False
-        self._currentPartial: list[str] | None = None
-        self._jobLock = threading.Lock()
-        self.lastPartialOutput: str = ""
+        self.debug = _DebugView(self)
+        self.quiescent = False
+        self.lastPartialOutput = ""
+        self.link = runtime.invokeInspection("aiBuddy.host.link@1")
+        self._cond = threading.Condition()
+        self._busy = 0                      # notifications and reads not yet handled
+        self._jobs = 0                      # own Jobs not yet terminal (then their done note counts)
+        self._notes: queue.SimpleQueue = queue.SimpleQueue()
+        self._jobBatches: dict[str, dict] = {}
+        self._handledFault: str | None = None
+        self._deliveredThrough = 0
+        self._ackedThrough = 0
+        self._ackInFlight = False
+        self._holdAfterInferences = 0
+        self._steppingHeld = False
+        self._closed = False
+        self._reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aiBuddyRead")
+        self._saver = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aiBuddySave")
+        self._saveRunning = False
+        self._saveRequested = False
+        self._thread = threading.Thread(target=self._mirror, name="aiBuddyMirror", daemon=True)
+        self._take(("start",))
+        for batch in self.link.attach(self._onBatch):
+            self._take(("batch", batch))
+        if start:
+            self.start()
 
-    # -- thread-safe requests -------------------------------------------------
+    def start(self) -> None:
+        """Starts the mirror thread (once)."""
+        if not self._thread.is_alive() and not self._closed:
+            self._thread.start()
+
+    # -- requests (any thread) ---------------------------------------------------
 
     def submitInput(self, text: str) -> None:
-        """Queues one user message; its receipt time is taken now.
+        """Submits one user message; its receipt time is taken now.
 
-        Under the "cancel" policy a running inference is cancelled so the
-        message can be incorporated promptly.
+        Under the "cancel" policy a streaming inference is cancelled first; its
+        partial output is recorded as an interrupted step before the message.
         """
-        self._commands.put(("input", text, self.clock()))
+        receivedAt = self._now()
         if self.interruptPolicy == "cancel":
-            with self._jobLock:
-                job = self._currentJob if self._currentJobIsInference else None
-                if job is not None:
-                    self._inputInterruptPending = True
-            if job is not None:
-                job.requestCancellation()
-        self._wake.set()
+            self._interrupt(byInput=True)
+        self._submit("input", "aiBuddy.input.receive@1", {"text": text, "receivedAt": receivedAt},
+                     context={"text": text, "receivedAt": receivedAt})
 
-    def setBreakBeforeInference(self, enabled: bool) -> None:
-        """Enables or disables breakpoint mode.
-
-        In breakpoint mode every inference pauses twice: before it starts
-        (phase "prompt": the prompt can be shown and replaced) and after the
-        model has answered but before anything is acted on (phase "output":
-        the raw output can be shown and replaced). continueExecution goes on.
-        """
-        self._commands.put(("break", bool(enabled)))
-        self._wake.set()
+    def setBreakBeforeInference(self, enabled: bool) -> Future:
+        """Breakpoint mode: pause before each inference (phase "prompt") and after
+        the model answered, before anything is acted on (phase "output")."""
+        return self._breakpoint({"action": "mode", "enabled": bool(enabled)})
 
     def replacePrompt(self, prompt: str, *, pauseId: str | None = None) -> Future:
         """Developer edit of the prompt of the inference paused at the breakpoint."""
-        return self._request("replace-prompt", prompt, pauseId)
+        return self._breakpoint({"action": "replace-prompt", "text": prompt, "pauseId": pauseId})
 
     def replaceOutput(self, rawOutput: str, *, pauseId: str | None = None) -> Future:
         """Developer edit of the raw output of the inference paused after generation."""
-        return self._request("replace-output", rawOutput, pauseId)
+        return self._breakpoint({"action": "replace-output", "text": rawOutput, "pauseId": pauseId})
 
     def continueExecution(self, *, pauseId: str | None = None) -> Future:
-        """Continues from the breakpoint or a global pause."""
-        return self._request("continue", None, pauseId)
+        """Continues from a breakpoint, a developer pause or a step fault."""
+        future = self._breakpoint({"action": "continue", "pauseId": pauseId})
+        if self.executor.phase == "faulted" and not self.quiescent:
+            self.executor.resume()
+        return future
 
-    def _request(self, kind: str, value, pauseId: str | None) -> Future:
-        """Queues a breakpoint command; its Future completes when it is applied or rejected."""
+    def pause(self) -> Future:
+        """Holds AI Buddy: no new step work after the current one; interventions still run."""
+        return self._breakpoint({"action": "pause"})
+
+    def _breakpoint(self, payload: dict) -> Future:
+        payload = {key: value for key, value in payload.items() if value is not None}
         future: Future = Future()
-        self._commands.put((kind, value, pauseId, future))
-        self._wake.set()
+        self._submit("breakpoint", "aiBuddy.debug.breakpoint@1", payload, future=future)
         return future
 
     @property
     def pausedSnapshot(self) -> dict | None:
-        """Copy of the current breakpoint pause (with its pauseId), or None. Safe from any thread."""
+        """Copy of the current breakpoint pause (with its pauseId), or None."""
         paused = self.debug.pausedInference
         return None if paused is None else dict(paused)
 
-    def pause(self) -> None:
-        """Stops starting new work at the next boundary."""
-        self._commands.put(("pause",))
-        self._wake.set()
+    def interrupt(self) -> bool:
+        """Cancels the step that is streaming an inference; the inference stays prepared and
+        AI Buddy pauses before it. Bookkeeping Jobs are never cancelled."""
+        return self._interrupt(byInput=False)
+
+    def cancelRunning(self) -> bool:
+        """Requests cancellation of whatever Job runs now (shutdown only; no hold, no record)."""
+        current = self.executor.snapshot()["current"]
+        return current is not None and self.executor.cancel(current["jobId"])
 
     def quiesce(self) -> None:
-        """Orchestration quiescence: deactivate AI Buddy, then run no Jobs at all.
+        """Application quiescence: deactivate AI Buddy, then the executor pauses.
 
-        Commands other than inspection and unquiesce wait until resumed.
+        Submissions made meanwhile wait in the executor until unquiesce.
         """
-        self._commands.put(("quiesce",))
-        self._wake.set()
+        if self.quiescent:
+            return
+        self._submit("quiesce", "aiBuddy.debug.lifecycle.change@1",
+                     {"action": "deactivate", "by": "quiescence", "reason": "application quiescence"})
 
     def unquiesce(self) -> None:
         """Ends quiescence; reactivates AI Buddy only if quiescence deactivated it."""
-        self._commands.put(("unquiesce",))
-        self._wake.set()
+        if not self.quiescent:
+            return
+        self.quiescent = False
+        try:
+            lifecycle = self.runtime.invokeInspection("aiBuddy.debug.status@1")["lifecycle"]
+            if lifecycle["state"] == "inactive" and lifecycle.get("deactivatedBy") == "quiescence":
+                self._submit("reactivate", "aiBuddy.debug.lifecycle.change@1",
+                             {"action": "activate", "by": "quiescence", "reason": "quiescence ended"})
+        finally:
+            self.executor.resume()
+            self._take(("call", lambda: self._afterChange("quiescence ended")))
 
     def requestSave(self) -> None:
-        """Requests an explicit save at the next boundary."""
-        self._commands.put(("save",))
-        self._wake.set()
+        """Requests a save on the serial worker; pending requests may share a generation."""
+        self._take(("call", lambda: self._save(always=True)))
 
     def query(self, capabilityId: str, payload=None) -> Future:
-        """Requests a read-only capability result from the runtime thread.
-
-        The Future completes at the next safe boundary, so a query made while
-        an inference is running is answered after that inference ends.
-        """
-        future: Future = Future()
-        self._commands.put(("read", capabilityId, self._stamped(payload), future))
-        self._wake.set()
+        """Reads through inspection on the reader thread. A read made while a step
+        runs is answered when that Job ends (inspections wait for the run lane)."""
+        with self._cond:
+            self._busy += 1
+        future = self._reader.submit(self.runtime.invokeInspection, capabilityId, payload)
+        future.add_done_callback(lambda _future: self._release())
         return future
 
     def developerJob(self, capabilityId: str, payload=None) -> Future:
-        """Runs a developer intervention capability as a Job at the next boundary."""
+        """Submits a developer intervention as a Job; the Future carries its result or error."""
         future: Future = Future()
-        self._commands.put(("job", capabilityId, self._stamped(payload), future))
-        self._wake.set()
+        try:
+            self._submit("developer", capabilityId, payload, future=future, context={"capabilityId": capabilityId})
+        except Exception as error:  # noqa: BLE001 - refused submission (closed, foreign capability).
+            future.set_exception(error)
         return future
+
+    def holdAfterInferences(self, count: int = 1) -> None:
+        """Stepping: the executor pauses after count more inferences were processed or
+        failed; settle/continueExecution do not resume it, releaseHold() does."""
+        with self._cond:
+            self._holdAfterInferences = count
+
+    def releaseHold(self) -> bool:
+        """Resumes after holdAfterInferences paused the executor."""
+        with self._cond:
+            held, self._steppingHeld = self._steppingHeld, False
+        if held:
+            self.executor.resume()
+        return held
 
     @property
     def partialOutputSoFar(self) -> str:
-        """Returns text streamed so far by the running inference, if any."""
-        with self._jobLock:
-            partial = self._currentPartial
-        return "" if partial is None else "".join(partial)
+        """Text streamed so far by the running inference, if any."""
+        return self.link.partialText() if self.link.runningInference is not None else ""
 
     @property
     def busy(self) -> bool:
-        """Reports whether a Job is currently running."""
-        with self._jobLock:
-            return self._currentJob is not None
+        """Whether a Job (step or submitted) is running now."""
+        return self.executor.snapshot()["current"] is not None
 
-    def _stamped(self, payload):
-        """Adds the driver's time to a request: orchestration supplies time."""
-        if payload is None:
-            return {"now": self.clock()}
-        if isinstance(payload, dict) and "now" not in payload:
-            return {**payload, "now": self.clock()}
-        return payload
+    def waitQuiet(self, timeout: float = 30.0) -> bool:
+        """Waits until the executor has nothing to do now (idle, sleeping before a due
+        time, paused or faulted) and everything it did has been mirrored."""
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not self._quietLocked():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(min(remaining, PUBLICATION_RECHECK))
+        return True
 
-    def interrupt(self) -> bool:
-        """Requests cancellation of the running inference execution, if any.
+    def close(self, timeout: float = 30.0) -> None:
+        """Stops mirroring (the executor itself is stopped by the host)."""
+        if self._closed:
+            return
+        self._closed = True
+        self.link.detach(self._onBatch)
+        self._notes.put(("stop",))
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout)
+        self._reader.shutdown(wait=False, cancel_futures=True)
+        self._saver.shutdown(wait=False, cancel_futures=True)
 
-        Bookkeeping Jobs (recording input, preparing, acknowledging delivery)
-        are never cancelled: cancelling them could lose a user message.
-        """
-        with self._jobLock:
-            job = self._currentJob if self._currentJobIsInference else None
-        return False if job is None else job.requestCancellation()
+    # -- internals: submission and notification ----------------------------------
 
-    # -- runtime-thread operations -----------------------------------------------
+    def _now(self) -> str:
+        return self.runtime.clock.now().isoformat(timespec="seconds")
 
-    def _job(self, capabilityId: str, payload=None, *, inference: bool = False,
-             partial: list[str] | None = None) -> Job:
-        """Runs one capability as a Job, retaining its handle for interruption."""
-        job = Job.new()
-        with self._jobLock:
-            self._currentJob = job
-            self._currentJobIsInference = inference
-            self._currentPartial = partial
+    def _take(self, note) -> None:
+        with self._cond:
+            self._busy += 1
+        self._notes.put(note)
+
+    def _release(self) -> None:
+        with self._cond:
+            self._busy -= 1
+            self._cond.notify_all()
+
+    def _submit(self, kind: str, capabilityId: str, payload, *, future: Future | None = None,
+                context: dict | None = None):
+        with self._cond:
+            self._jobs += 1
         try:
-            return self.runtime.runJob(capabilityId, payload, job=job)
-        finally:
-            with self._jobLock:
-                self._currentJob = None
-                self._currentJobIsInference = False
-                self._currentPartial = None
+            handle = self.executor.submit(capabilityId, payload)
+        except BaseException:
+            with self._cond:
+                self._jobs -= 1
+                self._cond.notify_all()
+            raise
+        handle.addDoneCallback(lambda done: self._onDone(kind, done, future, context))
+        return handle
 
-    def _read(self, capabilityId: str, payload=None):
-        """Invokes a read-only capability outside any Job."""
-        return self.runtime.invokeCapability(capabilityId, payload)
+    def _onDone(self, kind: str, handle, future, context) -> None:
+        """Worker thread: take note; quiescence pauses before the next selection."""
+        if kind == "quiesce" and handle.state is JobState.SUCCEEDED:
+            try:
+                self.executor.pause()
+            except Exception:  # noqa: BLE001 - stopping: nothing to pause.
+                pass
+        with self._cond:
+            self._jobs -= 1
+            self._busy += 1
+        self._notes.put(("done", kind, handle, future, context))
 
-    def _save(self) -> None:
-        """Publishes one SaveBundle generation of the committed state."""
-        if self.saveAfterChanges:
-            bundle = self.runtime.saveApplication()
-            self.events.diagnostic(f"saved generation {bundle.generation}")
+    def _onBatch(self, batch: dict) -> None:
+        """Worker thread, inside the Job: take note; stepping may request a pause."""
+        if batch.get("capabilityId") == STEP_CAPABILITY and batch.get("outcome") == "returned":
+            finished = any(event["kind"] == "processed" or (event["kind"] == "executed"
+                           and event["result"].get("state") == "failed") for event in batch["events"])
+            if finished:
+                with self._cond:
+                    hold = self._holdAfterInferences > 0
+                    if hold:
+                        self._holdAfterInferences -= 1
+                        hold = self._holdAfterInferences == 0
+                        self._steppingHeld = self._steppingHeld or hold
+                if hold:
+                    self.executor.pause()
+        self._take(("batch", batch))
 
-    def _requireSucceeded(self, job: Job, action: str) -> bool:
-        """Reports a non-successful Job and pauses so it cannot hot-loop."""
-        if job.state is JobState.SUCCEEDED:
+    def _interrupt(self, *, byInput: bool) -> bool:
+        inferenceId = self.link.runningInference
+        current = self.executor.snapshot()["current"]
+        if inferenceId is None or current is None or current["capabilityId"] != STEP_CAPABILITY:
+            return False
+        # Queued before the cancellation lands, so they run before the next step.
+        if byInput:
+            self._submit("recordInterrupted", "aiBuddy.cycle.recordInterrupted@1",
+                         {"inferenceId": inferenceId, "reason": "a new message arrived"},
+                         context={"inferenceId": inferenceId})
+        else:
+            self._submit("hold", "aiBuddy.debug.breakpoint@1", {"action": "hold", "inferenceId": inferenceId},
+                         context={"inferenceId": inferenceId})
+        return self.executor.cancel(current["jobId"])
+
+    def _quietLocked(self) -> bool:
+        if self._busy > 0:
+            return False
+        snapshot = self.executor.snapshot()
+        phase = snapshot["phase"]
+        if phase in _STOPPED_PHASES:
+            return snapshot["current"] is None  # own Jobs may wait in the queue
+        if self._jobs > 0:
+            return False
+        if snapshot["current"] is not None or snapshot["queued"] or snapshot["stepPending"]:
+            return False
+        if phase == "sleeping" and snapshot["nextStepAt"] is not None:
+            return datetime.fromisoformat(snapshot["nextStepAt"]) > self.runtime.clock.now()
+        return phase in _QUIET_PHASES
+
+    # -- mirror thread ------------------------------------------------------------
+
+    def _mirror(self) -> None:
+        while True:
+            note = self._notes.get()
+            if note[0] == "stop":
+                return
+            try:
+                self._handle(note)
+            except Exception as error:  # noqa: BLE001 - mirroring must never stop.
+                try:
+                    self.events.diagnostic(f"host adapter: {type(error).__name__}: {error}")
+                except Exception:  # noqa: BLE001 - presentation failed too.
+                    pass
+            finally:
+                self._release()
+
+    def _handle(self, note) -> None:
+        kind = note[0]
+        if kind == "start":
+            self._initialize()
+        elif kind == "call":
+            note[1]()
+        elif kind == "saved":
+            self._saveFinished(note[1])
+        elif kind == "batch":
+            batch = note[1]
+            if batch.get("capabilityId") == STEP_CAPABILITY:
+                self._stepBatch(batch)
+            elif batch.get("jobId") is not None:
+                self._jobBatches[batch["jobId"]] = batch
+                while len(self._jobBatches) > 256:     # Jobs this adapter did not submit
+                    self._jobBatches.pop(next(iter(self._jobBatches)))
+        elif kind == "done":
+            _kind, doneKind, handle, future, context = note
+            self._jobDone(doneKind, handle, future, context, self._jobBatches.pop(handle.jobId, None))
+
+    def _initialize(self) -> None:
+        """First mirror work: the debugger state of this run, then undelivered communication."""
+        debugger = self.runtime.invokeInspection("aiBuddy.debug.debugger.describe@1")
+        self.debug.breakBeforeInference = debugger["breakpoints"]
+        self.debug.held = debugger["held"]
+        if debugger["pause"] is not None and not debugger["continued"]:
+            self.debug.pausedInference = dict(debugger["pause"])
+        status = self.runtime.invokeInspection("aiBuddy.debug.status@1")
+        self._deliveredThrough = self._ackedThrough = status["outboxDelivered"]
+        self._deliver(self.runtime.invokeInspection("aiBuddy.outbox.pending@1"), resend=True)
+
+    def _publishedOutcome(self, jobId: str | None) -> tuple[str, dict | None]:
+        """Waits until the step Job is published, then classifies it from the snapshot."""
+        deadline = time.monotonic() + PUBLICATION_LIMIT
+        while True:
+            snapshot = self.executor.snapshot()
+            current = snapshot["current"]
+            if current is None or current["jobId"] != jobId:
+                break
+            if time.monotonic() > deadline or snapshot["unsafe"]:
+                return "unknown", None
+            with self._cond:
+                self._cond.wait(PUBLICATION_RECHECK)
+        fault = snapshot["lastFault"]
+        if fault is not None and fault["jobId"] == jobId:
+            return ("unsafe" if snapshot["unsafe"] else "failed"), fault
+        return "published", None
+
+    def _stepBatch(self, batch: dict) -> None:
+        outcome, fault = self._publishedOutcome(batch.get("jobId"))
+        events = batch["events"]
+        if batch["outcome"] == "raised":
+            self._showDiagnostics(events)
+            if batch["errorType"] == "ExecutionCancelled":
+                self.lastPartialOutput = self.link.partialText()
+                return
+            if outcome in ("failed", "unsafe") and fault is not None and self._handledFault != batch["jobId"]:
+                self._handledFault = batch["jobId"]
+                self.events.diagnostic(f"step ended {outcome}: {fault['reason']}; driver paused"
+                                       + (" (/continue resumes)" if outcome == "failed" else ""))
+            return
+        if outcome != "published":
+            self.events.diagnostic(f"step ended {outcome}"
+                                   + ("" if fault is None else f": {fault['reason']}") + "; driver paused")
+            return
+        changed = False
+        for event in events:
+            changed = self._stepEvent(event) or changed
+        if changed:
+            self._save()
+
+    def _stepEvent(self, event: dict) -> bool:
+        """Mirrors one event of a published step. Returns whether state changed worth saving."""
+        kind = event["kind"]
+        if kind == "diagnostic":
+            self.events.diagnostic(event["text"])
+            return False
+        if self._mirrorDebugger(event):
+            return kind == "paused"
+        if kind == "prepared":
+            return self._prepared(event["result"])
+        if kind == "executed":
+            self.lastPartialOutput = event.get("partial", "")
+            result = event["result"]
+            if result["state"] == "failed":
+                self.events.inferenceFinished(event["record"])
+                self.events.diagnostic(f"inference {result['inferenceId']} failed: {result['error']}")
             return True
-        detail = "" if job.error is None else f": {type(job.error).__qualname__}: {job.error}"
-        self.events.diagnostic(f"{action} ended {job.state.value}{detail}; driver paused")
-        self.debug.paused = True
+        if kind == "processed":
+            self._processed(event)
+            return True
         return False
 
-    _ALLOWED_WHILE_QUIESCENT = ("quiesce", "unquiesce", "read", "break", "pause", "continue")
+    def _mirrorDebugger(self, event: dict) -> bool:
+        kind = event["kind"]
+        if kind == "paused":
+            self.debug.pausedInference = dict(event["pause"])
+            self.events.paused(dict(event["pause"]))
+        elif kind == "pauseChanged":
+            self.debug.pausedInference = dict(event["pause"])
+            self.events.pauseChanged(dict(event["pause"]))
+        elif kind == "breakpointCleared":
+            had = self.debug.pausedInference is not None
+            self.debug.pausedInference = None
+            if had:
+                self.events.breakpointCleared()
+        elif kind == "breakpoints":
+            self.debug.breakBeforeInference = event["enabled"]
+        elif kind == "held":
+            self.debug.held = event["held"]
+        else:
+            return False
+        return True
 
-    def _handleCommands(self) -> bool:
-        """Applies queued commands at a safe boundary.
+    def _showDiagnostics(self, events: list) -> None:
+        for event in events:
+            if event["kind"] == "diagnostic":
+                self.events.diagnostic(event["text"])
 
-        While quiescent, commands that would run Jobs are deferred, in order,
-        until quiescence ends.
-        """
-        batch = []
-        if not self.quiescent and self._deferred:
-            batch, self._deferred = self._deferred, []
-        while True:
-            try:
-                batch.append(self._commands.get_nowait())
-            except queue.Empty:
-                break
-        for command in batch:
-            kind = command[0]
-            if self.quiescent and kind not in self._ALLOWED_WHILE_QUIESCENT:
-                self._deferred.append(command)
-                continue
-            self._handleCommand(command)
-        return bool(batch)
+    def _prepared(self, prepared: dict) -> bool:
+        for workId in prepared.get("expired", []):
+            self.events.diagnostic(f"{workId} expired before it was started")
+        if prepared.get("lifecycleChange"):
+            change = prepared["lifecycleChange"]
+            self.events.diagnostic(f"AI Buddy {change['from']} -> {change['to']} ({change['reason']})")
+        if prepared.get("deterministic"):
+            self.events.diagnostic(f"{prepared['workId']} advanced deterministically "
+                                   f"({prepared['scheduling']['reason']}): {prepared['result']}")
+            return True
+        if prepared.get("idle"):
+            return bool(prepared.get("expired") or prepared.get("established"))
+        if not prepared.get("reoffered"):
+            self.events.diagnostic(f"selected {prepared['workId']}: {prepared['scheduling']['reason']}")
+        return True
 
-    def _handleCommand(self, command) -> None:
-        """Applies one command."""
-        kind = command[0]
-        if kind == "quiesce":
-            if self.quiescent:
-                return
-            job = self._job("aiBuddy.debug.lifecycle.change@1",
-                            {"action": "deactivate", "by": "quiescence", "reason": "application quiescence",
-                             "now": self.clock()})
-            if self._requireSucceeded(job, "deactivate for quiescence"):
-                self._save()
-                self.quiescent = True
-                self.events.diagnostic("application quiescent: AI Buddy inactive, no processing")
-            return
-        if kind == "unquiesce":
-            if not self.quiescent:
-                return
-            self.quiescent = False
-            lifecycle = self._read("aiBuddy.debug.status@1")["lifecycle"]
-            if lifecycle["state"] == "inactive" and lifecycle.get("deactivatedBy") == "quiescence":
-                job = self._job("aiBuddy.debug.lifecycle.change@1",
-                                {"action": "activate", "by": "quiescence", "reason": "quiescence ended",
-                                 "now": self.clock()})
-                self._requireSucceeded(job, "reactivate after quiescence")
-            self.events.diagnostic("quiescence ended")
-            self._save()
-            return
-        if kind in ("replace-prompt", "replace-output", "continue"):
-            self._breakpointCommand(command)
-            return
-        if kind == "input":
-            job = self._job("aiBuddy.input.receive@1", {"text": command[1], "receivedAt": command[2]})
-            if self._requireSucceeded(job, "receive input"):
-                self.events.received(command[1], command[2])
-                result = job.result
-                how = "amends" if result["amended"] else "establishes"
-                self.events.diagnostic(f"input recorded as {result['experienceId']}; {how} {result['workId']}")
-                superseded = result["supersededInferenceId"]
-                if superseded is not None:
-                    self.events.diagnostic(f"prepared inference {superseded} superseded by the new input")
-                    if self.debug.pausedInference and self.debug.pausedInference["inferenceId"] == superseded:
-                        self._clearPause()
-                self._save()
-        elif kind == "break":
-            self.debug.breakBeforeInference = command[1]
-            self.events.diagnostic(f"breakpoint mode {'on' if command[1] else 'off'} "
-                                   "(pause before each inference and after each response)")
-        elif kind == "pause":
-            self.debug.paused = True
-            self.events.diagnostic("paused")
-        elif kind == "save":
-            bundle = self.runtime.saveApplication()
-            self.events.diagnostic(f"saved generation {bundle.generation}")
-        elif kind == "job":
-            _kind, capabilityId, payload, future = command
-            job = self._job(capabilityId, payload)
-            if job.state is JobState.SUCCEEDED:
-                future.set_result(job.result)
-                self.events.diagnostic(f"developer intervention {capabilityId} applied")
-                self._save()
-            else:
-                future.set_exception(job.error or RuntimeError(f"{capabilityId} ended {job.state.value}"))
-        elif kind == "read":
-            _kind, capabilityId, payload, future = command
-            try:
-                future.set_result(self._read(capabilityId, payload))
-            except Exception as error:  # noqa: BLE001 - reported to the requester.
-                future.set_exception(error)
-
-    def _breakpointCommand(self, command) -> None:
-        """Applies replace-prompt / replace-output / continue, honouring an expected pauseId."""
-        kind, value, pauseId, future = command
-        try:
-            future.set_result(self._applyBreakpointCommand(kind, value, pauseId))
-        except Exception as error:  # noqa: BLE001 - reported to the requester.
-            future.set_exception(error)
-
-    def _applyBreakpointCommand(self, kind: str, value, pauseId: str | None):
-        paused = self.debug.pausedInference
-        if pauseId is not None and (paused is None or paused.get("pauseId") != pauseId):
-            raise StaleBreakpoint("That breakpoint is no longer current.")
-        if paused is not None and not self._pauseStillValid(paused):
-            self.events.diagnostic(f"breakpoint on {paused['inferenceId']} is stale (the inference is no longer "
-                                   f"{'prepared' if paused.get('phase') != 'output' else 'generated'}); cleared")
-            self._clearPause()
-            if kind != "continue":
-                raise StaleBreakpoint("The paused inference changed; the breakpoint was cleared.")
-            self.debug.paused = False
-            return {"continued": True, "stale": True}
-        if kind == "continue":
-            self.debug.paused = False
-            self.debug.continueRequested = True
-            return {"continued": True}
-        if kind == "replace-output":
-            if paused is None or paused.get("phase") != "output":
-                self.events.diagnostic("no inference is paused after generation; output not replaced")
-                raise StaleBreakpoint("No inference is paused after generation.")
-            job = self._job("aiBuddy.debug.output.replace@1", {
-                "inferenceId": paused["inferenceId"], "rawOutput": value, "now": self.clock()})
-            if not self._requireSucceeded(job, "replace output"):
-                raise RuntimeError("The output could not be replaced.")
-            paused["rawOutput"] = value
-            self.events.diagnostic(f"output of {paused['inferenceId']} replaced by developer")
-            self.events.pauseChanged(dict(paused))
-            return {"replaced": "output"}
-        if paused is not None and paused.get("phase") == "output":
-            self.events.diagnostic("the paused inference has already run; its prompt cannot be replaced")
-            raise StaleBreakpoint("The paused inference has already run.")
-        if paused is None:
-            self.events.diagnostic("no paused inference; prompt not replaced")
-            raise StaleBreakpoint("No inference is paused.")
-        job = self._job("aiBuddy.debug.prompt.replace@1", {
-            "inferenceId": paused["inferenceId"], "prompt": value, "now": self.clock()})
-        if not self._requireSucceeded(job, "replace prompt"):
-            raise RuntimeError("The prompt could not be replaced.")
-        paused["prompt"] = value
-        self.events.diagnostic(f"prompt of {paused['inferenceId']} replaced by developer")
-        self.events.pauseChanged(dict(paused))
-        return {"replaced": "prompt"}
-
-    def _pauseStillValid(self, paused: dict) -> bool:
-        """A prompt pause needs a prepared inference; an output pause a generated one.
-
-        Developer changes (abandon, suspend, amend) or new input can supersede
-        the paused inference; continuing it would fail and stop the loop.
-        """
-        record = self._read("aiBuddy.debug.record.describe@1", {"id": paused["inferenceId"]})
-        expected = "generated" if paused.get("phase") == "output" else "prepared"
-        return isinstance(record, dict) and record.get("state") == expected
-
-    def _clearPause(self) -> None:
-        """Forgets the breakpoint pause and tells listeners."""
-        had = self.debug.pausedInference is not None
-        self.debug.pausedInference = None
-        self.debug.continueRequested = False
-        if had:
-            self.events.breakpointCleared()
-
-    def _deliverOutbox(self) -> None:
-        """Delivers committed deliberate communication, then acknowledges it."""
-        pending = self._read("aiBuddy.outbox.pending@1")
-        if not pending:
-            return
-        for entry in pending:
-            self.events.speak(entry["text"])
-        job = self._job("aiBuddy.outbox.acknowledge@1", {"throughId": pending[-1]["id"]})
-        self._requireSucceeded(job, "acknowledge delivery")
-
-    def _pauseAt(self, info: dict) -> None:
-        """Pauses at a breakpoint phase and reports it."""
-        self.debug.pauseSequence += 1
-        info = {**info, "pauseId": f"p{self.debug.pauseSequence}"}
-        self.debug.pausedInference = info
-        self.debug.continueRequested = False
-        where = "before inference" if info["phase"] == "prompt" else "after generation of"
-        self.events.diagnostic(f"paused {where} {info['inferenceId']}")
-        self.events.paused(info)
-
-    def _execute(self, inference: dict) -> None:
-        """Executes one prepared inference; its output is then processed or paused."""
-        inference = {key: value for key, value in inference.items() if key != "pauseId"}
-        partial: list[str] = []
-        job = self._job("aiBuddy.cycle.execute@1", {
-            "inferenceId": inference["inferenceId"], "now": self.clock(), "partialOutput": partial},
-            inference=True, partial=partial)
-        self.lastPartialOutput = "".join(partial)
-        with self._jobLock:
-            byInput, self._inputInterruptPending = self._inputInterruptPending, False
-        if job.state is JobState.CANCELLED and byInput:
-            record = self._job("aiBuddy.cycle.recordInterrupted@1", {
-                "inferenceId": inference["inferenceId"], "partialOutput": self.lastPartialOutput,
-                "reason": "a new message arrived", "now": self.clock()})
-            if self._requireSucceeded(record, "record interrupted inference"):
-                self._clearPause()
-                self.events.diagnostic(
-                    f"inference {inference['inferenceId']} cancelled for new input; "
-                    f"{len(self.lastPartialOutput)} characters of partial output kept as an interrupted step")
-                self._save()
-            return
-        if job.state is JobState.CANCELLED:
-            self.events.diagnostic(
-                f"inference {inference['inferenceId']} interrupted; it remains prepared "
-                f"({len(self.lastPartialOutput)} characters of partial output not retained in state)")
-            self._pauseAt({key: value for key, value in inference.items() if key != "pauseId"} | {"phase": "prompt"})
-            return
-        if not self._requireSucceeded(job, "execute inference"):
-            return
-        self._clearPause()
-        result = job.result
-        identifier = inference["inferenceId"]
-        if result["state"] == "failed":
-            record = self._read("aiBuddy.debug.record.describe@1", {"id": identifier})
-            self.events.inferenceFinished(record)
-            self.events.diagnostic(f"inference {identifier} failed: {result['error']}")
-            self._save()
-            return
-        generated = {"inferenceId": identifier, "workId": inference.get("workId"), "phase": "output",
-                     "rawOutput": result["rawOutput"]}
-        if self.debug.breakBeforeInference:
-            self._save()
-            self._pauseAt(generated)
-            return
-        self._process(generated)
-
-    def _process(self, generated: dict) -> None:
-        """Processes the (possibly developer-replaced) output of a generated inference."""
-        identifier = generated["inferenceId"]
-        job = self._job("aiBuddy.cycle.process@1", {"inferenceId": identifier, "now": self.clock()})
-        if not self._requireSucceeded(job, "process inference output"):
-            return
-        self._clearPause()
-        record = self._read("aiBuddy.debug.record.describe@1", {"id": identifier})
-        self.events.inferenceFinished(record)
-        result = job.result
+    def _processed(self, event: dict) -> None:
+        identifier = event["inferenceId"]
+        self.events.inferenceFinished(event["record"])
+        result = event["result"]
         if result.get("passive"):
             self.events.diagnostic(
                 f"passive step {identifier}: {len(result['processedMemoryIds'])} reflections "
@@ -499,7 +549,6 @@ class BuddyLoop:
             ignored = [warning for warning in result.get("warnings", []) if warning.startswith("passive-")]
             if ignored:
                 self.events.diagnostic(f"passive step {identifier} ignored: {', '.join(ignored)}")
-            self._save()
             return
         for memoryId in result.get("rememberedIds", []):
             self.events.diagnostic(f"inference {identifier} established memory {memoryId}")
@@ -525,66 +574,147 @@ class BuddyLoop:
             self.events.diagnostic(f"inference {identifier} {detail}undertaking continues")
         elif not result["communications"]:
             self.events.diagnostic(f"inference {identifier} concluded without communication")
-        self._deliverOutbox()
+        self._deliver(event.get("outbox", []))
+
+    # -- delivery -------------------------------------------------------------------
+
+    def _deliver(self, entries, *, resend: bool = False) -> None:
+        """Speaks entries above the highest delivered id, then acknowledges them."""
+        floor = self._ackedThrough if resend else self._deliveredThrough
+        fresh = [entry for entry in entries if _outboxNumber(entry["id"]) > floor]
+        for entry in fresh:
+            self.events.speak(entry["text"])
+        if fresh:
+            self._deliveredThrough = max(self._deliveredThrough, _outboxNumber(fresh[-1]["id"]))
+            self._acknowledge()
+
+    def _acknowledge(self) -> None:
+        if self._ackInFlight or self._deliveredThrough <= self._ackedThrough:
+            return
+        through = self._deliveredThrough
+        try:
+            self._submit("ack", "aiBuddy.outbox.acknowledge@1", {"throughId": f"o{through:06d}"},
+                         context={"through": through})
+        except Exception as error:  # noqa: BLE001 - stopping: delivered again after a restart.
+            self.events.diagnostic(f"delivery not acknowledged ({type(error).__name__}); "
+                                   "it is delivered again after a restart")
+            return
+        self._ackInFlight = True
+
+    # -- own Jobs -------------------------------------------------------------------
+
+    def _jobDone(self, kind: str, handle, future, context, batch) -> None:
+        state = handle.state.value
+        succeeded = handle.state is JobState.SUCCEEDED
+        events = [] if batch is None else batch["events"]
+        if succeeded:
+            for event in events:
+                if event["kind"] == "diagnostic":
+                    self.events.diagnostic(event["text"])
+                else:
+                    self._mirrorDebugger(event)
+        else:
+            self._showDiagnostics(events)
+        error = handle.error or RuntimeError(f"Job ended {state}")
+        if kind == "ack":
+            self._ackInFlight = False
+            if succeeded:
+                self._ackedThrough = max(self._ackedThrough, context["through"])
+                self._acknowledge()
+                if not self._ackInFlight:
+                    self._save()
+            else:
+                self.events.diagnostic(f"acknowledge delivery ended {state}; it is delivered again after a restart")
+            return
+        if kind == "input":
+            if not succeeded:
+                self.events.diagnostic(f"receive input ended {state}: {type(error).__name__}: {error}")
+                return
+            result = handle.result
+            self.events.received(context["text"], context["receivedAt"])
+            how = "amends" if result["amended"] else "establishes"
+            self.events.diagnostic(f"input recorded as {result['experienceId']}; {how} {result['workId']}")
+            if result["supersededInferenceId"] is not None:
+                self.events.diagnostic(
+                    f"prepared inference {result['supersededInferenceId']} superseded by the new input")
+            self._save()
+            return
+        if kind == "recordInterrupted":
+            if succeeded:
+                self.events.diagnostic(
+                    f"inference {context['inferenceId']} cancelled for new input; "
+                    f"{handle.result['partialCharacters']} characters of partial output kept as an interrupted step")
+                self._save()
+            else:
+                self.events.diagnostic(f"record interrupted inference ended {state}: {error}")
+            return
+        if kind == "hold":
+            if succeeded and handle.result["held"]:
+                self.events.diagnostic(
+                    f"inference {context['inferenceId']} interrupted; it remains prepared "
+                    f"({len(self.lastPartialOutput)} characters of partial output not retained in state)")
+            return
+        if kind == "quiesce":
+            if succeeded:
+                self.quiescent = True
+                self._afterChange("application quiescent: AI Buddy inactive, no processing")
+            else:
+                self.events.diagnostic(f"deactivate for quiescence ended {state}: {error}")
+            return
+        if kind == "reactivate":
+            if not succeeded:
+                self.events.diagnostic(f"reactivate after quiescence ended {state}: {error}")
+            return
+        if future is not None:
+            if succeeded:
+                future.set_result(handle.result)
+            else:
+                future.set_exception(error)
+        if kind == "developer" and succeeded:
+            self.events.diagnostic(f"developer intervention {context['capabilityId']} applied")
+            self._save()
+        elif kind == "breakpoint" and succeeded:
+            self._save()
+
+    def _afterChange(self, text: str) -> None:
+        self.events.diagnostic(text)
         self._save()
 
-    def runOnce(self) -> bool:
-        """Performs at most one unit of work. Returns False when idle or paused."""
-        handled = self._handleCommands()
-        if self.quiescent or self.debug.paused:
-            return handled
-        paused = self.debug.pausedInference
-        if paused is not None:
-            if not self.debug.continueRequested:
-                return handled
-            if not self._pauseStillValid(paused):
-                self.events.diagnostic(f"breakpoint on {paused['inferenceId']} is stale; cleared, continuing")
-                self._clearPause()
-                return True
-            if paused.get("phase") == "output":
-                self._process(paused)
-            else:
-                self._execute(paused)
-            return True
-        self._deliverOutbox()
-        job = self._job("aiBuddy.cycle.prepare@1", {"now": self.clock()})
-        if not self._requireSucceeded(job, "prepare cycle"):
-            return True
-        prepared = job.result
-        for workId in prepared.get("expired", []):
-            self.events.diagnostic(f"{workId} expired before it was started")
-        if prepared.get("lifecycleChange"):
-            change = prepared["lifecycleChange"]
-            self.events.diagnostic(f"AI Buddy {change['from']} -> {change['to']} ({change['reason']})")
-        if prepared.get("deterministic"):
-            result = prepared["result"]
-            self.events.diagnostic(f"{prepared['workId']} advanced deterministically "
-                                   f"({prepared['scheduling']['reason']}): {result}")
-            self._save()
-            return True
-        if prepared.get("idle"):
-            if prepared.get("expired"):
-                self._save()
-            return handled
-        if prepared.get("generated"):
-            generated = {"inferenceId": prepared["inferenceId"], "workId": prepared["workId"],
-                         "phase": "output", "rawOutput": prepared["rawOutput"]}
-            if self.debug.breakBeforeInference:
-                self._pauseAt(generated)
-            else:
-                self._process(generated)
-            return True
-        if not prepared.get("reoffered"):
-            self.events.diagnostic(f"selected {prepared['workId']}: {prepared['scheduling']['reason']}")
-        if self.debug.breakBeforeInference:
-            self._pauseAt({**prepared, "phase": "prompt"})
-            return True
-        self._execute(prepared)
-        return True
+    def _save(self, *, always: bool = False) -> None:
+        if self._closed or not (always or self.saveAfterChanges):
+            return
+        if self._saveRunning:
+            self._saveRequested = True
+            return
+        self._saveRunning = True
+        self._saveRequested = False
+        with self._cond:
+            self._busy += 1  # transferred to the completion note, released by the mirror
+        try:
+            future = self._saver.submit(self.runtime.saveApplication)
+        except Exception as error:  # noqa: BLE001 - shutdown may have closed the worker.
+            self._saveRunning = False
+            self._release()
+            self.events.diagnostic(f"save failed: {type(error).__name__}: {error}")
+            return
+        future.add_done_callback(self._saveDone)
 
-    def run(self, stop: threading.Event, *, idleSeconds: float = 0.25) -> None:
-        """Runs continuously until stop is set, sleeping while idle."""
-        while not stop.is_set():
-            if not self.runOnce():
-                self._wake.wait(timeout=idleSeconds)
-                self._wake.clear()
+    def _saveDone(self, future: Future) -> None:
+        with self._cond:
+            if self._closed:
+                self._saveRunning = False
+                self._busy -= 1
+                self._cond.notify_all()
+            else:
+                self._notes.put(("saved", future))
+
+    def _saveFinished(self, future: Future) -> None:
+        self._saveRunning = False
+        try:
+            bundle = future.result()
+        except Exception as error:  # noqa: BLE001 - reported; the run decides what is possible.
+            self.events.diagnostic(f"save failed: {type(error).__name__}: {error}")
+        else:
+            self.events.diagnostic(f"saved generation {bundle.generation}")
+        if self._saveRequested:
+            self._save(always=True)

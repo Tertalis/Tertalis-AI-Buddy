@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointD.py ; version: 4
+# file: tests/first_party/applications/aiBuddy/test_checkpointD.py ; version: 5
 """Checkpoint D runtime contracts: independent activity and execution state.
 
 Game boards are computed with the AppPack's own deterministic engine, so
@@ -124,8 +124,9 @@ def test_activity_yields_to_input_and_related_input_can_act_on_the_game(makeHarn
         "<say>It is evening.</say><activity>minesweeper</activity>",
         "<stop>later</stop>",
     ], settings={"activity": {"maxIdleSteps": 5}})
+    harness.stepInferences(1)  # one game step, then the input arrives
     harness.driver.developerJob(START, {"width": 5, "height": 5, "mines": 3, "seed": seed})
-    harness.driver.runOnce()
+    harness.settle()
     assert len(harness.providerPrompts()) == 1
 
     harness.run(f"flag {row},{column} for me")
@@ -154,8 +155,9 @@ def test_game_and_suspended_undertaking_survive_restart(makeHarness, engine):
     seed, _opened = _playableSeed(engine, 5, 5, 3)
     first = makeHarness(["<reveal>1,1</reveal>"], settings={"activity": {"maxIdleSteps": 5}})
     applicationId = first.runtime.applicationRun.application.applicationId
+    first.stepInferences(1)
     first.driver.developerJob(START, {"width": 5, "height": 5, "mines": 3, "seed": seed})
-    first.driver.runOnce()
+    first.settle()
     first.developer("aiBuddy.debug.work.change@1", {"workId": "w000001", "action": "suspend"})
     board = first.read(GAME)["board"]
     first.close()

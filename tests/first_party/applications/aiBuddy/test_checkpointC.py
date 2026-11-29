@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointC.py ; version: 3
+# file: tests/first_party/applications/aiBuddy/test_checkpointC.py ; version: 4
 """Checkpoint C runtime contracts: things to do and coordination.
 
 Responses are scripted; these tests verify eligibility, selection,
@@ -12,7 +12,8 @@ import time
 
 
 def _queue(harness, capabilityId, payload):
-    """Queues a developer intervention without letting the driver run work yet."""
+    """Queues a developer intervention without letting AI Buddy run work yet (until settle)."""
+    harness.holdQueue()
     return harness.driver.developerJob(capabilityId, payload)
 
 

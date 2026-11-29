@@ -7,6 +7,22 @@ Requirements and design: `ai-buddy-conceptual-design.txt`,
 `ai-buddy-initial-materialization-requirements.txt` and `ai-buddy-handoff.txt`.
 How it is implemented and why: `ai-buddy-implementation-design.txt`.
 
+## How it runs (application execution, step 6)
+
+AI Buddy runs executor-driven: `pack/manifest.json` declares the step
+`aiBuddy.step@1`, and the platform executor runs it (and the Jobs the host
+submits) on its own worker. One step does one phase: process a generated
+inference, execute a prepared one, or prepare the next one. It then asks to
+run again now, to sleep until the next due time (a delayed task, a periodic
+check, an expiry), or to stay idle until something happens. A breakpoint
+and `/pause` are idle too, not a polling loop. The host adapter
+(`host/buddyLoop.py`) has no loop of its own: it submits your messages,
+interventions and debugger actions, reads through inspection, shows what
+happened, delivers what AI Buddy says, and then acknowledges it.
+A step that fails pauses AI Buddy ("driver paused"); `/continue` resumes.
+Breakpoint mode and pauses belong to one run: after a restart breakpoints
+are off (unless `--break`) and nothing is paused.
+
 ## What it does (Checkpoints A to F)
 
 - Creates an instance with an authoritative personality (`pack/personality.json`,
@@ -95,8 +111,9 @@ How it is implemented and why: `ai-buddy-implementation-design.txt`.
 ```
 pack/          AppPack (manifest, codeEntry.py, personality.json, rules.json,
                ui/ browser UI CodeEntries)
-host/buddyLoop.py       host-side loop: runs capabilities as Jobs, debugger controls
-host/frontendBridge.py  loop <-> browser UI channel (tracks and Invocations)
+host/buddyLoop.py       host adapter: submits Jobs to the executor, inspection reads,
+                        mirrors steps into events, delivery and acknowledgement
+host/frontendBridge.py  adapter <-> browser UI channel (tracks and Invocations)
 host/llamaManaged.py    trusted composition for the platform-managed llama.cpp server
 llama.example.json5     commented example; copy to llama.local.json5 (ignored by Git)
 requirements.txt        application Python dependencies (json5)
@@ -122,7 +139,8 @@ scripted stub provider; conftest.py holds the shared harness).
      switches, or use the model selector in the browser UI. Switching to a
      different model restarts `llama-server` with the new weights (seconds to
      minutes, depending on the model); AI Buddy keeps running. `--model <name>`
-     selects one at start; `--llama-config <file>` uses another file.
+     selects one before saved work resumes; without it, the saved selection
+     is retained. `--llama-config <file>` uses another file.
    - **External:** without `llama.local.json5` (or with `--llama-url`), start
      a llama-server yourself, for example
      `llama-server -m C:\models\your-model.gguf --port 18761 -c 16384`.
@@ -131,14 +149,16 @@ scripted stub provider; conftest.py holds the shared harness).
 **Known limitation (managed mode).** If Tertalis cannot confirm that a
 request finished cleanly (for example after cancelling an answer midway, a
 timeout, or a malformed reply), it refuses further requests and model
-switches until AI Buddy restarts; the loop pauses with "The model server
+switches until AI Buddy restarts; AI Buddy pauses with "The model server
 cannot provide ..." and the inference stays prepared. AI Buddy then lets the
 server keep running on quit; end `llama-server` yourself (Task Manager)
 before starting again. This is deliberate platform behaviour, pending a
 reviewed recovery mechanism. To avoid it, let answers finish: the default
 `--interrupt-policy finish` does, `/interrupt` asks for `/interrupt!` while
 an answer is running, the browser Stop button asks for confirmation, and
-quitting waits up to 30 s for the current step.
+quitting waits up to 30 s for the current step. If AI Buddy cannot stop
+cleanly, quitting says so ("did not stop", "shutdown incomplete"), skips the
+final save and exits with code 1.
 
 Useful options: `--llama-url`, `--context-window`, `--temperature`,
 `--max-tokens`, `--timeout`, `--new`, `--load <applicationId>`, `--list`,

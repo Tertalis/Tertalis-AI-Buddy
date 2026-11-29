@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 10
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 12
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -21,7 +21,26 @@ State layout (schema aibuddy.state@5):
     aibuddy/rules/<rNNNNNN>            one rule: an ordered, scoped instruction
     aibuddy/passive/cursor             how far passive memory processing has reviewed
     aibuddy/outbox/delivered           highest delivered outbox number
+    aibuddy/debug                      debugger state of one ApplicationRun (run-scoped)
     (each collection also has a "sequence" counter)
+
+Execution (application-execution step 6): the AppPack declares the step
+aiBuddy.step@1 and the platform executor runs it. One step runs one phase
+(process a generated inference, execute a prepared one, or prepare) and
+returns "now", "idle" (also at a breakpoint) or "at" the next due time.
+Input, interventions, breakpoint actions and delivery acknowledgements are
+Jobs the host submits. Delivery itself is the host's: the step never marks
+anything delivered.
+
+The debugger state is saved like any other value but means something only
+for the ApplicationRun it names: a new run ignores and replaces it
+(breakpoints as configured by aiBuddy.breakpointsAtStart, no pause). Pause
+ids contain the run id, so a pause id from an earlier run is always stale.
+
+HostLink is the in-memory, never saved, run-scoped connection to the host
+adapter: invocations publish what they did as batches, the running
+inference streams its partial output there, and the launcher reads the
+frontend services the onApplicationRun hook obtained.
 
 Things to do are undertakings of an activity. Eligibility (may it advance
 now?) is decided separately from selection (which eligible one advances?).
@@ -39,8 +58,12 @@ import hashlib
 import math
 import random
 import re
+import threading
+from collections import deque
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
+from backend.application.executionScope import currentExecutionScope
 from backend.llm.executionSessions import FreshContext
 from backend.llm.llmTypes import LlmQuery
 from backend.orchestration.cancellation import ExecutionCancelled
@@ -68,6 +91,8 @@ _SEQUENCES = {
 }
 _WORK_OPEN = "aibuddy/work/open"
 _OUTBOX_DELIVERED = "aibuddy/outbox/delivered"
+_DEBUG = "aibuddy/debug"
+STEP_CAPABILITY = "aiBuddy.step@1"
 
 _MEMORY_DEFAULTS = {"recentLimit": 4, "automaticLimit": 5, "recallLimit": 5, "maxContinuations": 4}
 _DEFAULT_TIME_PRESSURE = [
@@ -187,11 +212,35 @@ def _allocate(transaction, kind: str) -> tuple[str, str]:
     return _itemAddress(kind, number)
 
 
+# The invocation Context of the running AI Buddy capability or hook, for its
+# clock; and the event list of the running invocation, for its HostLink batch.
+_INVOCATION: ContextVar = ContextVar("aiBuddyInvocation", default=None)
+_JOURNAL: ContextVar = ContextVar("aiBuddyJournal", default=None)
+
+
 def _now(payload) -> str:
-    """Returns the orchestration-supplied time, or the local time when absent."""
+    """Returns a payload-supplied time (tests), else the time of the invocation's clock.
+
+    Outside any invocation (pure functions called directly) it is local time.
+    """
     if isinstance(payload, dict) and type(payload.get("now")) is str:
         return payload["now"]
+    ctx = _INVOCATION.get()
+    if ctx is not None:
+        return ctx.clock.now().isoformat(timespec="seconds")
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _note(kind: str, **data) -> None:
+    """Records one event for the host in the running invocation's batch (if any)."""
+    journal = _JOURNAL.get()
+    if journal is not None:
+        journal.append({"kind": kind, **data})
+
+
+def _diagnostic(text: str) -> None:
+    """Records one diagnostic line for the host."""
+    _note("diagnostic", text=text)
 
 
 def _parseTime(value: str) -> datetime:
@@ -282,11 +331,14 @@ def _settings(ctx) -> dict:
     lifetime = raw.get("intentionLifetimeSeconds")
     if lifetime is not None and (not isinstance(lifetime, (int, float)) or lifetime <= 0):
         raise ValueError("aiBuddy.intentionLifetimeSeconds must be positive or null.")
+    breakpointsAtStart = raw.get("breakpointsAtStart", False)
+    if type(breakpointsAtStart) is not bool:
+        raise ValueError("aiBuddy.breakpointsAtStart must be true or false.")
     return {"providerName": providerName, "model": model, "providerOptions": providerOptions,
             "memory": memory, "timePressure": sorted(pressure, key=lambda item: item["afterSeconds"]),
             "timePressureCategories": list(pressureCategories), "periodic": periodic,
             "intentionLifetimeSeconds": lifetime, "activity": activity, "minesweeper": minesweeper,
-            "passive": passive}
+            "passive": passive, "breakpointsAtStart": breakpointsAtStart}
 
 
 # ---------------------------------------------------------------------------
@@ -1266,6 +1318,8 @@ def receiveInput(ctx, payload):
                                                "afterStart": bool(target["steps"])}],
     })
     transaction.commit()
+    if superseded is not None:
+        _clearPauseOf(ctx, superseded)
     return {"experienceId": experienceId, "workId": target["id"], "amended": True, "supersededInferenceId": superseded}
 
 
@@ -1359,8 +1413,11 @@ def prepareCycle(ctx, payload):
     for workId in decision["expire"]:
         _closeWork(transaction, _work(transaction, workId), state="expired", reason="expired-unstarted", at=now)
     if decision["selected"] is None:
-        transaction.set(_LIFECYCLE, {**lifecycle, "lastSeenAt": now})
-        transaction.commit()
+        if established or decision["expire"]:
+            transaction.set(_LIFECYCLE, {**lifecycle, "lastSeenAt": now})
+            transaction.commit()
+        else:
+            transaction.abort()  # a check that changed nothing writes nothing (also not lastSeenAt)
         return {"idle": True, "expired": decision["expire"], "established": established,
                 "lifecycle": lifecycle["state"]}
 
@@ -1560,7 +1617,10 @@ def recordInterrupted(ctx, payload):
     inference = _load(ctx.memory, address)
     if inference is None or inference["state"] != "prepared":
         raise RuntimeError("Only a prepared (cancelled) inference can be recorded as interrupted.")
-    partial = payload.get("partialOutput") or ""
+    partial = payload.get("partialOutput")
+    if partial is None:
+        link = _LINKS.get(ctx.identity.codeEntryInstanceId)
+        partial = "" if link is None else link.partialText(inference["id"])
     if type(partial) is not str:
         raise TypeError("partialOutput must be a string.")
     now = _now(payload)
@@ -1573,6 +1633,7 @@ def recordInterrupted(ctx, payload):
             "partialOutput": _THINK.sub("", partial).strip()}
     transaction.set(_addressOf(work["id"]), {**work, "steps": [*work["steps"], step]})
     transaction.commit()
+    _clearPauseOf(ctx, inference["id"])
     return {"inferenceId": inference["id"], "workId": work["id"], "partialCharacters": len(partial)}
 
 
@@ -1580,7 +1641,7 @@ def executeInference(ctx, payload):
     """Runs one prepared inference and records its raw output, unprocessed.
 
     The output is committed in state "generated"; nothing in it is acted on
-    until aiBuddy.cycle.process@1 runs, so a developer can inspect or edit it
+    until the step processes it, so a developer can inspect or edit it
     in between, and a restart in between resumes processing without asking
     the model again.
 
@@ -1589,9 +1650,9 @@ def executeInference(ctx, payload):
     and failed thing to do instead of failing the Job, so the record of
     what was attempted survives.
 
-    When payload carries a list under "partialOutput", streamed text
-    fragments are appended to it as they arrive. That list belongs to the
-    caller and survives a cancelled Job.
+    Streamed text fragments go to the run's HostLink as they arrive (and,
+    when payload carries a list under "partialOutput", to that list too); the
+    host reads them while the inference runs, and they survive a cancelled Job.
     """
     payload = _requirePayload(payload, "inferenceId")
     address = _addressOf(payload["inferenceId"])
@@ -1601,11 +1662,15 @@ def executeInference(ctx, payload):
     settings = _settings(ctx)
     prompt = inference["prompt"]
     partial = payload.get("partialOutput")
+    link = _LINKS.get(ctx.identity.codeEntryInstanceId)
 
     def observe(event):
-        """Copies streamed fragments to the caller-owned partial-output sink."""
-        if isinstance(partial, list) and event.eventType == "delta":
-            partial.append(event.text)
+        """Copies streamed fragments to the HostLink and a caller-owned sink."""
+        if event.eventType == "delta":
+            if link is not None:
+                link.appendPartial(event.text)
+            if isinstance(partial, list):
+                partial.append(event.text)
 
     startedAt = _now(payload)
     model = _selectedModel(ctx, ctx.memory)
@@ -1619,6 +1684,8 @@ def executeInference(ctx, payload):
             raise
         except Exception as error:
             raise RuntimeError(f"The model server cannot provide {model!r}: {type(error).__name__}: {error}") from error
+    if link is not None:
+        link.beginInference(inference["id"])
     try:
         result = ctx.llm.run(
             providerName=settings["providerName"],
@@ -1641,6 +1708,9 @@ def executeInference(ctx, payload):
         _closeWork(transaction, _work(transaction, inference["workId"]), state="failed", reason="inference-failed")
         transaction.commit()
         return {"inferenceId": inference["id"], "state": "failed", "workState": "failed", "error": message}
+    finally:
+        if link is not None:
+            link.endInference()
 
     generatedAt = _now({})
     transaction = ctx.memory.openTransaction()
@@ -2054,6 +2124,362 @@ def acknowledgeOutbox(ctx, payload):
 
 
 # ---------------------------------------------------------------------------
+# Debugger state (run-scoped) and breakpoint actions
+# ---------------------------------------------------------------------------
+
+class StaleBreakpoint(RuntimeError):
+    """A breakpoint action named a pause that is not (or no longer) current."""
+
+
+def _debugState(ctx, view) -> dict:
+    """The debugger state of this ApplicationRun; another run's state means nothing here."""
+    runId = ctx.identity.applicationRunId
+    stored = _load(view, _DEBUG)
+    if isinstance(stored, dict) and stored.get("applicationRunId") == runId:
+        return dict(stored)
+    return {"applicationRunId": runId, "breakpoints": _settings(ctx)["breakpointsAtStart"], "held": False,
+            "pause": None, "pauseSequence": 0}
+
+
+def _setDebug(ctx, debug: dict) -> None:
+    transaction = ctx.memory.openTransaction()
+    transaction.set(_DEBUG, debug)
+    transaction.commit()
+
+
+def _pauseView(ctx, pause: dict) -> dict:
+    """A pause as the host shows it: with the paused prompt or raw output."""
+    record = _load(ctx.memory, _addressOf(pause["inferenceId"])) or {}
+    view = {key: pause[key] for key in ("pauseId", "phase", "inferenceId", "workId")}
+    if pause["phase"] == "output":
+        view["rawOutput"] = record.get("rawOutput")
+    else:
+        view["prompt"] = record.get("prompt")
+    return view
+
+
+def _pauseValid(ctx, pause: dict) -> bool:
+    """A prompt pause needs a prepared inference, an output pause a generated one."""
+    record = _load(ctx.memory, _addressOf(pause["inferenceId"]))
+    expected = "generated" if pause["phase"] == "output" else "prepared"
+    return isinstance(record, dict) and record.get("state") == expected
+
+
+def _clearPauseOf(ctx, inferenceId: str) -> None:
+    """Clears the pause on one inference (superseded or recorded as interrupted)."""
+    debug = _debugState(ctx, ctx.memory)
+    pause = debug["pause"]
+    if pause is not None and pause["inferenceId"] == inferenceId:
+        _setDebug(ctx, {**debug, "pause": None})
+        _note("breakpointCleared")
+        _diagnostic(f"breakpoint on {inferenceId} cleared: the inference was superseded or interrupted")
+
+
+def _pauseAt(ctx, debug: dict, inference: dict, phase: str) -> dict:
+    """Pauses at a breakpoint phase; the step then reports idle."""
+    sequence = debug["pauseSequence"] + 1
+    pause = {"pauseId": f"{debug['applicationRunId']}:p{sequence}", "phase": phase,
+             "inferenceId": inference["id"], "workId": inference.get("workId"), "continued": False}
+    _setDebug(ctx, {**debug, "pause": pause, "pauseSequence": sequence})
+    where = "before inference" if phase == "prompt" else "after generation of"
+    _diagnostic(f"paused {where} {inference['id']}")
+    _note("paused", pause=_pauseView(ctx, pause))
+    return {"next": "idle"}
+
+
+def changeBreakpoint(ctx, payload):
+    """Debugger actions, run as Jobs: mode, pause, continue, replace-prompt, replace-output, hold.
+
+    A pauseId names the pause the action was made against; if it is not the
+    current pause the action fails with StaleBreakpoint and changes nothing.
+    hold (used by the host to interrupt) pauses before a still prepared
+    inference, so the step does not start it again by itself.
+    """
+    payload = _requirePayload(payload, "action")
+    action = payload["action"]
+    debug = _debugState(ctx, ctx.memory)
+    pause = debug["pause"]
+    if action == "mode":
+        enabled = payload.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be true or false.")
+        _setDebug(ctx, {**debug, "breakpoints": enabled})
+        _note("breakpoints", enabled=enabled)
+        _diagnostic(f"breakpoint mode {'on' if enabled else 'off'} "
+                    "(pause before each inference and after each response)")
+        return {"breakpoints": enabled}
+    if action == "pause":
+        _setDebug(ctx, {**debug, "held": True})
+        _note("held", held=True)
+        _diagnostic("paused")
+        return {"held": True}
+    if action == "hold":
+        payload = _requirePayload(payload, "inferenceId")
+        record = _load(ctx.memory, _addressOf(payload["inferenceId"]))
+        if not (isinstance(record, dict) and record.get("state") == "prepared"):
+            return {"held": False}
+        if pause is not None and pause["inferenceId"] == record["id"] and pause["phase"] == "prompt":
+            if pause.get("continued"):
+                _setDebug(ctx, {**debug, "pause": {**pause, "continued": False}})
+            return {"held": True, "pauseId": pause["pauseId"]}
+        _pauseAt(ctx, debug, record, "prompt")
+        return {"held": True, "pauseId": _debugState(ctx, ctx.memory)["pause"]["pauseId"]}
+    if action not in ("continue", "replace-prompt", "replace-output"):
+        raise ValueError(f"Unknown breakpoint action {action!r}.")
+    pauseId = payload.get("pauseId")
+    if pauseId is not None and (pause is None or pause["pauseId"] != pauseId):
+        raise StaleBreakpoint("That breakpoint is no longer current.")
+    if pause is not None and not _pauseValid(ctx, pause):
+        state = "generated" if pause["phase"] == "output" else "prepared"
+        if action != "continue":
+            raise StaleBreakpoint("The paused inference changed; continue to clear the breakpoint.")
+        _setDebug(ctx, {**debug, "pause": None, "held": False})
+        _note("breakpointCleared")
+        _note("held", held=False)
+        _diagnostic(f"breakpoint on {pause['inferenceId']} is stale (the inference is no longer {state}); cleared")
+        return {"continued": True, "stale": True}
+    if action == "continue":
+        _setDebug(ctx, {**debug, "held": False,
+                        "pause": None if pause is None else {**pause, "continued": True}})
+        _note("held", held=False)
+        return {"continued": True}
+    if action == "replace-output":
+        if pause is None or pause["phase"] != "output":
+            raise StaleBreakpoint("No inference is paused after generation.")
+        replaceOutput(ctx, {"inferenceId": pause["inferenceId"], "rawOutput": _requirePayload(payload, "text")["text"]})
+        _diagnostic(f"output of {pause['inferenceId']} replaced by developer")
+        _note("pauseChanged", pause=_pauseView(ctx, pause))
+        return {"replaced": "output"}
+    if pause is None:
+        raise StaleBreakpoint("No inference is paused.")
+    if pause["phase"] == "output":
+        raise StaleBreakpoint("The paused inference has already run; its prompt cannot be replaced.")
+    replacePrompt(ctx, {"inferenceId": pause["inferenceId"], "prompt": _requirePayload(payload, "text")["text"]})
+    _diagnostic(f"prompt of {pause['inferenceId']} replaced by developer")
+    _note("pauseChanged", pause=_pauseView(ctx, pause))
+    return {"replaced": "prompt"}
+
+
+def describeDebugger(ctx, payload):
+    """Read-only: this run's debugger state, with the current pause as the host shows it."""
+    debug = _debugState(ctx, ctx.memory)
+    pause = debug["pause"]
+    return {"applicationRunId": debug["applicationRunId"], "breakpoints": debug["breakpoints"],
+            "held": debug["held"], "pause": None if pause is None else _pauseView(ctx, pause),
+            "continued": bool(pause and pause.get("continued"))}
+
+
+# ---------------------------------------------------------------------------
+# The declared step (aiBuddy.step@1)
+# ---------------------------------------------------------------------------
+
+def _findInference(view, state: str):
+    """The latest inference of an open undertaking that is in state, or None."""
+    for work in _openWork(view):
+        last = _lastInference(view, work)
+        if last is not None and last["state"] == state:
+            return last
+    return None
+
+
+def nextDueAt(view, now: str) -> str | None:
+    """The earliest future time at which scheduling can change by itself, or None.
+
+    notBefore of open, not suspended undertakings (periodic checks and
+    intentions included) and the expiry of unstarted ones.
+    """
+    times = []
+    for work in _openWork(view):
+        if work["state"] == "suspended":
+            continue
+        if work["notBefore"] and _secondsBetween(now, work["notBefore"]) > 0:
+            times.append(work["notBefore"])
+        if work["startedAt"] is None and work["expiresAt"] and _secondsBetween(now, work["expiresAt"]) > 0:
+            times.append(work["expiresAt"])
+    return min(times, key=_parseTime) if times else None
+
+
+def _idle(ctx, now: str) -> dict:
+    due = nextDueAt(ctx.memory, now)
+    return {"next": "idle"} if due is None else {"next": "at", "at": _parseTime(due).isoformat()}
+
+
+def _stepExecute(ctx, inference: dict, now: str) -> dict:
+    result = executeInference(ctx, {"inferenceId": inference["id"], "now": now})
+    link = _LINKS.get(ctx.identity.codeEntryInstanceId)
+    partial = "" if link is None else link.partialText(inference["id"])
+    record = _load(ctx.memory, _addressOf(inference["id"]))
+    _note("executed", inferenceId=inference["id"], workId=inference.get("workId"), result=result,
+          record=record, partial=partial)
+    return {"next": "now"}
+
+
+def _stepProcess(ctx, inference: dict, now: str) -> dict:
+    result = processInference(ctx, {"inferenceId": inference["id"], "now": now})
+    record = _load(ctx.memory, _addressOf(inference["id"]))
+    _note("processed", inferenceId=inference["id"], workId=inference.get("workId"), result=result,
+          record=record, outbox=pendingOutbox(ctx, None))
+    return {"next": "now"}
+
+
+def stepApplication(ctx, payload):
+    """The declared step: one phase per call, then a directive for the executor.
+
+    Order: a pause that was continued (its phase), a generated inference
+    (unless held by the output breakpoint), a prepared one (unless held by
+    the prompt breakpoint), then preparation of the next one. "now" after
+    progress; "idle" at a breakpoint, while the developer holds AI Buddy, or
+    with nothing eligible and nothing due; "at" the next due time.
+    """
+    now = _now(None)
+    debug = _debugState(ctx, ctx.memory)
+    if debug["held"]:
+        return {"next": "idle"}
+    pause = debug["pause"]
+    if pause is not None:
+        if not pause.get("continued"):
+            return {"next": "idle"}
+        _setDebug(ctx, {**debug, "pause": None})
+        _note("breakpointCleared")
+        if not _pauseValid(ctx, pause):
+            _diagnostic(f"breakpoint on {pause['inferenceId']} is stale; cleared, continuing")
+            return {"next": "now"}
+        record = _load(ctx.memory, _addressOf(pause["inferenceId"]))
+        if pause["phase"] == "output":
+            return _stepProcess(ctx, record, now)
+        return _stepExecute(ctx, record, now)
+    generated = _findInference(ctx.memory, "generated")
+    if generated is not None:
+        if debug["breakpoints"]:
+            return _pauseAt(ctx, debug, generated, "output")
+        return _stepProcess(ctx, generated, now)
+    prepared = _findInference(ctx.memory, "prepared")
+    if prepared is not None:
+        if debug["breakpoints"]:
+            return _pauseAt(ctx, debug, prepared, "prompt")
+        return _stepExecute(ctx, prepared, now)
+    result = prepareCycle(ctx, {"now": now})
+    _note("prepared", result=result)
+    if result.get("idle"):
+        return _idle(ctx, now)
+    return {"next": "now"}
+
+
+# ---------------------------------------------------------------------------
+# HostLink: the in-memory connection to the host adapter (never saved)
+# ---------------------------------------------------------------------------
+
+_LINKS: dict = {}  # codeEntryInstanceId -> HostLink of this loaded CodeEntry
+
+
+class HostLink:
+    """Run-scoped, in-memory connection between this CodeEntry and its host adapter.
+
+    Batches: every non-inspection AI Buddy invocation publishes one batch
+    when it ends, also when it raises: its Job id, capability, outcome and
+    the events it noted (and the directive, for the step). A batch describes
+    work whose Job has not been published yet; the host acts on it according
+    to the Job's terminal outcome. Listeners run on the executor worker
+    inside the Job and must only take note (non-blocking). The last
+    BACKLOG batches are kept for a host that attaches late.
+
+    Streaming: the running inference's partial output, readable from any thread.
+
+    Services: what onApplicationRun obtained for the launcher (frontend
+    channel and connection); sealed after the hook.
+    """
+
+    BACKLOG = 256
+
+    def __init__(self, applicationRunId: str) -> None:
+        self.applicationRunId = applicationRunId
+        self._lock = threading.Lock()
+        self._batches: deque = deque(maxlen=self.BACKLOG)
+        self._sequence = 0
+        self._listeners: list = []
+        self._services: dict = {}
+        self._sealed = False
+        self._inferenceId: str | None = None
+        self._running = False
+        self._fragments: list[str] = []
+        self.listenerFailures = 0
+
+    # batches --------------------------------------------------------------
+    def attach(self, listener) -> list[dict]:
+        """Adds a listener; returns the kept batches, in order, published before it was added."""
+        with self._lock:
+            self._listeners.append(listener)
+            return list(self._batches)
+
+    def detach(self, listener) -> None:
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+    def publish(self, batch: dict) -> None:
+        with self._lock:
+            self._sequence += 1
+            batch["sequence"] = self._sequence
+            self._batches.append(batch)
+            listeners = list(self._listeners)
+        for listener in listeners:
+            try:
+                listener(batch)
+            except Exception:  # noqa: BLE001 - a host listener never fails AI Buddy work.
+                self.listenerFailures += 1
+
+    # streaming ------------------------------------------------------------
+    def beginInference(self, inferenceId: str) -> None:
+        with self._lock:
+            self._inferenceId, self._running, self._fragments = inferenceId, True, []
+
+    def appendPartial(self, text: str) -> None:
+        with self._lock:
+            self._fragments.append(text)
+
+    def endInference(self) -> None:
+        with self._lock:
+            self._running = False
+
+    @property
+    def runningInference(self) -> str | None:
+        """Id of the inference streaming now, or None."""
+        with self._lock:
+            return self._inferenceId if self._running else None
+
+    def partialText(self, inferenceId: str | None = None) -> str:
+        """Partial output of the latest (or the named) inference, so far."""
+        with self._lock:
+            if inferenceId is not None and inferenceId != self._inferenceId:
+                return ""
+            return "".join(self._fragments)
+
+    # services -------------------------------------------------------------
+    def provide(self, name: str, value) -> None:
+        with self._lock:
+            if self._sealed:
+                raise RuntimeError("HostLink services are sealed.")
+            self._services[name] = value
+
+    def seal(self) -> None:
+        with self._lock:
+            self._sealed = True
+
+    def service(self, name: str):
+        """A service obtained by onApplicationRun, or None."""
+        with self._lock:
+            return self._services.get(name)
+
+
+def describeHostLink(ctx, payload):
+    """Read-only: this run's HostLink (an in-memory handle; nothing is changed)."""
+    link = _LINKS.get(ctx.identity.codeEntryInstanceId)
+    if link is None:
+        raise RuntimeError("AI Buddy has no HostLink for this run.")
+    return link
+
+
+# ---------------------------------------------------------------------------
 # Capabilities: developer inspection and intervention
 # ---------------------------------------------------------------------------
 
@@ -2456,12 +2882,15 @@ def changeSituation(ctx, payload):
     return result
 
 
+# The phases (prepareCycle, executeInference, processInference) are not
+# capabilities: only the declared step sequences them.
 CAPABILITIES = {
+    STEP_CAPABILITY: stepApplication,
     "aiBuddy.input.receive@1": receiveInput,
-    "aiBuddy.cycle.prepare@1": prepareCycle,
-    "aiBuddy.cycle.execute@1": executeInference,
-    "aiBuddy.cycle.process@1": processInference,
     "aiBuddy.cycle.recordInterrupted@1": recordInterrupted,
+    "aiBuddy.debug.breakpoint@1": changeBreakpoint,
+    "aiBuddy.debug.debugger.describe@1": describeDebugger,
+    "aiBuddy.host.link@1": describeHostLink,
     "aiBuddy.outbox.pending@1": pendingOutbox,
     "aiBuddy.outbox.acknowledge@1": acknowledgeOutbox,
     "aiBuddy.debug.prompt.replace@1": replacePrompt,
@@ -2530,36 +2959,108 @@ class _GuardedContext:
         return getattr(self._ctx, name)
 
 
-def _guarded(handler):
+def _guarded(handler, capabilityId: str, link: HostLink):
     """Wraps a capability so a raised exception never leaves a transaction open.
 
     Without this, a capability that raises after opening a transaction (for
     example on invalid developer input) leaves an active child transaction,
     and the platform cannot abort the Job's own transaction.
+
+    It also makes the invocation's clock current and, for an outermost
+    non-inspection invocation, publishes the invocation's batch to the
+    HostLink when it ends.
     """
     def invoke(ctx, payload):
         guarded = _GuardedContext(ctx)
+        clockToken = _INVOCATION.set(guarded)
+        outermost = not ctx.inspection and _JOURNAL.get() is None
+        journal: list = []
+        journalToken = _JOURNAL.set(journal) if outermost else None
+        batch = {"capabilityId": capabilityId, "outcome": "returned", "errorType": None, "error": None}
         try:
-            return handler(guarded, payload)
-        except BaseException:
+            result = handler(guarded, payload)
+            if capabilityId == STEP_CAPABILITY:
+                batch["directive"] = dict(result)
+            return result
+        except BaseException as error:
+            batch.update(outcome="raised", errorType=type(error).__name__, error=f"{type(error).__name__}: {error}")
             for transaction in reversed(guarded.memory.opened):
                 try:
                     transaction.abort()
                 except Exception:  # noqa: BLE001 - already committed or aborted.
                     pass
             raise
+        finally:
+            _INVOCATION.reset(clockToken)
+            if outermost:
+                _JOURNAL.reset(journalToken)
+                scope = currentExecutionScope()
+                batch["jobId"] = None if scope is None else scope.jobId
+                batch["events"] = journal
+                link.publish(batch)
 
     invoke.__name__ = handler.__name__
     invoke.__doc__ = handler.__doc__
     return invoke
 
 
+def _withClock(hook):
+    """Runs a lifecycle hook with its Context's clock current."""
+    def run(ctx, state):
+        token = _INVOCATION.set(ctx)
+        try:
+            return hook(ctx, state)
+        finally:
+            _INVOCATION.reset(token)
+
+    run.__name__ = hook.__name__
+    run.__doc__ = hook.__doc__
+    return run
+
+
 def onLoad(ctx):
-    """Registers AI Buddy capabilities, each guarded against leaked transactions."""
+    """Registers AI Buddy capabilities, each guarded; returns this run's HostLink as state."""
+    link = HostLink(ctx.identity.applicationRunId)
+    _LINKS[ctx.identity.codeEntryInstanceId] = link
     for capabilityId, handler in CAPABILITIES.items():
-        ctx.capabilities.register(capabilityId, _guarded(handler))
+        ctx.capabilities.register(capabilityId, _guarded(handler, capabilityId, link))
+    return link
 
 
+def onUnload(ctx, state):
+    """Forgets this CodeEntry's HostLink."""
+    _LINKS.pop(ctx.identity.codeEntryInstanceId, None)
+
+
+_FRONTEND_SERVICES = (("channel", "frontend.host.channel@1"), ("connection", "frontend.host.connection@1"))
+
+
+@_withClock
+def onApplicationRun(ctx, state):
+    """Applies startup model selection, then obtains and seals the frontend services.
+
+    frontend.host.channel@1 seals the served browser sources, so it is called
+    here, once, inside the run hook, and never through inspection.
+    """
+    model = ctx.config.get("aiBuddy", {}).get("modelAtStart")
+    if model is not None:
+        # The executor activates after this hook. A resumed prepared inference
+        # must already see the requested selection, without loading weights here.
+        selectLlm(ctx, {"model": model, "load": False})
+    link = state
+    if link is None:
+        return
+    try:
+        for name, capabilityId in _FRONTEND_SERVICES:
+            try:
+                link.provide(name, ctx.capabilities.call(capabilityId))
+            except LookupError:
+                break  # frontend.host is not part of this run
+    finally:
+        link.seal()
+
+
+@_withClock
 def onApplicationCreate(ctx, state):
     """Establishes a fresh AI Buddy: authoritative personality, empty personal memory."""
     personality = _validatePersonality(ctx.io.readJson(ctx.packRoot / "personality.json"))
@@ -2584,6 +3085,7 @@ _MIGRATIONS = {
 }
 
 
+@_withClock
 def onApplicationLoad(ctx, state):
     """Migrates restored state step by step to the current schema.
 

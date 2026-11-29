@@ -1,14 +1,16 @@
-# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 3
-"""Connects the AI Buddy loop to the browser frontend channel (frontend.host@0.1.0).
+# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 4
+"""Connects the AI Buddy host adapter to the browser frontend channel (frontend.host@0.1.0).
 
-This is the only AI Buddy module that knows the channel API. It turns loop
-events into tracks and browser Invocations into loop requests, and resolves
-each Invocation when the loop has applied it. It never calls the runtime:
-reads and interventions go through the loop's own thread-safe requests, which
-complete at the loop's next safe boundary.
+This is the only AI Buddy module that knows the channel API. It turns
+adapter events into tracks and browser Invocations into adapter requests:
+interventions and breakpoint actions become Jobs submitted to the platform
+executor, reads become inspection reads on the adapter's reader thread. Each
+Invocation resolves when its Job or read has completed. It never calls the
+runtime itself. The channel comes from AI Buddy's onApplicationRun hook.
 
 Tracks:
-    aibuddy.loop          state  loop flags (busy, paused, quiescent, breakpoints), published at once
+    aibuddy.loop          state  flags (busy, paused, quiescent, breakpoints, executor phase) from the
+                                 executor snapshot and the debugger state, published at once
     aibuddy.status        state  AI Buddy status summary (refreshed at the loop's next boundary)
     aibuddy.breakpoint    state  current pause (pauseId, phase, prompt/rawOutput) or null
     aibuddy.inference     state  running inference partial output, last finished summary
@@ -161,15 +163,18 @@ class FrontendBridge:
     def tick(self) -> None:
         """Publishes loop flags, live partial output, and (when dirty) a status/game refresh."""
         debug = self.loop.debug
-        flags = {"busy": self.loop.busy, "quiescent": self.loop.quiescent, "paused": debug.paused,
-                 "breakpoints": debug.breakBeforeInference, "interruptPolicy": self.loop.interruptPolicy}
+        snapshot = self.loop.executor.snapshot()
+        flags = {"busy": snapshot["current"] is not None, "quiescent": self.loop.quiescent, "paused": debug.paused,
+                 "breakpoints": debug.breakBeforeInference, "interruptPolicy": self.loop.interruptPolicy,
+                 "phase": snapshot["phase"]}
         if flags != self._lastLoopFlags:
             self._lastLoopFlags = flags
             self.channel.set("aibuddy.loop", flags)
             self._markDirty()
-        partial = self.loop.partialOutputSoFar if self.loop.busy else ""
-        key = (self.loop.busy, len(partial))
-        if self.loop.busy and key != self._lastPartial:
+        busy = flags["busy"]
+        partial = self.loop.partialOutputSoFar if busy else ""
+        key = (busy, len(partial))
+        if busy and key != self._lastPartial:
             self._lastPartial = key
             self.channel.set("aibuddy.inference", {"running": True, "partial": partial[-MAX_PARTIAL:], "last": self._lastRecord})
         with self._lock:
