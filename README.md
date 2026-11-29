@@ -1,6 +1,6 @@
 # Tertalis AI Buddy
 
-**Status: experimental terminal and browser application; checkpoints A-G implemented.**
+**Status: experimental terminal and browser application; checkpoints A-H implemented.**
 
 AI Buddy is a continuously running, locally oriented Tertalis AppPack with
 personality, memory, work scheduling, developer breakpoints, Minesweeper,
@@ -16,17 +16,20 @@ Voice features remain future work.
 ## Adopted platform
 
 This combined checkout adopts Tertalis/Tertalis `integration` commit
-`f26210af0d179dc29ecc0543cbbb035efa7ebc5d` (2026-11-27), replacing the
-historical synchronized baseline `f30c393f7d723f9f8a897ff74a054aed1a1e4cd4`.
-All 282 shared platform paths match that target. Platform `docs/`, `design/`
+`9cb9b39e431dcfbf6848e57ead820ba84aabc6ba` (2026-11-29), replacing the
+previous accepted platform `f26210af0d179dc29ecc0543cbbb035efa7ebc5d`.
+All 291 shared platform paths match that target. Platform `docs/`, `design/`
 and operational `ai-workflow/` files are excluded; the application routing
 stub and application-owned orientation are preserved.
 
-Independent Windows/Python 3.15 review: 1,891 combined tests passed. Affected
-Python Ruff checks, the platform Chromium five-View/restart/reload smoke,
-and an AI Buddy scripted-provider browser check passed. The application check
-covered inference details, diagnostic links, closing the viewer, and normal
-and cache-disabled refresh. This does not establish live model behavior.
+Independent Windows/Python 3.15 adoption check: 2,109 combined tests passed.
+Native tool verification and launcher help/list checks passed. A Chromium
+check using the real managed adapter with simulated process/readiness/HTTP
+passed model selection A to B, inference and record details using B, refresh,
+and Stop confirmation before model metadata arrives. No real model run is
+claimed. The new platform supplies Job cleanup containment, completion
+callbacks, clocks, and opt-in executor/lifecycle support. AI Buddy's own loop
+remains unchanged; executor-driven application adoption is separate work.
 
 ## Getting the development environment ready
 

@@ -1,4 +1,4 @@
-# file: backend/llm/executionSessions.py ; version: 8
+# file: backend/llm/executionSessions.py ; version: 11
 """Trusted LLM composition over ER-01, with no provider-specific realization.
 
 Binding/owner creation and adapter evidence are backend hooks, never Pack grants.
@@ -307,6 +307,7 @@ class LlmMutationScope:
         self.root = self if parent is None else parent.root
         self.receipts = []
         self.active = True
+        self.job = None
 
     def touch(self, handle):
         """Marks mutation only after admission; provisional handles exclude other roots."""
@@ -428,7 +429,11 @@ def jobExecutionBoundary(method):
         try:
             result = method(*args, **kwargs)
         except BaseException:
-            scope.resolve(False)
+            # The admitted Job (noted by runJob) is terminal by now and holds
+            # the real acceptance evidence, also for interrupts and typed
+            # cleanup failures raised after authoritative memory acceptance.
+            job = scope.job
+            scope.resolve(job is not None and job.terminal and job.authoritativeStateAccepted)
             raise
         else:
             scope.resolve(result.authoritativeStateAccepted)
@@ -438,6 +443,13 @@ def jobExecutionBoundary(method):
     return execute
 
 
+def noteJobMutation(job):
+    """Binds the admitted Job to the current Job mutation scope (see jobExecutionBoundary)."""
+    scope = _mutation.get()
+    if scope is not None and scope.parent is None:
+        scope.job = job
+
+
 def hostClosePreflight(method):
     """Stops new controlled work outside host lanes before legacy runtime teardown."""
     callSignature = signature(method)
@@ -445,7 +457,7 @@ def hostClosePreflight(method):
     def execute(host, *args, **kwargs):
         """Returns pending immediately instead of waiting across runtime mutation lanes."""
         bound = callSignature.bind(host, *args, **kwargs)
-        if method.__name__ == "stop":
+        if method.__name__ in ("stop", "_stopHost"):
             with host._lane:
                 host._stopping = True
                 from backend.llm.providerComposition import (requireNoPendingComposition, hasLifecycleWork,

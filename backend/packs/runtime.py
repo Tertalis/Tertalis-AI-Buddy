@@ -1,4 +1,4 @@
-# file: backend/packs/runtime.py ; version: 18
+# file: backend/packs/runtime.py ; version: 21
 from __future__ import annotations
 
 import hashlib
@@ -10,10 +10,12 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
+from backend.capabilities.runtime import requireCapabilityId
 from backend.context.codeEntryContext import CodeEntryIdentity
 from backend.llm.executionSessions import lifetimeBoundary
 from backend.llm.providerComposition import activateBatch, packUnloadBoundary
 from backend.core.runtimeIds import newRuntimeId
+from backend.orchestration.runtime import dispatchBoundary
 from backend.registration import RegistrationScope
 from backend.values.committed import CommittedValueLayer, CommittedValueTransaction
 
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
     from backend.application.applicationRuntime import ApplicationRuntime
 
 __all__ = [
+    "ApplicationDeclaration",
     "CODE_ENTRY_FORMATS",
     "CODE_ENTRY_ROLES",
     "DeclaredSourceEntry",
@@ -42,6 +45,7 @@ CODE_ENTRY_FORMATS = frozenset({PYTHON_SOURCE_FORMAT, JS_MODULE_FORMAT})
 CODE_ENTRY_ROLES = frozenset({"main", "library"})
 JS_SOURCE_LIMIT = 1024 * 1024
 _CODE_ENTRY_KEYS = frozenset({"id", "source", "format", "role"})
+_APPLICATION_KEYS = frozenset({"step"})
 _FORMAT_SUFFIXES = {PYTHON_SOURCE_FORMAT: (".py",), JS_MODULE_FORMAT: (".mjs",)}
 
 
@@ -73,6 +77,12 @@ class DeclaredSourceEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class ApplicationDeclaration:
+    """An AppPack's opt-in to platform-driven execution (CP-2.01)."""
+    step: str
+
+
+@dataclass(frozen=True, slots=True)
 class PackDefinition:
     """Immutable discovered Pack identity and ordered CodeEntry declarations."""
     packId: str
@@ -80,6 +90,7 @@ class PackDefinition:
     version: str
     root: Path
     codeEntries: tuple[CodeEntryDefinition, ...]
+    application: ApplicationDeclaration | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,7 +187,30 @@ class PackResolver:
             version=version,
             root=manifestPath.parent.resolve(),
             codeEntries=tuple(entries),
+            application=PackResolver._applicationDeclaration(packId, kind, manifest),
         )
+
+    @staticmethod
+    def _applicationDeclaration(packId: str, kind: str, manifest: dict) -> ApplicationDeclaration | None:
+        """Validates the optional "application" declaration (CP-2.01)."""
+        if "application" not in manifest:
+            return None
+        declaration = manifest["application"]
+        if kind != "appPack":
+            raise ValueError(f"Pack {packId!r}: only an appPack may declare \"application\".")
+        if not isinstance(declaration, dict):
+            raise ValueError(f"Pack {packId!r}: \"application\" must be an object.")
+        unknownKeys = set(declaration) - _APPLICATION_KEYS
+        if unknownKeys:
+            names = ", ".join(sorted(map(str, unknownKeys)))
+            raise ValueError(f"Pack {packId!r} \"application\" declares unknown key(s): {names}.")
+        if "step" not in declaration:
+            raise ValueError(f"Pack {packId!r} \"application\" requires \"step\".")
+        try:
+            step = requireCapabilityId(declaration["step"])
+        except (TypeError, ValueError) as err:
+            raise ValueError(f"Pack {packId!r} \"application.step\" is not a capability identity: {err}") from err
+        return ApplicationDeclaration(step=step)
 
     def _discover(self) -> dict[str, tuple[PackDefinition, ...]]:
         """Snapshots manifest discovery once, preserving distinct version candidates."""
@@ -246,6 +280,7 @@ class PackLoader:
         self._loadedPacks: list[_LoadedPack] = []
         self._activationBarrierReached = False
 
+    @dispatchBoundary
     @lifetimeBoundary
     def activate(self, plan: ManualActivationPlan) -> None:
         """Stage the full plan and compose outside lanes before its barrier."""
@@ -280,6 +315,7 @@ class PackLoader:
         self._activationBarrierReached = True
         self._runtime.trace("activation-plan-completed", attributes={"packIds": list(plan.packIds)})
 
+    @dispatchBoundary
     @lifetimeBoundary
     def activatePack(self, pack: PackDefinition) -> None:
         """Compose one new Pack batch without enlarging existing binding grants."""
@@ -396,6 +432,12 @@ class PackLoader:
             },
         )
 
+    def definingPack(self) -> PackDefinition | None:
+        """The active defining AppPack's definition, if it is loaded."""
+        appPackId = self._runtime.applicationRun.application.appPackId
+        matches = [loaded.pack for loaded in self._loadedPacks if loaded.pack.packId == appPackId]
+        return matches[0] if len(matches) == 1 else None
+
     def declaredEntries(self, entryFormat: str) -> tuple[DeclaredSourceEntry, ...]:
         """Returns recorded non-executed entries of one format over active Packs, in activation order."""
         if type(entryFormat) is not str or entryFormat not in CODE_ENTRY_FORMATS:
@@ -407,16 +449,19 @@ class PackLoader:
             if item.format == entryFormat
         )
 
+    @dispatchBoundary
     def invokeApplicationCreate(self, *, memoryView: CommittedValueTransaction) -> None:
         """Invokes the app creation hook within its supplied uncommitted memory view."""
         if not isinstance(memoryView, CommittedValueTransaction):
             raise TypeError("onApplicationCreate requires a CommittedValueTransaction memoryView.")
         self._invokeApplicationHook("onApplicationCreate", memoryView=memoryView)
 
+    @dispatchBoundary
     def invokeApplicationLoad(self) -> None:
         """Invokes the app load hook with a fresh, expiring invocation Context."""
         self._invokeApplicationHook("onApplicationLoad")
 
+    @dispatchBoundary
     def invokeApplicationRun(self) -> None:
         """Invokes the app run hook after activation without extending its Context lifetime."""
         self._invokeApplicationHook("onApplicationRun")
@@ -476,6 +521,7 @@ class PackLoader:
             attributes={"hook": hookName, "appPackId": loadedPack.pack.packId},
         )
 
+    @dispatchBoundary
     @packUnloadBoundary
     @lifetimeBoundary
     def close(self) -> None:
