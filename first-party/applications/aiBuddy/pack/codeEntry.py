@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 12
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 13
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -22,6 +22,7 @@ State layout (schema aibuddy.state@5):
     aibuddy/passive/cursor             how far passive memory processing has reviewed
     aibuddy/outbox/delivered           highest delivered outbox number
     aibuddy/debug                      debugger state of one ApplicationRun (run-scoped)
+    aibuddy/host/committed             commit evidence of the last step that changed state
     (each collection also has a "sequence" counter)
 
 Execution (application-execution step 6): the AppPack declares the step
@@ -41,6 +42,13 @@ HostLink is the in-memory, never saved, run-scoped connection to the host
 adapter: invocations publish what they did as batches, the running
 inference streams its partial output there, and the launcher reads the
 frontend services the onApplicationRun hook obtained.
+
+Commit evidence: a step that changed state also writes a token (run id and
+batch token) to aibuddy/host/committed in its own Job. The next AI Buddy
+invocation of the run (a Job or an inspection; all of them are serialized
+by the run lane, after the step's Job committed or rolled back) compares the
+committed token with the pending one and publishes a confirmation. So the
+host acts on a step's batch only when it is known to be committed.
 
 Things to do are undertakings of an activity. Eligibility (may it advance
 now?) is decided separately from selection (which eligible one advances?).
@@ -92,6 +100,7 @@ _SEQUENCES = {
 _WORK_OPEN = "aibuddy/work/open"
 _OUTBOX_DELIVERED = "aibuddy/outbox/delivered"
 _DEBUG = "aibuddy/debug"
+_HOST_COMMITTED = "aibuddy/host/committed"
 STEP_CAPABILITY = "aiBuddy.step@1"
 
 _MEMORY_DEFAULTS = {"recentLimit": 4, "automaticLimit": 5, "recallLimit": 5, "maxContinuations": 4}
@@ -216,6 +225,7 @@ def _allocate(transaction, kind: str) -> tuple[str, str]:
 # clock; and the event list of the running invocation, for its HostLink batch.
 _INVOCATION: ContextVar = ContextVar("aiBuddyInvocation", default=None)
 _JOURNAL: ContextVar = ContextVar("aiBuddyJournal", default=None)
+_ACTIVE: ContextVar = ContextVar("aiBuddyActiveInvocation", default=None)
 
 
 def _now(payload) -> str:
@@ -1616,6 +1626,10 @@ def recordInterrupted(ctx, payload):
     address = _addressOf(payload["inferenceId"])
     inference = _load(ctx.memory, address)
     if inference is None or inference["state"] != "prepared":
+        if payload.get("ifPrepared") is True:
+            # The cancellation came too late: the inference completed (or failed) on its own.
+            return {"inferenceId": payload["inferenceId"], "recorded": False,
+                    "state": None if inference is None else inference["state"]}
         raise RuntimeError("Only a prepared (cancelled) inference can be recorded as interrupted.")
     partial = payload.get("partialOutput")
     if partial is None:
@@ -1634,7 +1648,8 @@ def recordInterrupted(ctx, payload):
     transaction.set(_addressOf(work["id"]), {**work, "steps": [*work["steps"], step]})
     transaction.commit()
     _clearPauseOf(ctx, inference["id"])
-    return {"inferenceId": inference["id"], "workId": work["id"], "partialCharacters": len(partial)}
+    return {"inferenceId": inference["id"], "workId": work["id"], "partialCharacters": len(partial),
+            "recorded": True}
 
 
 def executeInference(ctx, payload):
@@ -1685,7 +1700,8 @@ def executeInference(ctx, payload):
         except Exception as error:
             raise RuntimeError(f"The model server cannot provide {model!r}: {type(error).__name__}: {error}") from error
     if link is not None:
-        link.beginInference(inference["id"])
+        scope = currentExecutionScope()
+        link.beginInference(inference["id"], None if scope is None else scope.jobId)
     try:
         result = ctx.llm.run(
             providerName=settings["providerName"],
@@ -2376,14 +2392,21 @@ class HostLink:
     """Run-scoped, in-memory connection between this CodeEntry and its host adapter.
 
     Batches: every non-inspection AI Buddy invocation publishes one batch
-    when it ends, also when it raises: its Job id, capability, outcome and
-    the events it noted (and the directive, for the step). A batch describes
-    work whose Job has not been published yet; the host acts on it according
-    to the Job's terminal outcome. Listeners run on the executor worker
-    inside the Job and must only take note (non-blocking). The last
-    BACKLOG batches are kept for a host that attaches late.
+    when it ends, also when it raises: its Job id, capability, outcome, the
+    events it noted and, for the step, the directive. A batch describes work
+    whose Job has not committed yet. A step batch that changed state carries
+    a token; the next invocation publishes a confirmation record for it
+    ({"kind": "confirmation", "token", "committed"}), see the module notes.
 
-    Streaming: the running inference's partial output, readable from any thread.
+    Order: every record gets the next sequence number, and listeners are
+    called under the link lock, so each listener sees records in sequence
+    order. attach() replays the kept records to the new listener first, under
+    the same lock, so no newer record can overtake them. Listeners run on the
+    thread that publishes (executor worker inside a Job, or an inspection
+    reader) and must only take note: never block, never call back into AI
+    Buddy. The last BACKLOG records are kept.
+
+    Streaming: the running inference's partial output and the Job streaming it.
 
     Services: what onApplicationRun obtained for the launcher (frontend
     channel and connection); sealed after the hook.
@@ -2396,42 +2419,83 @@ class HostLink:
         self._lock = threading.Lock()
         self._batches: deque = deque(maxlen=self.BACKLOG)
         self._sequence = 0
+        self._tokens = 0
+        self._pendingToken: int | None = None
         self._listeners: list = []
         self._services: dict = {}
         self._sealed = False
         self._inferenceId: str | None = None
+        self._jobId: str | None = None
         self._running = False
         self._fragments: list[str] = []
         self.listenerFailures = 0
 
-    # batches --------------------------------------------------------------
-    def attach(self, listener) -> list[dict]:
-        """Adds a listener; returns the kept batches, in order, published before it was added."""
+    # records --------------------------------------------------------------
+    def attach(self, listener) -> int:
+        """Replays the kept records to listener, then adds it; returns how many were replayed."""
         with self._lock:
+            kept = list(self._batches)
+            for batch in kept:
+                self._call(listener, batch)
             self._listeners.append(listener)
-            return list(self._batches)
+            return len(kept)
 
     def detach(self, listener) -> None:
         with self._lock:
             if listener in self._listeners:
                 self._listeners.remove(listener)
 
+    @property
+    def sequence(self) -> int:
+        """Sequence number of the latest record."""
+        with self._lock:
+            return self._sequence
+
     def publish(self, batch: dict) -> None:
         with self._lock:
-            self._sequence += 1
-            batch["sequence"] = self._sequence
-            self._batches.append(batch)
-            listeners = list(self._listeners)
-        for listener in listeners:
-            try:
-                listener(batch)
-            except Exception:  # noqa: BLE001 - a host listener never fails AI Buddy work.
-                self.listenerFailures += 1
+            self._publishLocked(batch)
+
+    def _publishLocked(self, batch: dict) -> None:
+        self._sequence += 1
+        batch["sequence"] = self._sequence
+        self._batches.append(batch)
+        for listener in self._listeners:
+            self._call(listener, batch)
+
+    def _call(self, listener, batch: dict) -> None:
+        try:
+            listener(batch)
+        except Exception:  # noqa: BLE001 - a host listener never fails AI Buddy work.
+            self.listenerFailures += 1
+
+    # commit evidence --------------------------------------------------------
+    def reserveToken(self) -> int:
+        """A fresh token for the step batch being finished (see the module notes)."""
+        with self._lock:
+            self._tokens += 1
+            return self._tokens
+
+    def publishPending(self, batch: dict) -> None:
+        """Publishes a step batch whose commit must be confirmed by the next invocation."""
+        with self._lock:
+            self._pendingToken = batch["token"]
+            self._publishLocked(batch)
+
+    def resolve(self, committed) -> None:
+        """Called at the start of every outermost invocation, under the run lane: the pending
+        token was committed exactly when the committed evidence names it."""
+        with self._lock:
+            token, self._pendingToken = self._pendingToken, None
+            if token is None:
+                return
+            ok = (isinstance(committed, dict) and committed.get("applicationRunId") == self.applicationRunId
+                  and committed.get("token") == token)
+            self._publishLocked({"kind": "confirmation", "token": token, "committed": ok})
 
     # streaming ------------------------------------------------------------
-    def beginInference(self, inferenceId: str) -> None:
+    def beginInference(self, inferenceId: str, jobId: str | None = None) -> None:
         with self._lock:
-            self._inferenceId, self._running, self._fragments = inferenceId, True, []
+            self._inferenceId, self._jobId, self._running, self._fragments = inferenceId, jobId, True, []
 
     def appendPartial(self, text: str) -> None:
         with self._lock:
@@ -2446,6 +2510,12 @@ class HostLink:
         """Id of the inference streaming now, or None."""
         with self._lock:
             return self._inferenceId if self._running else None
+
+    @property
+    def streaming(self) -> tuple[str, str | None] | None:
+        """(inferenceId, jobId of the step streaming it) while an inference streams, else None."""
+        with self._lock:
+            return (self._inferenceId, self._jobId) if self._running else None
 
     def partialText(self, inferenceId: str | None = None) -> str:
         """Partial output of the latest (or the named) inference, so far."""
@@ -2477,6 +2547,25 @@ def describeHostLink(ctx, payload):
     if link is None:
         raise RuntimeError("AI Buddy has no HostLink for this run.")
     return link
+
+
+def describeHostStart(ctx, payload):
+    """Read-only: one consistent starting point for a host adapter.
+
+    The debugger state, the committed delivery watermark and the undelivered
+    communication, all from the same committed view, and the HostLink
+    sequence at that moment: records up to it are already reflected here.
+    """
+    link = _LINKS.get(ctx.identity.codeEntryInstanceId)
+    return {"debugger": describeDebugger(ctx, None), "delivered": _load(ctx.memory, _OUTBOX_DELIVERED, 0),
+            "pending": pendingOutbox(ctx, None), "sequence": 0 if link is None else link.sequence}
+
+
+def confirmHost(ctx, payload):
+    """Read-only: an invocation that lets a pending step confirmation be published (the
+    guard does it before every invocation); returns the HostLink sequence."""
+    link = _LINKS.get(ctx.identity.codeEntryInstanceId)
+    return {"sequence": 0 if link is None else link.sequence}
 
 
 # ---------------------------------------------------------------------------
@@ -2891,6 +2980,8 @@ CAPABILITIES = {
     "aiBuddy.debug.breakpoint@1": changeBreakpoint,
     "aiBuddy.debug.debugger.describe@1": describeDebugger,
     "aiBuddy.host.link@1": describeHostLink,
+    "aiBuddy.host.start@1": describeHostStart,
+    "aiBuddy.host.confirm@1": confirmHost,
     "aiBuddy.outbox.pending@1": pendingOutbox,
     "aiBuddy.outbox.acknowledge@1": acknowledgeOutbox,
     "aiBuddy.debug.prompt.replace@1": replacePrompt,
@@ -2932,17 +3023,40 @@ def _validatePersonality(value) -> dict:
     return value
 
 
+class _TrackedTransaction:
+    """Forwards to a transaction facade, remembering whether it was committed."""
+
+    def __init__(self, transaction, owner: "_TrackedMemory") -> None:
+        self._transaction = transaction
+        self._owner = owner
+
+    def commit(self):
+        result = self._transaction.commit()
+        self._owner.committed += 1
+        return result
+
+    def openTransaction(self):
+        return self._owner._track(self._transaction.openTransaction())
+
+    def __getattr__(self, name):
+        return getattr(self._transaction, name)
+
+
 class _TrackedMemory:
-    """Forwards to a memory facade, remembering every transaction opened."""
+    """Forwards to a memory facade, remembering every transaction opened and how many committed."""
 
     def __init__(self, memory) -> None:
         self._memory = memory
         self.opened = []
+        self.committed = 0
+
+    def _track(self, transaction):
+        tracked = _TrackedTransaction(transaction, self)
+        self.opened.append(tracked)
+        return tracked
 
     def openTransaction(self):
-        transaction = self._memory.openTransaction()
-        self.opened.append(transaction)
-        return transaction
+        return self._track(self._memory.openTransaction())
 
     def __getattr__(self, name):
         return getattr(self._memory, name)
@@ -2966,21 +3080,33 @@ def _guarded(handler, capabilityId: str, link: HostLink):
     example on invalid developer input) leaves an active child transaction,
     and the platform cannot abort the Job's own transaction.
 
-    It also makes the invocation's clock current and, for an outermost
-    non-inspection invocation, publishes the invocation's batch to the
-    HostLink when it ends.
+    It also makes the invocation's clock current. An outermost invocation
+    (Job or inspection) first resolves the HostLink's pending step token from
+    the committed evidence; an outermost non-inspection invocation publishes
+    its batch when it ends, and a step that committed state also commits its
+    token as evidence (module notes).
     """
     def invoke(ctx, payload):
         guarded = _GuardedContext(ctx)
         clockToken = _INVOCATION.set(guarded)
-        outermost = not ctx.inspection and _JOURNAL.get() is None
+        first = _ACTIVE.get() is None
+        activeToken = _ACTIVE.set(True) if first else None
+        outermost = first and not ctx.inspection
         journal: list = []
         journalToken = _JOURNAL.set(journal) if outermost else None
         batch = {"capabilityId": capabilityId, "outcome": "returned", "errorType": None, "error": None}
         try:
+            if first:
+                link.resolve(_load(ctx.memory, _HOST_COMMITTED))
             result = handler(guarded, payload)
             if capabilityId == STEP_CAPABILITY:
                 batch["directive"] = dict(result)
+                if outermost and guarded.memory.committed:
+                    token = link.reserveToken()
+                    evidence = guarded.memory.openTransaction()
+                    evidence.set(_HOST_COMMITTED, {"applicationRunId": link.applicationRunId, "token": token})
+                    evidence.commit()
+                    batch["token"] = token
             return result
         except BaseException as error:
             batch.update(outcome="raised", errorType=type(error).__name__, error=f"{type(error).__name__}: {error}")
@@ -2992,12 +3118,17 @@ def _guarded(handler, capabilityId: str, link: HostLink):
             raise
         finally:
             _INVOCATION.reset(clockToken)
+            if first:
+                _ACTIVE.reset(activeToken)
             if outermost:
                 _JOURNAL.reset(journalToken)
                 scope = currentExecutionScope()
                 batch["jobId"] = None if scope is None else scope.jobId
                 batch["events"] = journal
-                link.publish(batch)
+                if "token" in batch:
+                    link.publishPending(batch)
+                else:
+                    link.publish(batch)
 
     invoke.__name__ = handler.__name__
     invoke.__doc__ = handler.__doc__

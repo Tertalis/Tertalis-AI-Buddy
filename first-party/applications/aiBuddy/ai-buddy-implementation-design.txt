@@ -1,5 +1,5 @@
 AI BUDDY - IMPLEMENTATION DESIGN
-Version 1.3 | 2026-11-29
+Version 1.4 | 2026-11-29
 
 Companion to the AI Buddy conceptual design, initial materialization
 requirements and handoff. This document records how the initial
@@ -466,13 +466,21 @@ Platform design: Tertalis design/working/application-execution-implementation-pl
        (never saved), read once through aiBuddy.host.link@1. Every
        non-inspection AI Buddy invocation publishes a batch (Job id,
        capability, outcome, events, the step's directive) when it ends. The
-       batch describes work not yet published, so the adapter acts on it
-       only after the Job's outcome is known: done callbacks for its own
-       Jobs, the executor snapshot (last fault, unsafe) for steps. Batches
-       carry what the host shows (prepared, executed, processed with the
-       record and pending outbox, pauses), so the adapter never needs an
-       inspection while the next step streams. The running inference
-       streams its partial output to the HostLink.
+       batch describes work not yet committed, so the adapter acts on it
+       only when the commit is known exactly: for its own Jobs the done
+       callback (Succeeded with accepted authoritative state); for a step,
+       a commit confirmation for that very batch (20.09). Nothing is inferred
+       from the executor snapshot. Batches carry what the host shows
+       (prepared, executed, processed with the record and pending outbox,
+       pauses), so the adapter needs no inspection while the next step
+       streams. The running inference streams its partial output, and the
+       id of the step Job streaming it, to the HostLink.
+       Every record has a sequence number; listeners are called under the
+       HostLink lock and attach() replays the kept records first under the
+       same lock, so the adapter sees records strictly in order. The adapter
+       starts from one inspection (aiBuddy.host.start@1): debugger state,
+       committed delivery watermark and undelivered entries from one
+       committed view, plus the HostLink sequence it reflects.
 20.05. The onApplicationRun hook calls frontend.host.channel@1 (which seals
        the served browser sources) and connection@1 when frontend.host is
        active, stores them in the HostLink and seals it; the launcher reads
@@ -481,19 +489,22 @@ Platform design: Tertalis design/working/application-execution-implementation-pl
        (the managed launcher's --model override), with load=false. This is
        before executor activation, so resumed work uses the requested model.
        Without an override the stored selection is retained.
-20.06. Delivery: the step never marks delivered. The adapter speaks pending
-       entries above the highest id it delivered, then submits
-       aiBuddy.outbox.acknowledge@1; one acknowledgement is in flight at a
-       time. After a restart unacknowledged entries are delivered again
-       (at-least-once).
+20.06. Delivery: the step never marks delivered. The adapter keeps
+       committed entries above its watermark and speaks them in id order;
+       the watermark is contiguous and advances per spoken entry. A failed
+       speech stops there and is retried after the next notification. It
+       acknowledges (aiBuddy.outbox.acknowledge@1) only through the
+       watermark, one acknowledgement in flight at a time; a failed
+       acknowledgement is retried only with newer delivery. After a restart
+       unacknowledged entries are delivered again (at-least-once).
 20.07. Quit: the executor is stopped first (external server: the running
        step is cancelled; managed: it may finish for up to 30 s, then it is
        cancelled), then the final save, then RuntimeHost.stop. An
        incomplete stop is reported and the launcher exits with 1.
 20.08. Known platform gaps, recorded for the platform: (a) hosts are not
        notified when the executor publishes a step's outcome or changes
-       phase; the adapter re-reads the snapshot every 2 ms during the short
-       publication window and waitQuiet re-checks the same way. (b) An
+       phase. Correctness no longer depends on it (20.09); only waitQuiet
+       (tests, shutdown) re-checks the snapshot every 2 ms. (b) An
        inspection waits for the run lane, so it waits for a running
        inference; the adapter reads on a reader thread and batches carry
        what it shows. (c) Saves also wait for the lane, so a save after a
@@ -503,3 +514,21 @@ Platform design: Tertalis design/working/application-execution-implementation-pl
        mirroring. Requests during a save coalesce into one follow-up save.
        Save completions and errors return to the mirror; waitQuiet includes
        pending saves so normal shutdown drains them before the final save.
+20.09. Commit confirmation of steps. A step whose Job changed state also
+       commits, in that Job, aibuddy/host/committed = {applicationRunId,
+       token}, and its batch carries the token. Every invocation of the run
+       is serialized by the run lane, so the next one (a Job or an
+       inspection) starts only after that Job committed or rolled back. At
+       its start the capability guard compares the committed evidence with
+       the pending token and publishes {"kind": "confirmation", token,
+       committed}. The adapter asks for aiBuddy.host.confirm@1 (an empty
+       inspection) so a confirmation also comes when no further step runs.
+       A step cancelled or failed after it returned is thus never presented,
+       spoken or acknowledged; an unsafe run (invocations refused) stays
+       unconfirmed. Steps that changed nothing write no evidence.
+20.10. Interruption: the adapter targets exactly the step Job streaming the
+       inference (HostLink). Under the cancel policy it queues
+       aiBuddy.cycle.recordInterrupted@1 (ifPrepared) and then the message,
+       and only then cancels, all under one lock so concurrent messages
+       stay FIFO. If the inference completed first, the record is a no-op
+       and the message follows the completed answer.

@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_execution.py ; version: 2
+# file: tests/first_party/applications/aiBuddy/test_execution.py ; version: 3
 """Application execution (step 6): AI Buddy's declared step under the platform executor.
 
 Step outcomes, due-time sleep, breakpoints and developer holds as idle,
@@ -26,8 +26,8 @@ def test_autosave_does_not_block_delivery_behind_the_next_inference(makeHarness,
     spoken = threading.Event()
     beginInference = h.driver.link.beginInference
 
-    def begin(identifier):
-        beginInference(identifier)
+    def begin(identifier, jobId=None):
+        beginInference(identifier, jobId)
         if identifier == "i000002":
             secondStarted.set()
 
@@ -92,12 +92,13 @@ def test_pending_saves_are_coalesced_and_drained_even_after_failure(makeHarness,
 def _record(harness) -> list[dict]:
     """Records the HostLink batches published from now on."""
     batches: list[dict] = []
-    harness.driver.link.attach(batches.append)
+    after = harness.driver.link.sequence
+    harness.driver.link.attach(lambda batch: batches.append(batch) if batch["sequence"] > after else None)
     return batches
 
 
 def _steps(batches) -> list[dict]:
-    return [batch for batch in batches if batch["capabilityId"] == STEP and batch["outcome"] == "returned"]
+    return [batch for batch in batches if batch.get("capabilityId") == STEP and batch["outcome"] == "returned"]
 
 
 def _snapshot(harness) -> dict:

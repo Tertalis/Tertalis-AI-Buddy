@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 13
+# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 14
 """Host adapter for an executor-driven AI Buddy run (application-execution step 6).
 
 The platform ApplicationExecutor runs AI Buddy: its declared step
@@ -10,15 +10,22 @@ Buddy semantics and never runs a Job itself. It
 - reads through invokeInspection, on a reader thread, so a caller is never
   blocked by a running inference (an inspection waits for the run lane);
 - mirrors what happened into DriverEvents: each AI Buddy invocation
-  publishes a batch to the run's HostLink, and the adapter acts on it once
-  the Job's terminal outcome is known (done callbacks for its own Jobs; the
-  executor snapshot for steps);
-- delivers deliberate communication on its own mirror thread, then submits
-  aiBuddy.outbox.acknowledge@1. One acknowledgement is in flight at a time
-  and nothing at or below the highest id already delivered is delivered
-  again; after a restart unacknowledged entries are delivered again
-  (at-least-once);
-- interrupts by cancelling the step Job that is streaming an inference;
+  publishes a batch to the run's HostLink, and the adapter acts on it only
+  when the Job is known to have committed: for its own Jobs from the done
+  callback (Succeeded with accepted authoritative state), for a step from
+  AI Buddy's commit confirmation for exactly that batch (never inferred from
+  the executor snapshot). An unconfirmed step batch is never presented, and
+  nothing in it is spoken or acknowledged;
+- starts from one consistent inspection (aiBuddy.host.start@1) and handles
+  HostLink records strictly in sequence order;
+- delivers deliberate communication on its own mirror thread, in id order
+  with a contiguous watermark that advances per spoken entry, then submits
+  aiBuddy.outbox.acknowledge@1 through the watermark (never through an entry
+  whose delivery failed). One acknowledgement is in flight at a time;
+  nothing at or below the watermark is delivered again in a run; after a
+  restart unacknowledged entries are delivered again (at-least-once);
+- interrupts by cancelling exactly the step Job that is streaming the
+  inference, after queueing the work that must follow it;
 - stands in executor pause for application quiescence (until G6).
 
 Threads: done callbacks and HostLink listeners run on the executor worker
@@ -27,16 +34,17 @@ pause, which never blocks). DriverEvents callbacks run on the mirror thread.
 Saves run serially on a separate worker, with repeated requests coalesced;
 waiting for the run lane must not hold up mirroring or delivery.
 
-Known platform gap: the executor publishes a step's outcome without telling
-hosts. After a step's batch the mirror re-reads the snapshot until the step
-is no longer current (a window of microseconds, re-checked every
-PUBLICATION_RECHECK seconds); waitQuiet re-checks the same way.
+Platform gap G-a (no host notification of step completion): correctness no
+longer depends on it (commit confirmation above). Only waitQuiet, used by
+tests and shutdown, re-checks the executor snapshot every PUBLICATION_RECHECK
+seconds.
 """
 from __future__ import annotations
 
 import queue
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -47,7 +55,6 @@ __all__ = ["BuddyLoop", "DriverEvents", "STEP_CAPABILITY"]
 
 STEP_CAPABILITY = "aiBuddy.step@1"
 PUBLICATION_RECHECK = 0.002
-PUBLICATION_LIMIT = 10.0
 _QUIET_PHASES = ("idle", "sleeping")
 _STOPPED_PHASES = ("paused", "faulted", "stopping", "stopped", "unsafe")
 
@@ -122,10 +129,15 @@ class BuddyLoop:
         self._jobs = 0                      # own Jobs not yet terminal (then their done note counts)
         self._notes: queue.SimpleQueue = queue.SimpleQueue()
         self._jobBatches: dict[str, dict] = {}
-        self._handledFault: str | None = None
-        self._deliveredThrough = 0
+        self._steps: deque = deque()        # step batches in sequence order, presented when settled
+        self._confirmed: dict[int, bool] = {}
+        self._startSequence = 0             # records up to it are reflected in the start snapshot
+        self._deliveredThrough = 0          # contiguous watermark: every id up to it was spoken
+        self._undelivered: dict[int, dict] = {}
         self._ackedThrough = 0
+        self._ackFailedThrough = 0          # a failed acknowledgement is retried only for newer delivery
         self._ackInFlight = False
+        self._submitLock = threading.Lock()
         self._holdAfterInferences = 0
         self._steppingHeld = False
         self._closed = False
@@ -135,8 +147,7 @@ class BuddyLoop:
         self._saveRequested = False
         self._thread = threading.Thread(target=self._mirror, name="aiBuddyMirror", daemon=True)
         self._take(("start",))
-        for batch in self.link.attach(self._onBatch):
-            self._take(("batch", batch))
+        self.link.attach(self._onBatch)  # replays kept records in order, under the link lock
         if start:
             self.start()
 
@@ -153,11 +164,19 @@ class BuddyLoop:
         Under the "cancel" policy a streaming inference is cancelled first; its
         partial output is recorded as an interrupted step before the message.
         """
-        receivedAt = self._now()
-        if self.interruptPolicy == "cancel":
-            self._interrupt(byInput=True)
-        self._submit("input", "aiBuddy.input.receive@1", {"text": text, "receivedAt": receivedAt},
-                     context={"text": text, "receivedAt": receivedAt})
+        with self._submitLock:      # FIFO: each message with its own interruption record
+            receivedAt = self._now()
+            target = self._streamingStep() if self.interruptPolicy == "cancel" else None
+            if target is not None:
+                inferenceId, _jobId = target
+                self._submit("recordInterrupted", "aiBuddy.cycle.recordInterrupted@1",
+                             {"inferenceId": inferenceId, "reason": "a new message arrived", "ifPrepared": True},
+                             context={"inferenceId": inferenceId})
+            self._submit("input", "aiBuddy.input.receive@1", {"text": text, "receivedAt": receivedAt},
+                         context={"text": text, "receivedAt": receivedAt})
+            if target is not None:
+                # Everything that must follow is queued, so it runs before any next step.
+                self.executor.cancel(target[1])
 
     def setBreakBeforeInference(self, enabled: bool) -> Future:
         """Breakpoint mode: pause before each inference (phase "prompt") and after
@@ -356,20 +375,27 @@ class BuddyLoop:
                     self.executor.pause()
         self._take(("batch", batch))
 
-    def _interrupt(self, *, byInput: bool) -> bool:
-        inferenceId = self.link.runningInference
+    def _streamingStep(self) -> tuple[str, str] | None:
+        """(inferenceId, jobId) of the step Job streaming an inference now, or None."""
+        streaming = self.link.streaming
         current = self.executor.snapshot()["current"]
-        if inferenceId is None or current is None or current["capabilityId"] != STEP_CAPABILITY:
-            return False
-        # Queued before the cancellation lands, so they run before the next step.
-        if byInput:
-            self._submit("recordInterrupted", "aiBuddy.cycle.recordInterrupted@1",
-                         {"inferenceId": inferenceId, "reason": "a new message arrived"},
-                         context={"inferenceId": inferenceId})
-        else:
+        if streaming is None or current is None or current["capabilityId"] != STEP_CAPABILITY:
+            return None
+        inferenceId, jobId = streaming
+        if jobId is None or jobId != current["jobId"]:
+            return None
+        return inferenceId, jobId
+
+    def _interrupt(self, *, byInput: bool = False) -> bool:
+        with self._submitLock:
+            target = self._streamingStep()
+            if target is None:
+                return False
+            inferenceId, jobId = target
+            # Queued before the cancellation lands, so it runs before the next step.
             self._submit("hold", "aiBuddy.debug.breakpoint@1", {"action": "hold", "inferenceId": inferenceId},
                          context={"inferenceId": inferenceId})
-        return self.executor.cancel(current["jobId"])
+            return self.executor.cancel(jobId)
 
     def _quietLocked(self) -> bool:
         if self._busy > 0:
@@ -413,63 +439,80 @@ class BuddyLoop:
             self._saveFinished(note[1])
         elif kind == "batch":
             batch = note[1]
-            if batch.get("capabilityId") == STEP_CAPABILITY:
-                self._stepBatch(batch)
+            if batch.get("kind") == "confirmation":
+                self._confirmed[batch["token"]] = batch["committed"]
+            elif batch.get("capabilityId") == STEP_CAPABILITY:
+                self._steps.append(batch)
+                if "token" in batch:
+                    self._confirmLater()
             elif batch.get("jobId") is not None:
                 self._jobBatches[batch["jobId"]] = batch
                 while len(self._jobBatches) > 256:     # Jobs this adapter did not submit
                     self._jobBatches.pop(next(iter(self._jobBatches)))
+            self._presentSteps()
         elif kind == "done":
             _kind, doneKind, handle, future, context = note
             self._jobDone(doneKind, handle, future, context, self._jobBatches.pop(handle.jobId, None))
+        self._deliverPending()
+
+    def _confirmLater(self) -> None:
+        """Lets the confirmation of a pending step be published even if no further step runs.
+        The next step does the same and may well come first; either way it is exact."""
+        with self._cond:
+            self._busy += 1
+        try:
+            future = self._reader.submit(self.runtime.invokeInspection, "aiBuddy.host.confirm@1")
+        except RuntimeError:            # closed
+            self._release()
+            return
+        future.add_done_callback(lambda _future: self._release())
 
     def _initialize(self) -> None:
-        """First mirror work: the debugger state of this run, then undelivered communication."""
-        debugger = self.runtime.invokeInspection("aiBuddy.debug.debugger.describe@1")
+        """First mirror work: one consistent view of this run's debugger and undelivered communication."""
+        start = self.runtime.invokeInspection("aiBuddy.host.start@1")
+        self._startSequence = start["sequence"]
+        debugger = start["debugger"]
         self.debug.breakBeforeInference = debugger["breakpoints"]
         self.debug.held = debugger["held"]
         if debugger["pause"] is not None and not debugger["continued"]:
             self.debug.pausedInference = dict(debugger["pause"])
-        status = self.runtime.invokeInspection("aiBuddy.debug.status@1")
-        self._deliveredThrough = self._ackedThrough = status["outboxDelivered"]
-        self._deliver(self.runtime.invokeInspection("aiBuddy.outbox.pending@1"), resend=True)
+            self.events.paused(dict(debugger["pause"]))
+        self._deliveredThrough = self._ackedThrough = start["delivered"]
+        self._remember(start["pending"])
 
-    def _publishedOutcome(self, jobId: str | None) -> tuple[str, dict | None]:
-        """Waits until the step Job is published, then classifies it from the snapshot."""
-        deadline = time.monotonic() + PUBLICATION_LIMIT
-        while True:
-            snapshot = self.executor.snapshot()
-            current = snapshot["current"]
-            if current is None or current["jobId"] != jobId:
-                break
-            if time.monotonic() > deadline or snapshot["unsafe"]:
-                return "unknown", None
-            with self._cond:
-                self._cond.wait(PUBLICATION_RECHECK)
-        fault = snapshot["lastFault"]
-        if fault is not None and fault["jobId"] == jobId:
-            return ("unsafe" if snapshot["unsafe"] else "failed"), fault
-        return "published", None
+    def _presentSteps(self) -> None:
+        """Presents step batches in order, each once its outcome is settled."""
+        while self._steps:
+            batch = self._steps[0]
+            if "token" in batch:
+                if batch["token"] not in self._confirmed:
+                    return                      # wait: nothing later overtakes it
+                committed = self._confirmed.pop(batch["token"])
+            else:
+                committed = batch["outcome"] == "returned"
+            self._steps.popleft()
+            self._stepBatch(batch, committed)
 
-    def _stepBatch(self, batch: dict) -> None:
-        outcome, fault = self._publishedOutcome(batch.get("jobId"))
+    def _stepBatch(self, batch: dict, committed: bool) -> None:
         events = batch["events"]
+        early = batch["sequence"] <= self._startSequence   # already reflected in the start snapshot
         if batch["outcome"] == "raised":
             self._showDiagnostics(events)
             if batch["errorType"] == "ExecutionCancelled":
                 self.lastPartialOutput = self.link.partialText()
-                return
-            if outcome in ("failed", "unsafe") and fault is not None and self._handledFault != batch["jobId"]:
-                self._handledFault = batch["jobId"]
-                self.events.diagnostic(f"step ended {outcome}: {fault['reason']}; driver paused"
-                                       + (" (/continue resumes)" if outcome == "failed" else ""))
+            elif not early:
+                self.events.diagnostic(f"step ended failed: {batch['error']}; driver paused (/continue resumes)")
             return
-        if outcome != "published":
-            self.events.diagnostic(f"step ended {outcome}"
-                                   + ("" if fault is None else f": {fault['reason']}") + "; driver paused")
+        if not committed:
+            # Cancelled (or failed) after the step returned: none of it happened.
+            self.lastPartialOutput = self.link.partialText()
+            if any(event["kind"] != "diagnostic" for event in events):
+                self.events.diagnostic("a step was cancelled before it committed; its results were discarded")
             return
         changed = False
         for event in events:
+            if early and event["kind"] not in ("diagnostic", "prepared", "executed", "processed"):
+                continue                        # debugger state comes from the start snapshot
             changed = self._stepEvent(event) or changed
         if changed:
             self._save()
@@ -574,28 +617,41 @@ class BuddyLoop:
             self.events.diagnostic(f"inference {identifier} {detail}undertaking continues")
         elif not result["communications"]:
             self.events.diagnostic(f"inference {identifier} concluded without communication")
-        self._deliver(event.get("outbox", []))
+        self._remember(event.get("outbox", []))
 
     # -- delivery -------------------------------------------------------------------
 
-    def _deliver(self, entries, *, resend: bool = False) -> None:
-        """Speaks entries above the highest delivered id, then acknowledges them."""
-        floor = self._ackedThrough if resend else self._deliveredThrough
-        fresh = [entry for entry in entries if _outboxNumber(entry["id"]) > floor]
-        for entry in fresh:
-            self.events.speak(entry["text"])
-        if fresh:
-            self._deliveredThrough = max(self._deliveredThrough, _outboxNumber(fresh[-1]["id"]))
-            self._acknowledge()
+    def _remember(self, entries) -> None:
+        """Keeps committed entries above the watermark until they are spoken."""
+        for entry in entries:
+            number = _outboxNumber(entry["id"])
+            if number > self._deliveredThrough:
+                self._undelivered.setdefault(number, entry)
+
+    def _deliverPending(self) -> None:
+        """Speaks the next contiguous entries; the watermark advances per spoken entry.
+        A failed delivery stops here and is retried after the next note."""
+        while self._deliveredThrough + 1 in self._undelivered:
+            entry = self._undelivered[self._deliveredThrough + 1]
+            try:
+                self.events.speak(entry["text"])
+            except Exception as error:  # noqa: BLE001 - retried; never acknowledged.
+                self.events.diagnostic(f"delivery of {entry['id']} failed ({type(error).__name__}: {error}); "
+                                       "it is retried")
+                break
+            del self._undelivered[self._deliveredThrough + 1]
+            self._deliveredThrough += 1
+        self._acknowledge()
 
     def _acknowledge(self) -> None:
-        if self._ackInFlight or self._deliveredThrough <= self._ackedThrough:
+        if self._ackInFlight or self._deliveredThrough <= max(self._ackedThrough, self._ackFailedThrough):
             return
         through = self._deliveredThrough
         try:
             self._submit("ack", "aiBuddy.outbox.acknowledge@1", {"throughId": f"o{through:06d}"},
                          context={"through": through})
         except Exception as error:  # noqa: BLE001 - stopping: delivered again after a restart.
+            self._ackFailedThrough = through
             self.events.diagnostic(f"delivery not acknowledged ({type(error).__name__}); "
                                    "it is delivered again after a restart")
             return
@@ -605,7 +661,7 @@ class BuddyLoop:
 
     def _jobDone(self, kind: str, handle, future, context, batch) -> None:
         state = handle.state.value
-        succeeded = handle.state is JobState.SUCCEEDED
+        succeeded = handle.state is JobState.SUCCEEDED and handle.authoritativeStateAccepted
         events = [] if batch is None else batch["events"]
         if succeeded:
             for event in events:
@@ -624,6 +680,7 @@ class BuddyLoop:
                 if not self._ackInFlight:
                     self._save()
             else:
+                self._ackFailedThrough = max(self._ackFailedThrough, context["through"])
                 self.events.diagnostic(f"acknowledge delivery ended {state}; it is delivered again after a restart")
             return
         if kind == "input":
@@ -640,7 +697,10 @@ class BuddyLoop:
             self._save()
             return
         if kind == "recordInterrupted":
-            if succeeded:
+            if succeeded and not handle.result["recorded"]:
+                self.events.diagnostic(f"inference {context['inferenceId']} was not interrupted: it had already "
+                                       f"ended ({handle.result['state']}); the message follows it")
+            elif succeeded:
                 self.events.diagnostic(
                     f"inference {context['inferenceId']} cancelled for new input; "
                     f"{handle.result['partialCharacters']} characters of partial output kept as an interrupted step")
