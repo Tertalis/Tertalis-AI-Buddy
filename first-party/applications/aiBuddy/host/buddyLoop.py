@@ -41,6 +41,7 @@ seconds.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import queue
 import threading
 import time
@@ -63,13 +64,13 @@ _STOPPED_PHASES = ("paused", "faulted", "stopping", "stopped", "unsafe")
 class DriverEvents:
     """Output callbacks. speak receives deliberate communication only."""
 
-    speak: callable = lambda text: None
-    diagnostic: callable = lambda text: None
-    paused: callable = lambda inference: None
-    inferenceFinished: callable = lambda record: None
-    received: callable = lambda text, receivedAt: None
-    breakpointCleared: callable = lambda: None
-    pauseChanged: callable = lambda inference: None
+    speak: Callable = lambda text: None
+    diagnostic: Callable = lambda text: None
+    paused: Callable = lambda inference: None
+    inferenceFinished: Callable = lambda record: None
+    received: Callable = lambda text, receivedAt: None
+    breakpointCleared: Callable = lambda: None
+    pauseChanged: Callable = lambda inference: None
 
 
 class _DebugView:
