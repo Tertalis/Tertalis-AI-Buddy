@@ -74,8 +74,9 @@
         // flashAttention: true,
         // cacheTypeK: "q8_0",
         // cacheTypeV: "q8_0",
-        // Optional: model thinking mode at startup: "on", "off" or "auto".
-        // serverReasoning: "off",
+        // AI Buddy uses explicit <thinking> blocks. Disable model-native reasoning.
+        // Requests also ask for this; support depends on the model/template/server.
+        "serverReasoning": "off",
       },
 
       // A second, smaller model you can switch to. Delete it if you only have one.

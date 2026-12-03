@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,7 +43,7 @@ class StubProvider:
     def stream(self, request):
         with open(self.log, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"formatId": request.query.formatId, "prompt": request.query.payload}) + "\\n")
-        item = self.responses.pop(0) if self.responses else "<say>default</say>"
+        item = self.responses.pop(0) if self.responses else "<thinking>Consider the current situation.</thinking><say>default</say>"
         if isinstance(item, dict) and item.get("fail"):
             raise LookupError(item["fail"])
         if isinstance(item, dict) and item.get("block"):
@@ -51,10 +52,17 @@ class StubProvider:
             while not request.cancellationSignal.requested and time.monotonic() < deadline:
                 time.sleep(0.01)
             raise OSError("stub transport stopped")
+        metadata = item.get("metadata", {}) if isinstance(item, dict) else {}
+        if isinstance(item, dict):
+            if item.get("metadataFirst"):
+                yield LlmStreamEvent(eventType="delta", metadata={"model": "stub"})
+            if item.get("reasoning"):
+                yield LlmStreamEvent(eventType="delta", metadata={"llamaCppReasoning": {"content": item["reasoning"]}})
+            item = item.get("text", "")
         for piece in (item[: len(item) // 2], item[len(item) // 2:]):
             if piece:
                 yield LlmStreamEvent(eventType="delta", text=piece)
-        yield LlmStreamEvent(eventType="completed")
+        yield LlmStreamEvent(eventType="completed", metadata=metadata)
 
 def onLoad(ctx):
     ctx.llm.registerProvider("stub", StubProvider(ctx.config["stubProvider"]))
@@ -100,6 +108,23 @@ def _loadManagedModule():
 managedModule = _loadManagedModule()
 
 
+def _scriptedResponse(text):
+    """Readable action fixtures emit the new wire contract; verbatim fixtures test errors."""
+    if text.lstrip().startswith("<thinking>"):
+        return text
+    text = re.sub(r"<think>.*?(?:</think>|\Z)", "", text, flags=re.DOTALL | re.IGNORECASE)
+    names = "say|recall|remember|continue|intend|choose|stop|rest|activity|rule|revise|reorder|retire|disregard|react|candidate|reveal|flag|unflag"
+    actions = re.compile(r"<(?P<tag>" + names + r")>.*?</(?P=tag)>|<(?:" + names + r")\s*/>", re.DOTALL | re.IGNORECASE)
+    commands = [match[0] for match in actions.finditer(text)]
+    thought = actions.sub("", text).strip() or "Consider recent experiences, input and possible actions."
+    return "<thinking>" + thought + "</thinking>" + "".join(commands)
+
+
+@pytest.fixture
+def scriptResponse():
+    return _scriptedResponse
+
+
 def _loadPackModule():
     """Imports the AppPack CodeEntry for its pure functions (e.g. the game engine)."""
     path = APP_ROOT / "pack" / "codeEntry.py"
@@ -138,12 +163,19 @@ class Harness:
                                 **({} if self.managed is None else {"providerComposers": (self.managed.composer,)}))
         self.host.start()
         self.closed = False
-        aiBuddy = {"providerName": "stub" if llama is None else "llama.cpp"}
+        aiBuddy = {"providerName": "stub" if llama is None else "llama.cpp", "proactive": {"enabled": False}}
         if memory is not None:
             aiBuddy["memory"] = memory
         aiBuddy.update(settings or {})
+        scripted = []
+        for response in responses:
+            if isinstance(response, str):
+                response = _scriptedResponse(response)
+            elif isinstance(response, dict) and "text" in response and not response.get("verbatim"):
+                response = {**response, "text": _scriptedResponse(response["text"])}
+            scripted.append(response)
         config = {"aiBuddy": aiBuddy,
-                  "stubProvider": {"responses": list(responses), "log": str(self.log)}}
+                  "stubProvider": {"responses": scripted, "log": str(self.log)}}
         plan = FRONTEND_PLAN if frontend else PLAN
         if llama is not None:
             plan = ManualActivationPlan(packIds=("llmDrivers.llamaCpp", *plan.packIds[1:]))
@@ -183,6 +215,7 @@ class Harness:
         self.driver.continueExecution()
         self.settle()
         while (self.driver.debug.pausedInference or {}).get("phase") == "output":
+            assert not self.driver.debug.pausedInference.get("formatError"), "Response format invalid; repair or explicitly retry."
             self.driver.continueExecution()
             self.settle()
 

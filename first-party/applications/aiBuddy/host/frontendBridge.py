@@ -138,11 +138,14 @@ class FrontendBridge:
         """Small list entry; the full record (prompt, output) is read on demand."""
         record = record if isinstance(record, dict) else {}
         timing = record.get("timing") if isinstance(record.get("timing"), dict) else {}
+        metrics = record.get("metrics") if isinstance(record.get("metrics"), dict) else {}
         sent = record.get("submittedPrompt", record.get("prompt"))
         return {
             "id": record.get("id"), "workId": record.get("workId"), "purpose": record.get("purpose"),
             "state": record.get("state"), "at": record.get("generatedAt") or _now(),
             "durationNs": timing.get("durationNs"),
+            "metrics": {key: metrics.get(key) for key in ("firstGenerationNs", "firstGenerationKind",
+                        "tokensPerSecond", "throughputSource", "latencySource")},
             "promptEdited": sent is not None and sent != record.get("builtPrompt", sent),
             "outputEdited": record.get("rawOutput") != record.get("generatedOutput", record.get("rawOutput")),
             "error": record.get("error"),
@@ -152,6 +155,7 @@ class FrontendBridge:
     def _pauseView(info: dict) -> dict:
         view = {key: info.get(key) for key in ("pauseId", "phase", "inferenceId", "workId")}
         view["text"] = info.get("rawOutput") if info.get("phase") == "output" else info.get("prompt")
+        view["formatError"] = info.get("formatError")
         return view
 
     def _markDirty(self) -> None:
@@ -174,9 +178,9 @@ class FrontendBridge:
         busy = flags["busy"]
         partial = self.loop.partialOutputSoFar if busy else ""
         key = (busy, len(partial))
-        if busy and key != self._lastPartial:
+        if key != self._lastPartial:
             self._lastPartial = key
-            self.channel.set("aibuddy.inference", {"running": True, "partial": partial[-MAX_PARTIAL:], "last": self._lastRecord})
+            self.channel.set("aibuddy.inference", {"running": busy, "partial": partial[-MAX_PARTIAL:] if busy else "", "last": self._lastRecord})
         with self._lock:
             refresh = self._dirty and not self._statusPending
             if refresh:
@@ -264,8 +268,15 @@ class FrontendBridge:
         if target == "aiBuddy.say":
             loop.submitInput(self._text(arguments, "text"))
             return {"queued": True}
+        if target == "aiBuddy.composition":
+            clientId, active = arguments.get("clientId"), arguments.get("active")
+            if type(clientId) is not str or not 1 <= len(clientId) <= 80 or type(active) is not bool:
+                raise _Refused("invalid-arguments", "Composition needs clientId (1-80 characters) and boolean active.")
+            return loop.setComposition(clientId, active)
         if target == "aiBuddy.continue":
             return loop.continueExecution(pauseId=pauseId)
+        if target == "aiBuddy.retry":
+            return loop.retryOutput(pauseId=pauseId)
         if target == "aiBuddy.replacePrompt":
             return loop.replacePrompt(self._text(arguments, "text"), pauseId=pauseId)
         if target == "aiBuddy.replaceOutput":

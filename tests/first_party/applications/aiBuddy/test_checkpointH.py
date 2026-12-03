@@ -111,6 +111,7 @@ def fakeLlama(tmp_path, monkeypatch):
         if url.endswith("/tokenize"):
             return _Response(b'{"tokens":[1,2,3]}')
         text = server["replies"].pop(0) if server["replies"] else "<say>default</say>"
+        text = "<thinking>Consider recent experiences and the input.</thinking>" + text
         return _Response(_stream(text, complete=server["complete"]))
 
     class Transport:

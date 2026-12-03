@@ -63,17 +63,29 @@ export function breakpointModel(pause) {
   if (!pause) return null;
   const output = pause.phase === 'output';
   return {pauseId: pause.pauseId, output, inferenceId: pause.inferenceId, workId: pause.workId, text: pause.text ?? '',
-    title: output ? 'Response received, not yet acted on' : 'About to run inference',
+    ...(pause.formatError ? {formatError: pause.formatError} : {}),
+    title: pause.formatError ? 'Invalid response - no actions applied' : output ? 'Response received, not yet acted on' : 'About to run inference',
     replaceTarget: output ? 'aiBuddy.replaceOutput' : 'aiBuddy.replacePrompt', replaceLabel: output ? 'Replace response' : 'Replace prompt'};
 }
 /** List/summary view of a finished inference (the bridge publishes summaries, not prompts). */
 export function inferenceSummary(summary) {
   if (!summary) return null;
   const ns = summary.durationNs ?? summary.timing?.durationNs;
-  const seconds = ns ? (ns / 1e9).toFixed(2) + ' s' : null;
+  const seconds = Number.isFinite(ns) && ns >= 0 ? (ns / 1e9).toFixed(2) + ' s' : null;
   const edits = [summary.promptEdited ? 'prompt edited' : null, summary.outputEdited ? 'response replaced' : null].filter(Boolean);
   return {id: summary.id, state: summary.state, seconds, workId: summary.workId ?? null, purpose: summary.purpose ?? null,
     edits, error: summary.error ?? null, at: summary.at ?? null};
+}
+/** Observed generation latency and provider throughput have independent boundaries. */
+export function inferencePerformance(record) {
+  const metrics = record?.metrics ?? {};
+  const latency = metrics.firstGenerationNs;
+  const speed = metrics.tokensPerSecond;
+  const first = Number.isFinite(latency) && latency >= 0 ? (latency / 1e9).toFixed(2) + ' s' : '\u2014';
+  const rate = Number.isFinite(speed) && speed >= 0 ? speed.toFixed(2) + ' tok/s' : '\u2014';
+  return {first, rate, label: 'to generation: ' + first + ' | generation: ' + rate,
+    title: 'Latency: LLM invocation to first observed content or reasoning; excludes model loading and queue time. '
+      + 'Speed: provider-reported generation timing. ' + (metrics.throughputSource ?? 'Speed unavailable.')};
 }
 /** Record ids as written in diagnostics and records (e.g. i000012, w000003, m000001). */
 export const RECORD_ID = /\b[a-z]\d{6}\b/g;
@@ -98,11 +110,25 @@ export function recordView(record) {
   if (record.generatedOutput !== undefined) sections.push({title: 'Received from the model', text: record.generatedOutput});
   if (record.rawOutput !== undefined && record.rawOutput !== record.generatedOutput) sections.push({title: 'Acted on (developer-replaced response)', text: record.rawOutput});
   if (record.error) sections.push({title: 'Error', text: String(record.error)});
+  if (record.formatError) sections.push({title: 'Response format error (no actions applied)', text: record.formatError});
+  if (record.interpretation?.contract === 'aibuddy.result.tags@7') {
+    sections.push({title: 'Explicit thinking', text: record.interpretation.thinking ?? ''});
+    sections.push({title: 'Action suffix', text: record.interpretation.actionText ?? ''});
+  }
   const ns = record.timing?.durationNs;
+  const performance = inferencePerformance(record);
   const meta = [
     ['state', record.state], ['undertaking', record.workId], ['purpose', record.purpose],
     ['model', [record.provider, record.model].filter(Boolean).join(' / ') || null],
-    ['duration', ns ? (ns / 1e9).toFixed(2) + ' s' : null], ['generated', record.generatedAt],
+    ['duration', Number.isFinite(ns) && ns >= 0 ? (ns / 1e9).toFixed(2) + ' s' : null],
+    ['time to generation (observed)', performance.first], ['generation speed', performance.rate],
+    ['first generation', record.metrics?.firstGenerationKind], ['speed source', record.metrics?.throughputSource],
+    ['composition', record.rendering?.root], ['configuration SHA-256', record.rendering?.configurationSha256],
+    ['expected response contract', record.resultContract],
+    ['rejected attempts', record.rejectedAttempts?.length ? String(record.rejectedAttempts.length) : null],
+    ['native reasoning policy', record.nativeReasoning?.policy],
+    ['native reasoning observed', record.nativeReasoning?.observed ? 'yes' : null],
+    ['rendered sections', record.rendering?.sections?.join(', ')], ['generated', record.generatedAt],
     ['interventions', Array.isArray(record.interventions) && record.interventions.length ? String(record.interventions.length) : null],
   ].filter(([, value]) => value !== null && value !== undefined && value !== '');
   return {kind: 'inference', sections, meta, json: record};

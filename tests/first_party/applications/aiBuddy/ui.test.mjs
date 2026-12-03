@@ -1,11 +1,60 @@
 // file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 3
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {conversation} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/conversation.mjs';
 import {readFileSync, readdirSync} from 'node:fs';
-import {breakpointModel, connectionLabel, inferenceSummary, INTERVENTIONS, lifecycleText, loopBadges, modelChoices, openWork, parsePayload, READS, recordView, splitRecordIds} from '../../../../first-party/applications/aiBuddy/pack/ui/model.mjs';
+import {breakpointModel, connectionLabel, inferencePerformance, inferenceSummary, INTERVENTIONS, lifecycleText, loopBadges, modelChoices, openWork, parsePayload, READS, recordView, splitRecordIds} from '../../../../first-party/applications/aiBuddy/pack/ui/model.mjs';
 
 const UI = new URL('../../../../first-party/applications/aiBuddy/pack/ui/', import.meta.url);
 const PACK = new URL('../../../../first-party/applications/aiBuddy/pack/', import.meta.url);
+
+test('draft presence signals immediately, renews without text, clears after send and restores on failure', async () => {
+  const saved = Object.fromEntries(['document', 'Node', 'window', 'setInterval', 'clearInterval'].map(key => [key, globalThis[key]]));
+  const elements = new Map(), timers = new Map(), calls = [], page = new Map();
+  let stateListener, timerId = 0, failSend = false;
+  class Element {
+    constructor() { this.value = ''; this.listeners = new Map(); this.children = []; this.scrollHeight = this.scrollTop = this.clientHeight = 0; }
+    addEventListener(name, callback) { this.listeners.set(name, callback); }
+    setAttribute(name, value) { if (name === 'id') elements.set(value, this); }
+    append(child) { this.children.push(child); }
+    replaceChildren() { this.children = []; }
+  }
+  Object.assign(globalThis, {
+    Node: Element,
+    document: {createElement: () => new Element(), createTextNode: text => text},
+    window: {addEventListener: (name, callback) => page.set(name, callback)},
+    setInterval: (callback, ms) => { assert.equal(ms, 10000); timers.set(++timerId, callback); return timerId; },
+    clearInterval: id => timers.delete(id),
+  });
+  try {
+    const session = {
+      tracks: {watch: (_name, callback) => callback(null)},
+      onState: callback => { stateListener = callback; callback('connected'); },
+      invoke: async (target, args) => { calls.push([target, args]); if (target === 'aiBuddy.say' && failSend) throw Error('failed'); },
+    };
+    conversation(session);
+    const input = elements.get('say-text');
+    input.value = 'private unfinished draft'; input.listeners.get('input')();
+    assert.equal(calls.length, 1); assert.equal(calls[0][1].active, true);
+    assert.deepEqual(Object.keys(calls[0][1]).sort(), ['active', 'clientId']);
+    for (let n = 0; n < 100; n++) input.listeners.get('input')();
+    assert.equal(calls.length, 1, 'keystrokes must not flood the bridge');
+    for (const renew of timers.values()) renew();
+    assert.equal(calls.length, 2);
+    stateListener('connected'); assert.equal(calls.length, 3);
+    await input.listeners.get('keydown')({key: 'Enter', shiftKey: false, preventDefault() {}});
+    // The key handler launches the async send; flush its completion.
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(calls.at(-1)[1].active, false); assert.equal(timers.size, 0);
+    input.value = 'retry draft'; input.listeners.get('input')(); failSend = true;
+    input.listeners.get('keydown')({key: 'Enter', shiftKey: false, preventDefault() {}});
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(input.value, 'retry draft'); assert.equal(timers.size, 1);
+    page.get('pagehide')(); assert.equal(calls.at(-1)[1].active, false); assert.equal(timers.size, 0);
+    page.get('pageshow')(); assert.equal(calls.at(-1)[1].active, true);
+    input.value = ''; input.listeners.get('input')(); assert.equal(calls.at(-1)[1].active, false);
+  } finally { Object.assign(globalThis, saved); }
+});
 
 test('loop badges and labels', () => {
   assert.deepEqual(loopBadges(null), [['starting', 'muted']]);
@@ -33,6 +82,44 @@ test('inference summary and payload parsing', () => {
 test('tool lists match the bridge allow-lists', () => {
   const bridge = readFileSync(new URL('../../../../first-party/applications/aiBuddy/host/frontendBridge.py', import.meta.url), 'utf8');
   for (const [capability] of [...READS, ...INTERVENTIONS]) assert.ok(bridge.includes('"' + capability + '"'), capability);
+});
+
+test('generation performance preserves zero, missing and invalid evidence', () => {
+  assert.equal(inferencePerformance({}).first, '\u2014');
+  assert.equal(inferencePerformance({}).rate, '\u2014');
+  const zero = inferencePerformance({metrics: {firstGenerationNs: 0, tokensPerSecond: 0}});
+  assert.equal(zero.first, '0.00 s');
+  assert.equal(zero.rate, '0.00 tok/s');
+  assert.equal(inferenceSummary({durationNs: 0}).seconds, '0.00 s');
+  for (const value of [-1, NaN, Infinity, '10', null, true]) {
+    const invalid = inferencePerformance({metrics: {firstGenerationNs: value, tokensPerSecond: value}});
+    assert.equal(invalid.first, '\u2014');
+    assert.equal(invalid.rate, '\u2014');
+  }
+  const measured = inferencePerformance({metrics: {firstGenerationNs: 1.25e9, tokensPerSecond: 40}});
+  assert.match(measured.label, /1.25 s.*40.00 tok\/s/);
+  assert.match(measured.title, /excludes model loading/);
+});
+
+test('record details identify composition and metric provenance', () => {
+  const record = recordView({id: 'i000001', metrics: {firstGenerationNs: 2e9, tokensPerSecond: 30,
+    firstGenerationKind: 'reasoning', throughputSource: 'provider'},
+    rendering: {root: 'active', configurationSha256: 'digest', sections: ['situation', 'actions']}});
+  assert.ok(record.meta.some(([key, value]) => key === 'time to generation (observed)' && value === '2.00 s'));
+  assert.ok(record.meta.some(([key, value]) => key === 'speed source' && value === 'provider'));
+  assert.ok(record.meta.some(([key, value]) => key === 'configuration SHA-256' && value === 'digest'));
+});
+
+test('invalid thought framing exposes repair state and explicit thought is separate from actions', () => {
+  const invalid = breakpointModel({phase: 'output', pauseId: 'p1', text: 'invalid', formatError: 'Missing thinking'});
+  assert.equal(invalid.formatError, 'Missing thinking');
+  assert.match(invalid.title, /no actions applied/);
+  const view = recordView({id: 'i000001', resultContract: 'aibuddy.result.tags@7',
+    interpretation: {contract: 'aibuddy.result.tags@7', thinking: 'Consider the latest experience.', actionText: '<say>Hello</say>'}});
+  assert.deepEqual(view.sections.map(item => item.title), ['Explicit thinking', 'Action suffix']);
+  assert.equal(view.sections[0].text, 'Consider the latest experience.');
+  const failed = recordView({id: 'i000001', formatError: 'Unclosed thinking'});
+  assert.match(failed.sections[0].title, /no actions applied/);
 });
 test('every UI module is declared, and sources stay text-only and ASCII', () => {
   const manifest = JSON.parse(readFileSync(new URL('manifest.json', PACK), 'utf8'));

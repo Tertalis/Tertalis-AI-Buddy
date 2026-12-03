@@ -59,6 +59,7 @@ Developer commands:
   /show             show the paused prompt, or the paused response
   /edit             edit the paused prompt or response in an editor, then /continue
   /continue  (/c)   continue from the breakpoint or a pause
+  /retry            retry an invalid generated response (retains the rejected attempt)
   /pause            stop starting new work at the next boundary
   /interrupt        cancel the running inference (it stays prepared and paused);
                     with the managed server use /interrupt! (see the limitation in README)
@@ -129,6 +130,11 @@ def _parseArgs(argv):
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--timeout", type=float, default=300.0, help="Per-inference timeout in seconds.")
+    parser.add_argument("--native-reasoning", choices=("off", "preserve"), default=None,
+                        help="Request native reasoning off (default), or preserve explicit provider settings.")
+    parser.add_argument("--prompt-template", type=str, help="Prompt template JSON5; relative to pack/.")
+    parser.add_argument("--prompt-parts", type=str, help="Prompt parts JSON5; relative to pack/.")
+    parser.add_argument("--prompt-overrides", type=str, help="Optional prompt overrides JSON5; relative to pack/.")
     parser.add_argument("--memory", type=json.loads, default=None, metavar="JSON",
                         help='Memory settings, e.g. \'{"recentLimit": 4, "automaticLimit": 5, '
                              '"recallLimit": 5, "maxContinuations": 4}\'.')
@@ -184,6 +190,12 @@ def _config(args, managedLlama=None) -> dict:
         aiBuddy.update(args.settings)
     if args.memory is not None:
         aiBuddy["memory"] = args.memory
+    if getattr(args, "native_reasoning", None) is not None:
+        aiBuddy["nativeReasoning"] = args.native_reasoning
+    for argument, key in (("prompt_template", "promptTemplate"), ("prompt_parts", "promptParts"),
+                          ("prompt_overrides", "promptOverrides")):
+        if getattr(args, argument, None) is not None:
+            aiBuddy[key] = getattr(args, argument)
     if managedLlama is not None and args.model is not None:
         aiBuddy["modelAtStart"] = args.model
     config = {"llamaCpp": llama, "aiBuddy": aiBuddy}
@@ -433,6 +445,8 @@ def main(argv=None) -> int:
                             console.diagnostic(f"{'response' if field == 'rawOutput' else 'prompt'} unchanged")
                 elif command in ("continue", "c"):
                     driver.continueExecution()
+                elif command == "retry":
+                    driver.retryOutput()
                 elif command == "pause":
                     driver.pause()
                 elif command in ("interrupt", "interrupt!"):

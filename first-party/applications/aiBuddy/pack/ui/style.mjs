@@ -41,12 +41,12 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; pad
 .hidden { display: none; }
 button.ref { padding: 0 4px; border: none; color: var(--accent); text-decoration: underline; font: inherit; }
 .inferences ol { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; }
-.inferences li { display: flex; gap: 8px; align-items: baseline; padding: 2px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.inferences li { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; padding: 2px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
 .inferences li .state-failed { color: var(--bad); }
 .viewer h2 { text-transform: none; letter-spacing: 0; }
 .viewer h3 { font-size: 12px; margin: 10px 0 4px; color: var(--muted); }
 .viewer dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 0; font-size: 12px; }
-.viewer dt { color: var(--muted); } .viewer dd { margin: 0; }
+.viewer dt { color: var(--muted); } .viewer dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
 #tool-select, #tool-payload { display: block; width: 100%; box-sizing: border-box; margin-bottom: 6px; }
 @media (max-width: 800px) { .app { grid-template-columns: 1fr; height: auto; } }
 `;

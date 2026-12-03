@@ -261,7 +261,7 @@ def test_quiescence_runs_nothing_and_restores_previous_activity(makeHarness):
     assert harness.read("aiBuddy.debug.status@1")["lifecycle"]["state"] == "inactive"
 
 
-def test_game_moves_in_a_paused_response_are_applied_only_after_continue(makeHarness, engine):
+def test_game_moves_in_a_paused_response_are_applied_only_after_continue(makeHarness, engine, scriptResponse):
     seed, _opened = _playableSeed(engine, 5, 5, 3)
     harness = makeHarness(["Corner first. <reveal>1,1</reveal>", "<stop>enough</stop>"],
                           settings={"activity": {"maxIdleSteps": 5}})
@@ -272,7 +272,7 @@ def test_game_moves_in_a_paused_response_are_applied_only_after_continue(makeHar
 
     harness.driver.continueExecution()
     harness.settle()
-    assert harness.outputPauses[0]["rawOutput"] == "Corner first. <reveal>1,1</reveal>"
+    assert harness.outputPauses[0]["rawOutput"] == scriptResponse("Corner first. <reveal>1,1</reveal>")
     assert _game(harness)["moves"] == []
 
     harness.driver.continueExecution()

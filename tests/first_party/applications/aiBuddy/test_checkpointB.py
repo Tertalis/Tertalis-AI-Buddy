@@ -128,12 +128,16 @@ def test_own_output_of_the_undertaking_is_not_returned_as_memory(makeHarness):
     assert second.count("alpha beta") == 1
 
 
-def test_tags_inside_think_and_unclosed_tags_are_not_actions(makeHarness):
+def test_tags_inside_think_and_unclosed_tags_are_not_actions(makeHarness, engine):
     harness = makeHarness(["<think><remember>secret</remember><recall>a</recall></think><remember>unclosed"])
     harness.run("x")
     assert harness.state.load("aibuddy/memories/sequence") == 0
     assert len(harness.providerPrompts()) == 1
-    assert _inference(harness, 1)["interpretation"]["warnings"] == ["unclosed-remember-ignored"]
+    assert _inference(harness, 1)["interpretation"]["warnings"] == []
+    legacy = engine.interpretResult("<think><remember>secret</remember><recall>a</recall></think><remember>unclosed",
+                                   contract=engine.LEGACY_RESULT_CONTRACT)
+    assert legacy["remember"] == [] and legacy["recalls"] == []
+    assert legacy["warnings"] == ["unclosed-remember-ignored"]
 
 
 def test_memories_survive_restart(makeHarness):

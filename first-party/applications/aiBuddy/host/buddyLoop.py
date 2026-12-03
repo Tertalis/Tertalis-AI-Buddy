@@ -47,7 +47,7 @@ import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from backend.orchestration import JobState
 
@@ -137,7 +137,12 @@ class BuddyLoop:
         self._ackedThrough = 0
         self._ackFailedThrough = 0          # a failed acknowledgement is retried only for newer delivery
         self._ackInFlight = False
-        self._submitLock = threading.Lock()
+        self._submitLock = threading.RLock()
+        self._pendingInputs = 0
+        self._userSequence = 0
+        self._suppressedOutbox = set()
+        self._compositionPending = 0
+        self._composingUntil = None
         self._holdAfterInferences = 0
         self._steppingHeld = False
         self._closed = False
@@ -172,11 +177,34 @@ class BuddyLoop:
                 self._submit("recordInterrupted", "aiBuddy.cycle.recordInterrupted@1",
                              {"inferenceId": inferenceId, "reason": "a new message arrived", "ifPrepared": True},
                              context={"inferenceId": inferenceId})
-            self._submit("input", "aiBuddy.input.receive@1", {"text": text, "receivedAt": receivedAt},
-                         context={"text": text, "receivedAt": receivedAt})
+            self._pendingInputs += 1
+            try:
+                self._submit("input", "aiBuddy.input.receive@1", {"text": text, "receivedAt": receivedAt},
+                             context={"text": text, "receivedAt": receivedAt})
+            except BaseException:
+                self._pendingInputs -= 1
+                raise
             if target is not None:
                 # Everything that must follow is queued, so it runs before any next step.
                 self.executor.cancel(target[1])
+
+    def setComposition(self, clientId: str, active: bool) -> Future:
+        """Publish draft presence only; block proactive delivery before its Job runs."""
+        if type(clientId) is not str or not 1 <= len(clientId) <= 80 or type(active) is not bool:
+            raise ValueError("Composition needs a clientId of 1-80 characters and boolean active.")
+        future: Future = Future()
+        with self._submitLock:
+            self._compositionPending += 1
+            if active:
+                # Conservative until the serialized Job returns its authoritative lease.
+                self._composingUntil = (datetime.fromisoformat(self._now()) + timedelta(seconds=45)).isoformat()
+            try:
+                self._submit("composition", "aiBuddy.input.composition@1", {"clientId": clientId, "active": active},
+                             future=future)
+            except BaseException:
+                self._compositionPending -= 1
+                raise
+        return future
 
     def setBreakBeforeInference(self, enabled: bool) -> Future:
         """Breakpoint mode: pause before each inference (phase "prompt") and after
@@ -197,6 +225,10 @@ class BuddyLoop:
         if self.executor.phase == "faulted" and not self.quiescent:
             self.executor.resume()
         return future
+
+    def retryOutput(self, *, pauseId: str | None = None) -> Future:
+        """Explicitly retry invalid generation with the same frozen prompt/contract."""
+        return self._breakpoint({"action": "retry", "pauseId": pauseId})
 
     def pause(self) -> Future:
         """Holds AI Buddy: no new step work after the current one; interventions still run."""
@@ -478,6 +510,10 @@ class BuddyLoop:
             self.debug.pausedInference = dict(debugger["pause"])
             self.events.paused(dict(debugger["pause"]))
         self._deliveredThrough = self._ackedThrough = start["delivered"]
+        self._userSequence = start.get("userSequence", 0)
+        with self._submitLock:
+            if not self._compositionPending:
+                self._composingUntil = start.get("composingUntil")
         self._remember(start["pending"])
 
     def _presentSteps(self) -> None:
@@ -633,14 +669,25 @@ class BuddyLoop:
         A failed delivery stops here and is retried after the next note."""
         while self._deliveredThrough + 1 in self._undelivered:
             entry = self._undelivered[self._deliveredThrough + 1]
-            try:
-                self.events.speak(entry["text"])
-            except Exception as error:  # noqa: BLE001 - retried; never acknowledged.
-                self.events.diagnostic(f"delivery of {entry['id']} failed ({type(error).__name__}: {error}); "
-                                       "it is retried")
-                break
-            del self._undelivered[self._deliveredThrough + 1]
-            self._deliveredThrough += 1
+            with self._submitLock:
+                proactive = "conversationUserSequence" in entry
+                if proactive and self._pendingInputs:
+                    break  # user input has priority even before its receipt Job runs
+                suppressed = entry.get("suppressed") or (proactive and entry["conversationUserSequence"] != self._userSequence)
+                if proactive and not suppressed and (self._compositionPending or (self._composingUntil and
+                        datetime.fromisoformat(self._now()) < datetime.fromisoformat(self._composingUntil))):
+                    break
+                try:
+                    if not suppressed:
+                        self.events.speak(entry["text"])
+                except Exception as error:  # noqa: BLE001 - retried; never acknowledged.
+                    self.events.diagnostic(f"delivery of {entry['id']} failed ({type(error).__name__}: {error}); "
+                                           "it is retried")
+                    break
+                if suppressed:
+                    self._suppressedOutbox.add(entry["id"])
+                del self._undelivered[self._deliveredThrough + 1]
+                self._deliveredThrough += 1
         self._acknowledge()
 
     def _acknowledge(self) -> None:
@@ -648,7 +695,11 @@ class BuddyLoop:
             return
         through = self._deliveredThrough
         try:
-            self._submit("ack", "aiBuddy.outbox.acknowledge@1", {"throughId": f"o{through:06d}"},
+            payload = {"throughId": f"o{through:06d}"}
+            skipped = sorted(item for item in self._suppressedOutbox if _outboxNumber(item) <= through)
+            if skipped:
+                payload["suppressedIds"] = skipped
+            self._submit("ack", "aiBuddy.outbox.acknowledge@1", payload,
                          context={"through": through})
         except Exception as error:  # noqa: BLE001 - stopping: delivered again after a restart.
             self._ackFailedThrough = through
@@ -672,10 +723,16 @@ class BuddyLoop:
         else:
             self._showDiagnostics(events)
         error = handle.error or RuntimeError(f"Job ended {state}")
+        if kind == "composition":
+            with self._submitLock:
+                self._compositionPending -= 1
+                if succeeded:
+                    self._composingUntil = handle.result["composingUntil"]
         if kind == "ack":
             self._ackInFlight = False
             if succeeded:
                 self._ackedThrough = max(self._ackedThrough, context["through"])
+                self._suppressedOutbox = {item for item in self._suppressedOutbox if _outboxNumber(item) > self._ackedThrough}
                 self._acknowledge()
                 if not self._ackInFlight:
                     self._save()
@@ -684,6 +741,10 @@ class BuddyLoop:
                 self.events.diagnostic(f"acknowledge delivery ended {state}; it is delivered again after a restart")
             return
         if kind == "input":
+            with self._submitLock:
+                self._pendingInputs -= 1
+                if succeeded:
+                    self._userSequence = max(self._userSequence, handle.result.get("userSequence", 0))
             if not succeeded:
                 self.events.diagnostic(f"receive input ended {state}: {type(error).__name__}: {error}")
                 return

@@ -26,7 +26,7 @@ def test_fresh_instance_has_authoritative_personality_and_empty_personal_memory(
         harness.close()
 
 
-def test_hello_breakpoint_edit_continue_and_exact_submitted_prompt(makeHarness):
+def test_hello_breakpoint_edit_continue_and_exact_submitted_prompt(makeHarness, scriptResponse):
     harness = makeHarness(["I should greet back. <say>Hello. Nice to meet you.</say>"])
     try:
         harness.driver.setBreakBeforeInference(True)
@@ -53,7 +53,7 @@ def test_hello_breakpoint_edit_continue_and_exact_submitted_prompt(makeHarness):
         assert record["submittedPrompt"] == edited
         assert [item["kind"] for item in record["interventions"]] == ["prompt-replaced"]
         assert record["interventions"][0]["by"] == "developer"
-        assert record["rawOutput"] == "I should greet back. <say>Hello. Nice to meet you.</say>"
+        assert record["rawOutput"] == scriptResponse("I should greet back. <say>Hello. Nice to meet you.</say>")
         assert record["timing"]["durationNs"] >= 0
         assert harness.spoken == ["Hello. Nice to meet you."]
     finally:
@@ -78,14 +78,16 @@ def test_only_deliberate_communication_becomes_speech_and_is_delivered_once(make
         harness.close()
 
 
-def test_declining_to_communicate_is_valid(makeHarness):
+def test_declining_to_communicate_is_valid(makeHarness, engine):
     harness = makeHarness(["The user only tested the keyboard. Nothing to say.",
                                  "<think><say>not deliberate</say></think>", "<say>unclosed"])
     try:
         harness.run("asdf", "x", "y")
         assert harness.spoken == []
         assert [record["state"] for record in harness.finished] == ["completed"] * 3
-        assert harness.finished[2]["interpretation"]["warnings"] == ["unclosed-say-ignored"]
+        assert harness.finished[2]["interpretation"]["warnings"] == []
+        legacy = engine.interpretResult("<say>unclosed", contract=engine.LEGACY_RESULT_CONTRACT)
+        assert legacy["warnings"] == ["unclosed-say-ignored"]
         assert harness.state.load("aibuddy/work/open") == []
     finally:
         harness.close()
@@ -201,7 +203,7 @@ def test_save_and_restore_preserve_state_and_reoffer_prepared_inference(makeHarn
         second.close()
 
 
-def test_breakpoint_mode_pauses_after_the_response_before_acting_on_it(makeHarness):
+def test_breakpoint_mode_pauses_after_the_response_before_acting_on_it(makeHarness, scriptResponse):
     harness = makeHarness(["Greeting back. <say>Hi.</say>"])
     harness.driver.setBreakBeforeInference(True)
     harness.run("Hello")
@@ -211,18 +213,18 @@ def test_breakpoint_mode_pauses_after_the_response_before_acting_on_it(makeHarne
     harness.settle()
     assert len(harness.outputPauses) == 1
     paused = harness.outputPauses[0]
-    assert paused["rawOutput"] == "Greeting back. <say>Hi.</say>"
+    assert paused["rawOutput"] == scriptResponse("Greeting back. <say>Hi.</say>")
     assert harness.spoken == []
     assert harness.state.load(f"aibuddy/inferences/{paused['inferenceId']}")["state"] == "generated"
 
-    harness.driver.replaceOutput("Greeting back. <say>Edited hi.</say>")
+    harness.driver.replaceOutput(scriptResponse("Greeting back. <say>Edited hi.</say>"))
     harness.driver.continueExecution()
     harness.settle()
     assert harness.spoken == ["Edited hi."]
     record = harness.state.load(f"aibuddy/inferences/{paused['inferenceId']}")
     assert record["state"] == "completed"
-    assert record["generatedOutput"] == "Greeting back. <say>Hi.</say>"
-    assert record["rawOutput"] == "Greeting back. <say>Edited hi.</say>"
+    assert record["generatedOutput"] == scriptResponse("Greeting back. <say>Hi.</say>")
+    assert record["rawOutput"] == scriptResponse("Greeting back. <say>Edited hi.</say>")
     assert [(item["kind"], item["by"]) for item in record["interventions"]] == [("output-replaced", "developer")]
 
 

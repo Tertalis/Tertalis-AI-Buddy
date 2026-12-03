@@ -1,6 +1,6 @@
 # AI Buddy
 
-**Status: experimental. Checkpoints A to F verified by the user on Python 3.15; Checkpoint G (browser UI) accepted; Checkpoint H (platform-managed llama.cpp with model selection) added, not yet run against a real llama-server.**
+**Status: experimental. Checkpoints A to F verified by the user on Python 3.15; browser UI and managed llama.cpp implemented. A two-call Qwen3 4B check of explicit thinking and recent-experience use passed locally; broader model behavior remains experimental.**
 
 AI Buddy is a continuously running AI companion built as a Tertalis AppPack.
 Requirements and design: `ai-buddy-conceptual-design.txt`,
@@ -25,10 +25,44 @@ are off (unless `--break`) and nothing is paused.
 
 ## What it does (Checkpoints A to F)
 
-- Creates an instance with an authoritative personality (`pack/personality.json`,
+When active and otherwise idle, Buddy starts a conversational episode after
+15 seconds. It gives runnable tasks/background work priority and waits at least
+60 seconds after a delivered initiation before another. After five unanswered
+initiations, the fifth politely closes and Buddy rests. It may rest earlier.
+Internal thinking/recall steps and multiple speech fragments in one turn do not
+count as extra initiations. A user reply ends the episode and suppresses unsent
+proactive speech. Deliberate rest never wakes itself for conversation.
+
+A nonempty browser message draft pauses proactive scheduling and unsent proactive
+speech, including a generation already in progress. The browser sends presence
+only (no draft text) immediately, then renews every 10 seconds. Clearing the draft
+restores the initial quiet grace. Lost/closed browsers release their hold when
+the 45-second lease expires; multiple windows have independent leases. Typing
+does not record a message, reset the five-initiation budget, block ordinary work
+or wake a resting Buddy. Sending the message still ends the unanswered episode.
+
+Edit `pack/conversation.json5` to change `enabled`, `initialDelaySeconds`,
+`intervalSeconds` or `maxInitiations`, then restart. Runtime `aiBuddy.proactive`
+settings can override these defaults. Timing must be positive and at most one
+day; the initiation limit is an integer from 1 to 20. Prompt guidance and closing
+wording are the `conversation.*` phrases in `pack/prompt-parts.json5`.
+Counts and deadlines survive saves/restarts. Failed/uncertain delivery holds
+follow-ups; the existing transport remains at least once across restarts.
+Silent completion or provider failure ends the episode and rests without retrying
+automatically. Explicit wake/activation or actual user participation permits a
+fresh episode; periodic work and debugger resume do not reset its budget.
+The Situation panel and status inspection include the episode state/count.
+
+- Creates an instance with an authoritative personality (`pack/personality.json5`,
   copied into Application state at creation) and empty personal memory.
 - Records each user message almost literally and establishes a thing to do.
 - Builds a fresh, situation-first prompt for every inference. No chat history.
+- Requires one nonempty `<thinking>...</thinking>` block before commands in
+  newly prepared inferences. Thinking first considers latest experiences and
+  changes, then input and the possible action. Commands inside thoughts are data.
+  Thought-only silence is valid. Invalid responses pause before any action;
+  `/edit` and `/continue` repair/revalidate, or `/retry` explicitly regenerates
+  with the same prompt and retains the rejected attempt. No automatic retry loop.
 - Breakpoint mode (`/break on` or `--break`) pauses twice per inference:
   before it (`/show` and `/edit` the prompt) and after the model answers but
   before anything in the answer is acted on (the response is printed; `/edit`
@@ -109,7 +143,8 @@ are off (unless `--break`) and nothing is paused.
 ## Layout
 
 ```
-pack/          AppPack (manifest, codeEntry.py, personality.json, rules.json,
+pack/          AppPack (manifest, codeEntry.py, personality.json5, rules.json,
+               prompt-template.json5, prompt-parts.json5,
                ui/ browser UI CodeEntries)
 host/buddyLoop.py       host adapter: submits Jobs to the executor, inspection reads,
                         mirrors steps into events, delivery and acknowledgement
@@ -170,6 +205,27 @@ By default the most recently used instance is loaded; `--new` creates another.
 
 Plain lines are messages to AI Buddy. `/help` lists developer commands.
 Lines prefixed with `[diag]` are diagnostics, never AI Buddy speech.
+
+## Prompt configuration and inference metrics
+
+Prompt order, wording and command descriptions are editable in the JSON5 files
+under `pack/`. See [Prompt configuration](prompt-configuration.md) for the format,
+overrides, paths and saved-instance compatibility. Restart to apply changes.
+
+The browser's Inference section, recent history and record viewer show total
+provider duration, observed time to generation and generation tokens/second.
+Time to generation starts immediately before the LLM invocation and ends at the
+first nonempty content or reasoning delta; it excludes queue time, model loading
+and breakpoint pauses. Metadata-only events do not count. A provider that hides
+reasoning can expose only the first observable content, not the server's exact
+first-token time. Record details identify which kind was observed.
+
+Speed uses valid llama.cpp `timings.predicted_n / timings.predicted_ms`, or its
+reported `predicted_per_second`. It never uses chunk or word counts, or divides
+tokens by the total request duration. Missing/invalid evidence and older records
+show an unavailable marker. Failed/cancelled calls receive no successful metrics.
+Only small numeric evidence is retained, without copying private reasoning
+metadata. Metrics do not alter the managed-cancellation limitation.
 
 ## Verification
 

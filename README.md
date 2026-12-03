@@ -10,7 +10,16 @@ configuration, developer commands and experimental limits.
 
 The AppPack and terminal launcher live under `first-party/applications/aiBuddy/`;
 application tests live under `tests/first_party/applications/aiBuddy/`.
-The browser UI includes recent inference history and on-demand record details.
+The browser UI includes recent inference history and on-demand record details,
+with observed generation latency and provider generation throughput when available.
+Prompt composition and wording are editable through Application JSON5 templates;
+see the application README for overrides and saved-instance behavior.
+Active, otherwise-idle Buddy can initiate conversation, with five unanswered
+delivered initiations including a polite closing before rest. Timing and limits
+are editable in `first-party/applications/aiBuddy/pack/conversation.json5`.
+New responses require an explicit thinking block before actions; invalid output
+pauses for repair or an explicit retry. Latest-experience snapshots and native
+reasoning request controls are documented in the Application configuration guide.
 Voice features remain future work.
 
 ## Adopted platform
@@ -28,8 +37,9 @@ check using the real managed adapter with simulated process/readiness/HTTP
 passed model selection A to B, inference and record details using B, refresh,
 and Stop confirmation before model metadata arrives. No real model run is
 claimed. The new platform supplies Job cleanup containment, completion
-callbacks, clocks, and opt-in executor/lifecycle support. AI Buddy's own loop
-remains unchanged; executor-driven application adoption is separate work.
+callbacks, clocks, and opt-in executor/lifecycle support. The later accepted
+Application revision `9bfd07c4` uses executor-driven steps with ordered delivery
+and interruption handling, retaining this exact platform dependency.
 
 ## Getting the development environment ready
 

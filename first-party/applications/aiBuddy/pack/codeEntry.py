@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 13
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 16
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -23,6 +23,8 @@ State layout (schema aibuddy.state@5):
     aibuddy/outbox/delivered           highest delivered outbox number
     aibuddy/debug                      debugger state of one ApplicationRun (run-scoped)
     aibuddy/host/committed             commit evidence of the last step that changed state
+    aibuddy/conversation               versioned proactive episode/count/deadlines
+    aibuddy/conversation-user-sequence  actual user-participation sequence
     (each collection also has a "sequence" counter)
 
 Execution (application-execution step 6): the AppPack declares the step
@@ -62,12 +64,20 @@ produced by inference is ever mapped to them.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
+import json
+import string
+import time
+from pathlib import Path
+
+import json5
 import math
 import random
 import re
 import threading
 from collections import deque
+from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
@@ -78,7 +88,8 @@ from backend.orchestration.cancellation import ExecutionCancelled
 from backend.values import MISSING
 
 STATE_SCHEMA = "aibuddy.state@5"
-RESULT_CONTRACT = "aibuddy.result.tags@6"
+LEGACY_RESULT_CONTRACT = "aibuddy.result.tags@6"
+RESULT_CONTRACT = "aibuddy.result.tags@7"
 RETRIEVAL_METHOD = "aibuddy.retrieval.lexical@1"
 SCHEDULING_POLICY = "aibuddy.scheduling.tiers@1"
 
@@ -101,14 +112,17 @@ _WORK_OPEN = "aibuddy/work/open"
 _OUTBOX_DELIVERED = "aibuddy/outbox/delivered"
 _DEBUG = "aibuddy/debug"
 _HOST_COMMITTED = "aibuddy/host/committed"
+_PROACTIVE = "aibuddy/conversation"
+_USER_SEQUENCE = "aibuddy/conversation-user-sequence"
+_COMPOSITION = "aibuddy/composition"
+_COMPOSITION_LEASE_SECONDS = 45
 STEP_CAPABILITY = "aiBuddy.step@1"
 
 _MEMORY_DEFAULTS = {"recentLimit": 4, "automaticLimit": 5, "recallLimit": 5, "maxContinuations": 4}
 _DEFAULT_TIME_PRESSURE = [
-    {"afterSeconds": 3, "text": "You have spent {seconds} seconds thinking about this. If you are ready, conclude."},
-    {"afterSeconds": 30, "text": "You have spent {seconds} seconds thinking about this. "
-                                 "Unless it genuinely needs more thought, conclude now."},
-    {"afterSeconds": 120, "text": "You have spent {seconds} seconds on this. Conclude now with what you have."},
+    {"afterSeconds": 3, "phrase": "thinking.pressure.review"},
+    {"afterSeconds": 30, "phrase": "thinking.pressure.focus"},
+    {"afterSeconds": 120, "phrase": "thinking.pressure.conclude"},
 ]
 _STATE_LIMIT = 3
 _ACTIVITY_DEFAULTS = {"maxSteps": 100, "maxIdleSteps": 3, "movesPerStep": 3, "stepsInPrompt": 3,
@@ -122,6 +136,7 @@ _LIFECYCLE_HISTORY_LIMIT = 50
 # "passive" processing may run while AI Buddy is inactive or resting; it must
 # never express anything or activate AI Buddy.
 ACTIVITIES = {
+    "initiate-conversation": {"strategy": "inference", "category": "conversation", "passive": False},
     "process-user-input": {"strategy": "inference", "category": "user-input", "passive": False},
     "task": {"strategy": "inference", "category": "task", "passive": False},
     "recheck": {"strategy": "inference", "category": "task", "passive": False},
@@ -298,6 +313,19 @@ def _settings(ctx) -> dict:
     providerOptions = raw.get("providerOptions", {})
     if not isinstance(providerOptions, dict):
         raise TypeError("aiBuddy.providerOptions must be an object.")
+    providerOptions = dict(providerOptions)
+    nativeReasoning = raw.get("nativeReasoning", "off")
+    if nativeReasoning not in ("off", "preserve"):
+        raise ValueError("aiBuddy.nativeReasoning must be off or preserve.")
+    if nativeReasoning == "off" and providerName == "llama.cpp":
+        kwargs = dict(providerOptions.get("chatTemplateKwargs") or {})
+        if (providerOptions.get("reasoningEffort", "none") != "none" or kwargs.get("enable_thinking") is True
+                or kwargs.get("reasoning_effort", "none") != "none"):
+            raise ValueError("Native reasoning options conflict with aiBuddy.nativeReasoning=off; use preserve to retain them.")
+        # One request authority, consistent with the existing provider contract.
+        kwargs.pop("reasoning_effort", None)
+        kwargs["enable_thinking"] = False
+        providerOptions.update(reasoningEffort="none", chatTemplateKwargs=kwargs)
     memory = dict(_MEMORY_DEFAULTS)
     rawMemory = raw.get("memory", {})
     if not isinstance(rawMemory, dict):
@@ -308,7 +336,10 @@ def _settings(ctx) -> dict:
         if type(value) is not int or value < 0:
             raise ValueError(f"aiBuddy.memory.{key} must be a non-negative integer.")
         memory[key] = value
-    pressure = raw.get("timePressure", _DEFAULT_TIME_PRESSURE)
+    pressure = raw.get("timePressure")
+    if pressure is None:
+        pressure = [{"afterSeconds": item["afterSeconds"], "text": _phrase(item["phrase"], p0="{seconds}")}
+                    for item in _DEFAULT_TIME_PRESSURE]
     if not isinstance(pressure, list) or not all(
             isinstance(item, dict) and isinstance(item.get("afterSeconds"), (int, float))
             and type(item.get("text")) is str for item in pressure):
@@ -345,10 +376,155 @@ def _settings(ctx) -> dict:
     if type(breakpointsAtStart) is not bool:
         raise ValueError("aiBuddy.breakpointsAtStart must be true or false.")
     return {"providerName": providerName, "model": model, "providerOptions": providerOptions,
+            "nativeReasoning": nativeReasoning,
             "memory": memory, "timePressure": sorted(pressure, key=lambda item: item["afterSeconds"]),
             "timePressureCategories": list(pressureCategories), "periodic": periodic,
             "intentionLifetimeSeconds": lifetime, "activity": activity, "minesweeper": minesweeper,
-            "passive": passive, "breakpointsAtStart": breakpointsAtStart}
+            "passive": passive, "breakpointsAtStart": breakpointsAtStart,
+            "proactive": _proactiveSettings(ctx, raw)}
+
+
+def _proactiveSettings(ctx, raw):
+    policy = _json5Object(ctx.io.readText(ctx.packRoot / "conversation.json5"), "conversation.json5")
+    if set(policy) != {"enabled", "initialDelaySeconds", "intervalSeconds", "maxInitiations"}:
+        raise ValueError("conversation.json5 must define exactly the conversation policy settings.")
+    overrides = raw.get("proactive", {})
+    if not isinstance(overrides, dict) or set(overrides) - set(policy):
+        raise ValueError("aiBuddy.proactive must contain only known conversation settings.")
+    policy.update(overrides)
+    if type(policy.get("enabled")) is not bool:
+        raise ValueError("aiBuddy.proactive.enabled must be boolean.")
+    for key in ("initialDelaySeconds", "intervalSeconds"):
+        if type(policy.get(key)) not in (int, float) or not 0 < policy[key] <= 86400:
+            raise ValueError(f"aiBuddy.proactive.{key} must be positive and at most 86400.")
+    if type(policy.get("maxInitiations")) is not int or not 1 <= policy["maxInitiations"] <= 20:
+        raise ValueError("aiBuddy.proactive.maxInitiations must be an integer from 1 to 20.")
+    return policy
+
+
+def _resetConversation(transaction, now):
+    """New user participation or an explicit wake ends the old quiet episode."""
+    for work in _openWork(transaction):
+        if work["kind"] != "initiate-conversation":
+            continue
+        last = _lastInference(transaction, work)
+        if last and last["state"] in ("prepared", "generated"):
+            transaction.set(_addressOf(last["id"]), {**last, "state": "superseded", "supersededAt": now})
+        _closeWork(transaction, work, state="abandoned", reason="conversation-superseded", at=now)
+    transaction.set(_PROACTIVE, None)
+
+
+def _compositionUntil(view, now):
+    """Transient per-browser leases; a saved lease from another run is inert."""
+    ctx = _INVOCATION.get()
+    stored = _load(view, _COMPOSITION, {})
+    if ctx is None or stored.get("applicationRunId") != ctx.identity.applicationRunId:
+        return None
+    times = [at for at in [*stored.get("clients", {}).values(), stored.get("resumeAt")]
+             if at and _secondsBetween(now, at) > 0]
+    return max(times, key=_parseTime) if times else None
+
+
+def receiveComposition(ctx, payload):
+    """Composition is presence, never user speech, an experience or participation."""
+    payload = _requirePayload(payload, "clientId", "active")
+    clientId, active = payload["clientId"], payload["active"]
+    if type(clientId) is not str or not 1 <= len(clientId) <= 80 or type(active) is not bool:
+        raise ValueError("Composition needs a clientId of 1-80 characters and boolean active.")
+    now = _now(payload)
+    transaction = ctx.memory.openTransaction()
+    stored = _load(transaction, _COMPOSITION, {})
+    sameRun = stored.get("applicationRunId") == ctx.identity.applicationRunId
+    clients = {key: at for key, at in stored.get("clients", {}).items()
+               if sameRun and _secondsBetween(now, at) > 0}
+    if active:
+        if clientId not in clients and len(clients) >= 64:
+            raise ValueError("Too many concurrent composition clients.")
+        clients[clientId] = _shift(now, _COMPOSITION_LEASE_SECONDS)
+    else:
+        clients.pop(clientId, None)
+    grace = _settings(ctx)["proactive"]["initialDelaySeconds"]
+    transaction.set(_COMPOSITION, {"applicationRunId": ctx.identity.applicationRunId,
+                                 "clients": clients,
+                                 "resumeAt": None if active else _shift(now, grace)})
+    transaction.commit()
+    return {"composingUntil": _compositionUntil(ctx.memory, now)}
+
+
+def _conversationCycle(transaction, policy, now, decision):
+    """Last scheduling fallback. Returns whether persistent state changed."""
+    if not policy["enabled"] or _lifecycle(transaction)["state"] != "active":
+        return False
+    episode = _load(transaction, _PROACTIVE)
+    ctx = _INVOCATION.get()
+    if (episode and episode["state"] == "waiting" and episode.get("compositionRunId")
+            and episode["compositionRunId"] != ctx.identity.applicationRunId):
+        episode = {**episode, "nextAt": None, "compositionRunId": None}
+        transaction.set(_PROACTIVE, episode)
+    composingUntil = _compositionUntil(transaction, now)
+    if composingUntil:
+        deadline = max((composingUntil, episode.get("earliestNextAt") or composingUntil), key=_parseTime) if episode else composingUntil
+        if episode and episode["state"] == "waiting" and episode.get("nextAt") != deadline:
+            transaction.set(_PROACTIVE, {**episode, "nextAt": deadline,
+                                         "compositionRunId": ctx.identity.applicationRunId})
+            return True
+        return False
+    if decision["selected"] is not None:
+        work = _work(transaction, decision["selected"])
+        if work["kind"] != "initiate-conversation" and episode and episode.get("nextAt"):
+            transaction.set(_PROACTIVE, {**episode, "nextAt": None})
+            return True
+        return False
+    if episode is None:
+        episode = {"format": "aibuddy.conversation@1", "userSequence": _load(transaction, _USER_SEQUENCE, 0),
+                   "createdAt": now, "state": "waiting", "delivered": 0, "history": [], "workId": None,
+                   "nextAt": _shift(now, policy["initialDelaySeconds"]), "limit": policy["maxInitiations"],
+                   "intervalSeconds": policy["intervalSeconds"]}
+        transaction.set(_PROACTIVE, episode)
+        return True
+    if episode["state"] == "exhausted":
+        _setLifecycle(transaction, _lifecycle(transaction), "resting", now=now,
+                      by="orchestration", reason="unanswered conversation finished")
+        return True
+    if episode["state"] != "waiting":
+        return False
+    if not episode.get("nextAt"):
+        deadline = _shift(now, policy["initialDelaySeconds"])
+        if episode.get("earliestNextAt") and _parseTime(episode["earliestNextAt"]) > _parseTime(deadline):
+            deadline = episode["earliestNextAt"]
+        transaction.set(_PROACTIVE, {**episode, "nextAt": deadline})
+        return True
+    if _secondsBetween(episode["nextAt"], now) < 0:
+        return False
+    # Hold even the first initiation behind ordinary committed speech.
+    if _load(transaction, _OUTBOX_DELIVERED, 0) < _load(transaction, _SEQUENCES["outbox"][0], 0):
+        transaction.set(_PROACTIVE, {**episode, "nextAt": None})
+        return True
+    ordinal = episode["delivered"] + 1
+    workId = _newWork(transaction, kind="initiate-conversation", now=now, optional=True,
+                      origin={"by": "idle-conversation"}, extra={"conversation": {
+                          "userSequence": episode["userSequence"], "ordinal": ordinal,
+                          "limit": episode["limit"], "history": episode["history"]}})
+    transaction.set(_PROACTIVE, {**episode, "state": "thinking", "workId": workId, "nextAt": None})
+    return True
+
+
+def _finishConversation(transaction, now):
+    """Finish delivery once, then either schedule a follow-up or request rest."""
+    episode = _load(transaction, _PROACTIVE)
+    if not episode or episode["state"] != "delivery":
+        return
+    if _load(transaction, _OUTBOX_DELIVERED, 0) < episode["through"]:
+        return
+    count = episode["delivered"] + 1
+    exhausted = episode["restAfter"] or count >= episode["limit"]
+    transaction.set(_PROACTIVE, {**episode, "delivered": count,
+                                 "state": "exhausted" if exhausted else "waiting",
+                                 "earliestNextAt": _shift(now, episode["intervalSeconds"]),
+                                 "nextAt": None if exhausted else _shift(now, episode["intervalSeconds"])})
+    if exhausted and _lifecycle(transaction)["state"] == "active" and evaluateSchedule(transaction, now)["selected"] is None:
+        _setLifecycle(transaction, _lifecycle(transaction), "resting", now=now,
+                      by="orchestration", reason="unanswered conversation finished")
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +640,9 @@ def evaluateSchedule(view, now: str) -> dict:
             else:
                 tier = 3
             passive = ACTIVITIES[work["kind"]]["passive"]
-            if lifecycle == "inactive" and not passive:
+            if work["kind"] == "initiate-conversation" and (lifecycle != "active" or _compositionUntil(view, now)):
+                reason = "Conversation initiation requires active Buddy without a composing user"
+            elif lifecycle == "inactive" and not passive:
                 reason = "AI Buddy is inactive"
             elif lifecycle == "resting" and not passive and tier == 4:
                 reason = "AI Buddy is resting; optional work waits"
@@ -476,7 +654,7 @@ def evaluateSchedule(view, now: str) -> dict:
             entry.update({"eligible": False, "reason": reason})
         candidates.append(entry)
     eligible = [entry for entry in candidates if entry["eligible"]]
-    eligible.sort(key=lambda entry: (entry["tier"], entry["lastAdvancedAt"] is not None,
+    eligible.sort(key=lambda entry: (entry["kind"] == "initiate-conversation", entry["tier"], entry["lastAdvancedAt"] is not None,
                                      entry["lastAdvancedAt"] or "", entry["id"]))
     selected = eligible[0]["id"] if eligible else None
     reason = None
@@ -625,14 +803,23 @@ def _currentGame(view) -> dict | None:
 
 
 def _gameSummary(game: dict) -> str:
-    flags = sum(line.count("F") for line in game["visible"])
-    return (f"Minesweeper game {game['id']} ({game['height']}x{game['width']}, {game['mineCount']} mines), "
-            f"{len(game['moves'])} moves so far, {flags} flags placed, started {game['startedAt']}")
+    flags = sum((line.count("F") for line in game["visible"]))
+    return _phrase(
+        "gameSummary.minesweeper_game_p0_p1_x_p2_p3_mines_p4_moves_so_far_p5",
+        p0=game["id"],
+        p1=game["height"],
+        p2=game["width"],
+        p3=game["mineCount"],
+        p4=len(game["moves"]),
+        p5=flags,
+        p6=game["startedAt"],
+    )
 
 
 # ---------------------------------------------------------------------------
 # Rules (ordered, scoped instructions; protected unless editable)
 # ---------------------------------------------------------------------------
+
 
 def _rules(view, *, includeRetired: bool = False) -> list[dict]:
     """Returns rules in order (then identifier)."""
@@ -655,8 +842,9 @@ def _ruleScopeFor(work: dict) -> str:
     return "minesweeper" if work["kind"] in ("minesweeper", "investigation") else "general"
 
 
-def _newRule(transaction, *, text: str, scope: str, editable: bool, origin: dict, now: str,
-             order: float | None = None) -> str:
+def _newRule(
+    transaction, *, text: str, scope: str, editable: bool, origin: dict, now: str, order: float | None = None
+) -> str:
     """Establishes one rule; without an order it goes after the rules of its scope."""
     if scope not in _RULE_SCOPES:
         raise ValueError(f"Unknown rule scope {scope!r}; expected one of {', '.join(_RULE_SCOPES)}.")
@@ -666,9 +854,20 @@ def _newRule(transaction, *, text: str, scope: str, editable: bool, origin: dict
         orders = [rule["order"] for rule in _rules(transaction) if rule["scope"] == scope]
         order = (max(orders) if orders else 0) + 10
     ruleId, address = _allocate(transaction, "rule")
-    transaction.set(address, {"id": ruleId, "text": text.strip(), "scope": scope, "order": order,
-                              "editable": editable, "active": True, "createdAt": now, "origin": origin,
-                              "revisions": []})
+    transaction.set(
+        address,
+        {
+            "id": ruleId,
+            "text": text.strip(),
+            "scope": scope,
+            "order": order,
+            "editable": editable,
+            "active": True,
+            "createdAt": now,
+            "origin": origin,
+            "revisions": [],
+        },
+    )
     return ruleId
 
 
@@ -707,9 +906,16 @@ def _seedRules(ctx, transaction, now: str) -> list[str]:
         raise ValueError('pack rules.json must be {"rules": [{"text": ..., "scope": ..., "editable": ...}, ...]}.')
     created = []
     for entry in entries:
-        created.append(_newRule(transaction, text=entry["text"], scope=entry.get("scope", "general"),
-                                editable=bool(entry.get("editable", False)),
-                                origin={"by": "developer", "source": "pack rules.json"}, now=now))
+        created.append(
+            _newRule(
+                transaction,
+                text=entry["text"],
+                scope=entry.get("scope", "general"),
+                editable=bool(entry.get("editable", False)),
+                origin={"by": "developer", "source": "pack rules.json"},
+                now=now,
+            )
+        )
     return created
 
 
@@ -717,17 +923,30 @@ def _seedRules(ctx, transaction, now: str) -> list[str]:
 # Lifecycle
 # ---------------------------------------------------------------------------
 
+
 def _lifecycle(view) -> dict:
     """Returns the lifecycle record, defaulting to active."""
-    return _load(view, _LIFECYCLE) or {"state": "active", "since": None, "reason": None, "history": [],
-                                        "notices": [], "lastSeenAt": None}
+    return _load(view, _LIFECYCLE) or {
+        "state": "active",
+        "since": None,
+        "reason": None,
+        "history": [],
+        "notices": [],
+        "lastSeenAt": None,
+    }
 
 
 def _setLifecycle(transaction, record: dict, state: str, *, now: str, by: str, reason: str) -> dict:
     """Records one lifecycle transition and returns the updated record."""
     entry = {"from": record["state"], "to": state, "at": now, "by": by, "reason": reason}
-    updated = {**record, "state": state, "since": now, "reason": reason, "changedBy": by,
-               "history": [*record.get("history", []), entry][-_LIFECYCLE_HISTORY_LIMIT:]}
+    updated = {
+        **record,
+        "state": state,
+        "since": now,
+        "reason": reason,
+        "changedBy": by,
+        "history": [*record.get("history", []), entry][-_LIFECYCLE_HISTORY_LIMIT:],
+    }
     transaction.set(_LIFECYCLE, updated)
     return updated
 
@@ -739,8 +958,8 @@ def _duration(seconds: float) -> str:
         if seconds >= size:
             value = round(seconds / size, 1)
             value = int(value) if value == int(value) else value
-            return f"{value} {unit}{'s' if value != 1 else ''}"
-    return f"{int(seconds)} second{'s' if int(seconds) != 1 else ''}"
+            return _phrase("duration.p0_p1_p2", p0=value, p1=unit, p2="s" if value != 1 else "")
+    return _phrase("duration.p0_second_p1", p0=int(seconds), p1="s" if int(seconds) != 1 else "")
 
 
 def _noticeLines(notices: list[dict], now: str) -> list[str]:
@@ -750,17 +969,28 @@ def _noticeLines(notices: list[dict], now: str) -> list[str]:
         if notice["kind"] == "activation":
             since = notice.get("inactiveSince")
             if since:
-                lines.append(f"You became active at {notice['at']} after being inactive since {since} "
-                             f"({_duration(_secondsBetween(since, notice['at']))}).")
+                lines.append(
+                    _phrase(
+                        "noticeLines.you_became_active_at_p0_after_being_inactive_since_p1_p",
+                        p0=notice["at"],
+                        p1=since,
+                        p2=_duration(_secondsBetween(since, notice["at"])),
+                    )
+                )
             else:
-                lines.append(f"You became active at {notice['at']}.")
+                lines.append(_phrase("noticeLines.you_became_active_at_p0", p0=notice["at"]))
         elif notice["kind"] == "restart":
             last = notice.get("lastSeenAt")
             if last:
-                lines.append(f"The application was not running from about {last} until it restarted "
-                             f"(about {_duration(_secondsBetween(last, now))}).")
+                lines.append(
+                    _phrase(
+                        "noticeLines.the_application_was_not_running_from_about_p0_until_it_",
+                        p0=last,
+                        p1=_duration(_secondsBetween(last, now)),
+                    )
+                )
             else:
-                lines.append("The application has restarted.")
+                lines.append(_phrase("noticeLines.the_application_has_restarted"))
     return lines
 
 
@@ -768,14 +998,16 @@ def _noticeLines(notices: list[dict], now: str) -> list[str]:
 # Memory material and retrieval
 # ---------------------------------------------------------------------------
 
-_STOPWORDS = frozenset("""
+_STOPWORDS = frozenset(
+    """
 a about above after again all am an and any are as at be because been before being below between both but by
 can could did do does doing down during each few for from further had has have having he her here hers herself
 him himself his how i if in into is it its itself just me more most my myself no nor not now of off on once only
 or other our ours ourselves out over own same she should so some such than that the their theirs them themselves
 then there these they this those through to too under until up very was we were what when where which while who
 whom why will with would you your yours yourself yourselves
-""".split())
+""".split()
+)
 
 
 def _terms(text: str) -> set[str]:
@@ -835,106 +1067,167 @@ def retrieve(material: list[dict], query: str, *, limit: int, exclude=()) -> lis
 def describeMaterial(item: dict) -> str:
     """Renders one memory item with its orientation for a prompt."""
     if item["kind"] == "user-message":
-        return f"({item['receivedAt']}) The user said: {item['text']}"
+        return _phrase("describeMaterial.p0_the_user_said_p1", p0=item["receivedAt"], p1=item["text"])
     if item["kind"] == "communication":
-        return f"({item['at']}) You said: {item['text']}"
+        if item.get("deliveryState") in ("pending", "suppressed"):
+            return _phrase("conversation.undelivered", p0=item["at"], p1=item["deliveryState"], p2=item["text"])
+        return _phrase("describeMaterial.p0_you_said_p1", p0=item["at"], p1=item["text"])
     if item.get("origin", {}).get("by") == "developer":
-        return f"({item['establishedAt']}) Noted for you by the developer: {item['text']}"
+        return _phrase(
+            "describeMaterial.p0_noted_for_you_by_the_developer_p1", p0=item["establishedAt"], p1=item["text"]
+        )
     if item["kind"] == "processed":
-        return f"({item['establishedAt']}) A conclusion you reached while reflecting: {item['text']}"
-    return f"({item['establishedAt']}) You decided to remember: {item['text']}"
+        return _phrase(
+            "describeMaterial.p0_a_conclusion_you_reached_while_reflecting_p1",
+            p0=item["establishedAt"],
+            p1=item["text"],
+        )
+    return _phrase("describeMaterial.p0_you_decided_to_remember_p1", p0=item["establishedAt"], p1=item["text"])
 
 
 # ---------------------------------------------------------------------------
 # Prompt construction and result interpretation
 # ---------------------------------------------------------------------------
 
+
 def _originPhrase(work: dict) -> str:
     """Describes who established an undertaking."""
     by = work["origin"].get("by")
     if by == "ai-buddy":
-        return "You decided earlier to do this"
+        return _phrase("originPhrase.you_decided_earlier_to_do_this")
     if by == "developer":
-        return "The developer asked you to do this"
-    return "This was established for you"
+        return _phrase("originPhrase.the_developer_asked_you_to_do_this")
+    return _phrase("originPhrase.this_was_established_for_you")
 
 
 def _situationLines(work: dict, byId: dict, related: dict) -> list[str]:
     """Describes what this undertaking is about."""
     kind = work["kind"]
-    lines = ["Situation:"]
+    lines = [_phrase("situationLines.situation")]
     if kind == "process-user-input":
         messages = [byId[identifier] for identifier in work["inputExperienceIds"]]
         lateIds = {item["experienceId"] for item in work["amendments"] if item.get("afterStart")}
         if len(messages) == 1:
-            lines.append(f"You have received a message from the user (received {messages[0]['receivedAt']}):")
+            lines.append(
+                _phrase(
+                    "situationLines.you_have_received_a_message_from_the_user_received_p0", p0=messages[0]["receivedAt"]
+                )
+            )
         else:
-            lines.append(f"You have received {len(messages)} messages from the user, in order:")
+            lines.append(
+                _phrase("situationLines.you_have_received_p0_messages_from_the_user_in_order", p0=len(messages))
+            )
         for message in messages:
             if len(messages) > 1:
-                note = "; it arrived while you were already working on this" if message["id"] in lateIds else ""
-                lines.append(f"(received {message['receivedAt']}{note})")
+                note = (
+                    _phrase("situationLines.it_arrived_while_you_were_already_working_on_this")
+                    if message["id"] in lateIds
+                    else ""
+                )
+                lines.append(_phrase("situationLines.received_p0_p1", p0=message["receivedAt"], p1=note))
             lines += ["<message>", message["text"], "</message>"]
+    elif kind == "initiate-conversation":
+        conversation = work["conversation"]
+        lines += [_phrase("conversation.context", p0=conversation["ordinal"], p1=conversation["limit"]),
+                  _phrase("conversation.guidance")]
+        for text in conversation["history"]:
+            lines.append(_phrase("conversation.previous", p0=text))
+        if conversation["ordinal"] >= conversation["limit"]:
+            lines.append(_phrase("conversation.closing"))
     elif kind == "recheck":
         original = related["original"]
-        lines.append(f"Earlier (finished {original.get('endedAt', 'earlier')}) you handled something. "
-                     "Reconsider whether what you concluded and said was right and sufficient.")
+        lines.append(
+            _phrase(
+                "situationLines.earlier_finished_p0_you_handled_something_reconsider_wh",
+                p0=original.get("endedAt", "earlier"),
+            )
+        )
         for identifier in original["inputExperienceIds"]:
-            lines.append(f"- {describeMaterial(byId[identifier])}")
+            lines.append(_phrase("situationLines.p0", p0=describeMaterial(byId[identifier])))
         for step in original["steps"]:
             for text in step.get("communications", []):
-                lines.append(f"- You said: {text}")
-        finalThinking = next((step.get("thinking") for step in reversed(original["steps"]) if step.get("thinking")), None)
+                lines.append(_phrase("situationLines.you_said_p0", p0=text))
+        finalThinking = next(
+            (step.get("thinking") for step in reversed(original["steps"]) if step.get("thinking")), None
+        )
         if finalThinking:
-            lines.append(f"- Your final thinking then: {finalThinking}")
+            lines.append(_phrase("situationLines.your_final_thinking_then_p0", p0=finalThinking))
         if work["purpose"]:
-            lines.append(f"Focus: {work['purpose']}")
-        lines.append("If you find a problem, you may tell the user. Finding nothing wrong is also a valid outcome.")
+            lines.append(_phrase("situationLines.focus_p0", p0=work["purpose"]))
+        lines.append(_phrase("situationLines.if_you_find_a_problem_you_may_tell_the_user_finding_not"))
     elif kind == "choice":
-        lines.append("Choose which of these undertakings to do next.")
+        lines.append(_phrase("situationLines.choose_which_of_these_undertakings_to_do_next"))
         for number, candidate in enumerate(related["candidates"], start=1):
-            lines.append(f"{number}. {candidate['purpose'] or candidate['kind']} ({_originPhrase(candidate).lower()})")
+            lines.append(
+                _phrase(
+                    "situationLines.p0_p1_p2",
+                    p0=number,
+                    p1=candidate["purpose"] or candidate["kind"],
+                    p2=_originPhrase(candidate).lower(),
+                )
+            )
         if work["purpose"]:
-            lines.append(f"Consideration: {work['purpose']}")
-        lines.append("Write <choose>number</choose> for your choice, or choose none if none should be done next.")
+            lines.append(_phrase("situationLines.consideration_p0", p0=work["purpose"]))
+        lines.append(_phrase("situationLines.write_choose_number_choose_for_your_choice_or_choose_no"))
     elif kind == "minesweeper":
         game = related["game"]
         lines += [
-            f"You are playing Minesweeper ({_originPhrase(work).lower()}).",
+            _phrase("situationLines.you_are_playing_minesweeper_p0", p0=_originPhrase(work).lower()),
             _gameSummary(game) + ".",
-            "Rules: revealing a cell uncovers it; a number shows how many of its up to 8 neighbouring cells hold "
-            "mines; revealing a mine loses the game; revealing every safe cell wins. Flags mark cells you believe "
-            "are mines. Rows and columns are numbered from 1.",
-            "Board (# hidden, F flagged, . no neighbouring mines, digits count neighbouring mines):",
+            _phrase("situationLines.rules_revealing_a_cell_uncovers_it_a_number_shows_how_m"),
+            _phrase("situationLines.board_hidden_f_flagged_no_neighbouring_mines_digits_cou"),
             *renderBoard(game),
         ]
         moves = game["moves"][-8:]
         if moves:
-            lines.append("Most recent moves, oldest first:")
-            lines.extend(f"- {move['op']} {move['row']},{move['column']} ({'you' if move['by'] == 'ai-buddy' else move['by']}):"
-                         f" {move['outcome']}" for move in moves)
+            lines.append(_phrase("situationLines.most_recent_moves_oldest_first"))
+            lines.extend(
+                (
+                    _phrase(
+                        "situationLines.p0_p1_p2_p3_p4",
+                        p0=move["op"],
+                        p1=move["row"],
+                        p2=move["column"],
+                        p3="you" if move["by"] == "ai-buddy" else move["by"],
+                        p4=move["outcome"],
+                    )
+                    for move in moves
+                )
+            )
         if work["purpose"]:
-            lines.append(f"Note: {work['purpose']}")
+            lines.append(_phrase("situationLines.note_p0", p0=work["purpose"]))
     elif kind == "reaction":
-        lines.append(f"While reflecting in the background ({work['createdAt']}), you noted this to consider "
-                     "when you are active:")
-        lines.append(work["purpose"] or "(nothing recorded)")
-        lines.append("Decide whether and how to act on it; doing nothing is also fine.")
+        lines.append(
+            _phrase("situationLines.while_reflecting_in_the_background_p0_you_noted_this_to", p0=work["createdAt"])
+        )
+        lines.append(work["purpose"] or _phrase("situationLines.nothing_recorded"))
+        lines.append(_phrase("situationLines.decide_whether_and_how_to_act_on_it_doing_nothing_is_al"))
     elif kind == "investigation":
         game = related["investigatedGame"]
         losing = next((move for move in reversed(game["moves"]) if move["outcome"].startswith("hit a mine")), None)
-        lines.append(f"You lost Minesweeper game {game['id']}"
-                     + (f" when you revealed {losing['row']},{losing['column']}." if losing else "."))
-        lines.append("Investigate the reasoning or rule that led to it. The game is over, so the final board "
-                     "shows every mine (M a mine, * the mine you revealed, F! a correct flag):")
+        lines.append(
+            _phrase("situationLines.you_lost_minesweeper_game_p0", p0=game["id"])
+            + (
+                _phrase("situationLines.when_you_revealed_p0_p1", p0=losing["row"], p1=losing["column"])
+                if losing
+                else "."
+            )
+        )
+        lines.append(_phrase("situationLines.investigate_the_reasoning_or_rule_that_led_to_it_the_ga"))
         lines.extend(renderBoard(game, showMines=True))
-        lines.append("The last moves, oldest first:")
-        lines.extend(f"- {move['op']} {move['row']},{move['column']}: {move['outcome']}" for move in game["moves"][-8:])
-        lines.append("If you find a reliable lesson, establish it as a rule or revise one of your rules. "
-                     "Concluding that the loss was bad luck is also valid.")
+        lines.append(_phrase("situationLines.the_last_moves_oldest_first"))
+        lines.extend(
+            (
+                _phrase(
+                    "situationLines.p0_p1_p2_p3", p0=move["op"], p1=move["row"], p2=move["column"], p3=move["outcome"]
+                )
+                for move in game["moves"][-8:]
+            )
+        )
+        lines.append(_phrase("situationLines.if_you_find_a_reliable_lesson_establish_it_as_a_rule_or"))
     else:
-        lines.append(f"{_originPhrase(work)}:")
-        lines.append(work["purpose"] or "(no purpose recorded)")
+        lines.append(_phrase("situationLines.p0_2", p0=_originPhrase(work)))
+        lines.append(work["purpose"] or _phrase("situationLines.no_purpose_recorded"))
     return lines
 
 
@@ -946,62 +1239,94 @@ def _stepLines(steps: list[dict], byId: dict, limit: int | None = None) -> list[
     """
     if not steps:
         return []
-    lines = ["", "You are already working on this. What happened so far, in order:"]
+    lines = ["", _phrase("stepLines.you_are_already_working_on_this_what_happened_so_far_in")]
     first = 1
     if limit is not None and len(steps) > limit:
         first = len(steps) - limit + 1
-        lines.append(f"({first - 1} earlier steps are not shown.)")
-    for number, step in enumerate(steps[first - 1:], start=first):
+        lines.append(_phrase("stepLines.p0_earlier_steps_are_not_shown", p0=first - 1))
+    for number, step in enumerate(steps[first - 1 :], start=first):
         if step.get("kind") == "interrupted":
-            lines.append(f"Step {number} (interrupted: {step['reason']}; incomplete, nothing in it was acted on):")
+            lines.append(
+                _phrase(
+                    "stepLines.step_p0_interrupted_p1_incomplete_nothing_in_it_was_act", p0=number, p1=step["reason"]
+                )
+            )
             if step.get("partialOutput"):
-                lines.append(f"  Your partial output: {step['partialOutput']}")
+                lines.append(_phrase("stepLines.your_partial_output_p0", p0=step["partialOutput"]))
             continue
         if step.get("kind") == "amended":
-            lines.append(f"Step {number}: the purpose was changed by {step['by']} to: {step['purpose']}")
+            lines.append(
+                _phrase(
+                    "stepLines.step_p0_the_purpose_was_changed_by_p1_to_p2",
+                    p0=number,
+                    p1=step["by"],
+                    p2=step["purpose"],
+                )
+            )
             continue
-        lines.append(f"Step {number}:")
+        lines.append(_phrase("stepLines.step_p0", p0=number))
         if step.get("thinking"):
-            lines.append(f"  Your thinking: {step['thinking']}")
+            lines.append(_phrase("stepLines.your_thinking_p0", p0=step["thinking"]))
         for text in step.get("communications", []):
-            lines.append(f"  You said to the user: {text}")
+            lines.append(_phrase("stepLines.you_said_to_the_user_p0", p0=text))
         for memoryId in step.get("rememberedIds", []):
-            lines.append(f"  You stored a memory: {byId[memoryId]['text']}")
+            lines.append(_phrase("stepLines.you_stored_a_memory_p0", p0=byId[memoryId]["text"]))
         for intended in step.get("intended", []):
-            lines.append(f"  You set yourself something to do later: {intended['purpose']}")
+            lines.append(_phrase("stepLines.you_set_yourself_something_to_do_later_p0", p0=intended["purpose"]))
         for move in step.get("gameMoves", []):
-            where = f"{move['row']},{move['column']}" if move.get("row") else repr(move.get("cell"))
-            lines.append(f"  You played {move['op']} {where}: {move['outcome']}")
+            where = (
+                _phrase("stepLines.p0_p1", p0=move["row"], p1=move["column"])
+                if move.get("row")
+                else repr(move.get("cell"))
+            )
+            lines.append(_phrase("stepLines.you_played_p0_p1_p2", p0=move["op"], p1=where, p2=move["outcome"]))
         if step.get("rested"):
-            lines.append("  You chose to rest.")
+            lines.append(_phrase("stepLines.you_chose_to_rest"))
         for change in step.get("ruleChanges", []):
-            lines.append(f"  Rule change ({change['action']}): {change['outcome']}")
+            lines.append(_phrase("stepLines.rule_change_p0_p1", p0=change["action"], p1=change["outcome"]))
         for item in step.get("disregarded", []):
-            lines.append(f"  You disregarded a rule for that step: {item['text']} ({item['reason'] or 'no reason given'})")
+            lines.append(
+                _phrase(
+                    "stepLines.you_disregarded_a_rule_for_that_step_p0_p1",
+                    p0=item["text"],
+                    p1=item["reason"] or "no reason given",
+                )
+            )
         for reason in step.get("continueReasons", []):
-            lines.append(f"  You chose to keep thinking{': ' + reason if reason else ''}")
+            lines.append(_phrase("stepLines.you_chose_to_keep_thinking_p0", p0=": " + reason if reason else ""))
         for recall in step.get("recalls", []):
-            lines.append(f"  You tried to recall: {recall['query']}")
+            lines.append(_phrase("stepLines.you_tried_to_recall_p0", p0=recall["query"]))
             if recall["outcome"] == "found":
-                lines.extend(f"    - {describeMaterial(byId[item['id']])}" for item in recall["results"])
+                lines.extend(
+                    (_phrase("stepLines.p0", p0=describeMaterial(byId[item["id"]])) for item in recall["results"])
+                )
             elif recall["outcome"] == "no-further":
-                lines.append("    No further memories were found beyond those already shown.")
+                lines.append(_phrase("stepLines.no_further_memories_were_found_beyond_those_already_sho"))
             elif recall["outcome"] == "not-available":
-                lines.append("    Searching was not available at that point.")
+                lines.append(_phrase("stepLines.searching_was_not_available_at_that_point"))
             else:
-                lines.append("    No memories were found for this.")
+                lines.append(_phrase("stepLines.no_memories_were_found_for_this"))
     return lines
 
 
 def _timeLines(work: dict, now: str, settings: dict, byId: dict) -> tuple[list[str], str | None]:
     """Describes elapsed and active processing time, with configured pressure."""
     if work["startedAt"] is None or not work["steps"]:
-        return [], None
-    activeSeconds = round(work["activeProcessingNs"] / 1e9, 1)
-    lines = ["", f"You started on this at {work['startedAt']}. Time spent thinking about it so far: {activeSeconds} seconds."]
+        return ([], None)
+    activeSeconds = round(work["activeProcessingNs"] / 1000000000.0, 1)
+    lines = [
+        "",
+        _phrase(
+            "timeLines.you_started_on_this_at_p0_time_spent_thinking_about_it_", p0=work["startedAt"], p1=activeSeconds
+        ),
+    ]
     if work["inputExperienceIds"]:
         first = byId[work["inputExperienceIds"][0]]["receivedAt"]
-        lines.append(f"The first message arrived {round(max(0.0, _secondsBetween(first, now)))} seconds ago.")
+        lines.append(
+            _phrase(
+                "timeLines.the_first_message_arrived_p0_seconds_ago", p0=round(max(0.0, _secondsBetween(first, now)))
+            )
+        )
     pressure = None
     if work["category"] in settings["timePressureCategories"]:
         for level in settings["timePressure"]:
@@ -1009,129 +1334,716 @@ def _timeLines(work: dict, now: str, settings: dict, byId: dict) -> tuple[list[s
                 pressure = level["text"].replace("{seconds}", str(activeSeconds))
     if pressure:
         lines.append(pressure)
-    return lines, pressure
+    return (lines, pressure)
 
 
-def buildPrompt(*, personality: dict, now: str, work: dict, byId: dict, related: dict, recent=(),
-                relevant=(), storedCount: int = 0, importantState=(), relevantState=(),
-                allowContinue: bool = True, timeLines=(), notices=(), movesPerStep: int = 3,
-                stepsInPrompt: int | None = None, canStartActivity: bool = False, rules=(),
-                ruleScope: str = "general") -> str:
-    """Builds one fresh situation-first prompt for one step of an undertaking.
+_PHRASE_FIELDS = {
+    "personality.heading": [],
+    "personality.characteristics": [],
+    "personality.style": ["p0"],
+    "list.item": ["p0"],
+    "activity.summary": ["p0"],
+    "activity.board": [],
+    "rules.protected": [],
+    "gameSummary.minesweeper_game_p0_p1_x_p2_p3_mines_p4_moves_so_far_p5": ["p0", "p1", "p2", "p3", "p4", "p5", "p6"],
+    "duration.p0_p1_p2": ["p0", "p1", "p2"],
+    "duration.p0_second_p1": ["p0", "p1"],
+    "noticeLines.you_became_active_at_p0_after_being_inactive_since_p1_p": ["p0", "p1", "p2"],
+    "noticeLines.you_became_active_at_p0": ["p0"],
+    "noticeLines.the_application_was_not_running_from_about_p0_until_it_": ["p0", "p1"],
+    "noticeLines.the_application_has_restarted": [],
+    "describeMaterial.p0_the_user_said_p1": ["p0", "p1"],
+    "describeMaterial.p0_you_said_p1": ["p0", "p1"],
+    "describeMaterial.p0_noted_for_you_by_the_developer_p1": ["p0", "p1"],
+    "describeMaterial.p0_a_conclusion_you_reached_while_reflecting_p1": ["p0", "p1"],
+    "describeMaterial.p0_you_decided_to_remember_p1": ["p0", "p1"],
+    "originPhrase.you_decided_earlier_to_do_this": [],
+    "originPhrase.the_developer_asked_you_to_do_this": [],
+    "originPhrase.this_was_established_for_you": [],
+    "situationLines.situation": [],
+    "situationLines.you_have_received_a_message_from_the_user_received_p0": ["p0"],
+    "situationLines.you_have_received_p0_messages_from_the_user_in_order": ["p0"],
+    "situationLines.it_arrived_while_you_were_already_working_on_this": [],
+    "situationLines.received_p0_p1": ["p0", "p1"],
+    "situationLines.earlier_finished_p0_you_handled_something_reconsider_wh": ["p0"],
+    "situationLines.p0": ["p0"],
+    "situationLines.you_said_p0": ["p0"],
+    "situationLines.your_final_thinking_then_p0": ["p0"],
+    "situationLines.focus_p0": ["p0"],
+    "situationLines.if_you_find_a_problem_you_may_tell_the_user_finding_not": [],
+    "situationLines.choose_which_of_these_undertakings_to_do_next": [],
+    "situationLines.p0_p1_p2": ["p0", "p1", "p2"],
+    "situationLines.consideration_p0": ["p0"],
+    "situationLines.write_choose_number_choose_for_your_choice_or_choose_no": [],
+    "situationLines.you_are_playing_minesweeper_p0": ["p0"],
+    "situationLines.rules_revealing_a_cell_uncovers_it_a_number_shows_how_m": [],
+    "situationLines.board_hidden_f_flagged_no_neighbouring_mines_digits_cou": [],
+    "situationLines.most_recent_moves_oldest_first": [],
+    "situationLines.p0_p1_p2_p3_p4": ["p0", "p1", "p2", "p3", "p4"],
+    "situationLines.note_p0": ["p0"],
+    "situationLines.while_reflecting_in_the_background_p0_you_noted_this_to": ["p0"],
+    "situationLines.nothing_recorded": [],
+    "situationLines.decide_whether_and_how_to_act_on_it_doing_nothing_is_al": [],
+    "situationLines.you_lost_minesweeper_game_p0": ["p0"],
+    "situationLines.when_you_revealed_p0_p1": ["p0", "p1"],
+    "situationLines.investigate_the_reasoning_or_rule_that_led_to_it_the_ga": [],
+    "situationLines.the_last_moves_oldest_first": [],
+    "situationLines.p0_p1_p2_p3": ["p0", "p1", "p2", "p3"],
+    "situationLines.if_you_find_a_reliable_lesson_establish_it_as_a_rule_or": [],
+    "situationLines.p0_2": ["p0"],
+    "situationLines.no_purpose_recorded": [],
+    "stepLines.you_are_already_working_on_this_what_happened_so_far_in": [],
+    "stepLines.p0_earlier_steps_are_not_shown": ["p0"],
+    "stepLines.step_p0_interrupted_p1_incomplete_nothing_in_it_was_act": ["p0", "p1"],
+    "stepLines.your_partial_output_p0": ["p0"],
+    "stepLines.step_p0_the_purpose_was_changed_by_p1_to_p2": ["p0", "p1", "p2"],
+    "stepLines.step_p0": ["p0"],
+    "stepLines.your_thinking_p0": ["p0"],
+    "stepLines.you_said_to_the_user_p0": ["p0"],
+    "stepLines.you_stored_a_memory_p0": ["p0"],
+    "stepLines.you_set_yourself_something_to_do_later_p0": ["p0"],
+    "stepLines.p0_p1": ["p0", "p1"],
+    "stepLines.you_played_p0_p1_p2": ["p0", "p1", "p2"],
+    "stepLines.you_chose_to_rest": [],
+    "stepLines.rule_change_p0_p1": ["p0", "p1"],
+    "stepLines.you_disregarded_a_rule_for_that_step_p0_p1": ["p0", "p1"],
+    "stepLines.you_chose_to_keep_thinking_p0": ["p0"],
+    "stepLines.you_tried_to_recall_p0": ["p0"],
+    "stepLines.p0": ["p0"],
+    "stepLines.no_further_memories_were_found_beyond_those_already_sho": [],
+    "stepLines.searching_was_not_available_at_that_point": [],
+    "stepLines.no_memories_were_found_for_this": [],
+    "timeLines.you_started_on_this_at_p0_time_spent_thinking_about_it_": ["p0", "p1"],
+    "timeLines.the_first_message_arrived_p0_seconds_ago": ["p0"],
+}
 
-    The prompt is constructed only from authoritative personality, the
-    current time, current information, selected memory material, what the
-    undertaking is about and its working information. No accumulated
-    conversation is replayed as an execution model.
-    """
-    lines = [
-        f"You are {personality['name']}, an AI companion that runs continuously on this computer.",
-        "This is not a chat transcript. Each time you think, you are given a fresh description of your current situation.",
-        "",
-        "About you:",
-        personality["summary"],
-    ]
-    characteristics = personality.get("stableCharacteristics") or []
-    if characteristics:
-        lines.append("Stable characteristics:")
-        lines.extend(f"- {item}" for item in characteristics)
-    style = personality.get("communicationStyle")
-    if style:
-        lines.append(f"Communication style: {style}")
-    lines += ["", f"Current time: {now}", ""]
-    noticeLines = _noticeLines(list(notices), now)
-    if noticeLines:
-        lines += [*noticeLines, ""]
+# Application-specific prompt composition. This stays in the AppPack CodeEntry:
+# it knows Buddy's context sources, facts, actions and evidence contracts.
+PROMPT_FORMAT = "aibuddy.prompt-template@2"
+LEGACY_RENDER_CONTRACT = "aibuddy.prompt-render@1"
+RENDER_CONTRACT = "aibuddy.prompt-render@2"
+_PHRASE_FIELDS.update({
+    "thinking.protocol": [], "thinking.pressure.review": ["p0"], "thinking.pressure.focus": ["p0"],
+    "thinking.pressure.conclude": ["p0"], "thinking.latest.snapshot": ["p0"],
+    "thinking.latest.first": [], "thinking.latest.changed": ["p0"], "thinking.latest.none": [],
+    "thinking.latest.disabled": [], "thinking.latest.limited": ["p0", "p1"],
+    "thinking.latest.current": ["p0", "p1"], "thinking.latest.previous": ["p0", "p1"],
+    "thinking.latest.material": ["p0", "p1"], "thinking.latest.unsupplied": [],
+    "conversation.context": ["p0", "p1"], "conversation.guidance": [],
+    "conversation.previous": ["p0"], "conversation.closing": [],
+    "conversation.undelivered": ["p0", "p1", "p2"],
+})
+_PROMPT_SOURCES = frozenset(
+    (
+        "personality",
+        "lifecycle",
+        "activity",
+        "importantState",
+        "relevantState",
+        "recent",
+        "memories",
+        "rules",
+        "situation",
+        "previousSteps",
+        "timePressure",
+        "material",
+        "associated",
+        "openPurposes",
+        "thinkingProtocol",
+        "latestExperiences",
+    )
+)
+_PROMPT_SCALARS = frozenset(("name", "summary", "now", "movesPerStep", "ruleScope", "maxCandidates", "style"))
+_PROMPT_FACTS = frozenset(
+    (
+        "hasPersonalMemories",
+        "retrievalEnabled",
+        "isActivity",
+        "isChoice",
+        "canRecall",
+        "hasSteps",
+        "hasRules",
+        "hasStyle",
+        "canStartActivity",
+    )
+)
+_ROW_FIELDS = frozenset(("text", "number", "protection"))
+_FORMATTER = string.Formatter()
+_MAX_PROMPT_CHARS = 1_000_000
+_MAX_PROMPT_NODES = 10_000
 
+
+def _formatFields(text: str) -> set[str]:
+    fields = set()
+    for _literal, field, spec, conversion in _FORMATTER.parse(text):
+        if field is not None:
+            if not field.isidentifier() or spec or conversion:
+                raise ValueError(f"Unsupported placeholder {{{field}}}; use simple names only.")
+            fields.add(field)
+    return fields
+
+
+def _json5Object(text: str, source: str) -> dict:
+    try:
+        if len(text) > _MAX_PROMPT_CHARS:
+            raise ValueError("file exceeds 1,000,000 characters")
+        value = json5.loads(text, allow_duplicate_keys=False, consume_trailing=True)
+        if not isinstance(value, dict):
+            raise ValueError("root must be an object")
+        json.dumps(value, allow_nan=False)
+        return value
+    except (ValueError, TypeError) as error:
+        raise ValueError(f"{source}: {error}") from error
+
+
+class _PromptBundle:
+    """One validated run snapshot of Buddy templates, parts and helper wording."""
+
+    def __init__(self, templates: dict, parts: dict, phrases: dict, source: str):
+        self.source = source
+        # Detach all input objects. Rendering never mutates the resulting snapshot.
+        self.templates, self.parts, self.phrases = json.loads(json.dumps([templates, parts, phrases], allow_nan=False))
+        self.digest = _sha256(
+            json.dumps([self.templates, self.parts, self.phrases], sort_keys=True, ensure_ascii=False)
+        )
+        try:
+            if set(self.templates) != {"active", "memory-processing", "salient-subjects"}:
+                raise ValueError("templates must define active, memory-processing and salient-subjects")
+            if not all(isinstance(value, dict) for value in (self.templates, self.parts, self.phrases)):
+                raise ValueError("parts and phrases must be objects")
+            if set(self.phrases) != set(_PHRASE_FIELDS):
+                raise ValueError("phrases must retain the supported helper wording identifiers")
+            for name, value in self.phrases.items():
+                if type(value) is not str or _formatFields(value) != set(_PHRASE_FIELDS[name]):
+                    raise ValueError(f"phrases.{name}: retain placeholders {_PHRASE_FIELDS[name]}")
+            self._validationNodes = 0
+            for name, node in self.parts.items():
+                if not isinstance(name, str) or not name:
+                    raise ValueError("part identifiers must be nonempty strings")
+                self._validate(node, (name,), 0)
+            for name, node in self.templates.items():
+                self._validate(node, (f"templates.{name}",), 0)
+        except (ValueError, TypeError) as error:
+            raise ValueError(f"{source}: {error}") from error
+
+    def _validate(self, node, chain: tuple, depth: int) -> None:
+        self._validationNodes += 1
+        if depth > 32 or self._validationNodes > _MAX_PROMPT_NODES:
+            raise ValueError(f"{' -> '.join(chain)}: reference expansion exceeds limits")
+        if isinstance(node, str):
+            if "\0" in node or len(node) > _MAX_PROMPT_CHARS or _formatFields(node) - _PROMPT_SCALARS:
+                raise ValueError(f"{' -> '.join(chain)}: invalid text or scalar placeholder")
+            return
+        if isinstance(node, list):
+            for child in node:
+                self._validate(child, chain, depth + 1)
+            return
+        if not isinstance(node, dict):
+            raise ValueError(f"{' -> '.join(chain)}: expected text, array or node object")
+        if set(node) == {"ref"}:
+            name = node["ref"]
+            if not isinstance(name, str) or name not in self.parts or name in chain:
+                raise ValueError(f"{' -> '.join(chain)}: unknown/cyclic ref {name!r}")
+            self._validate(self.parts[name], (*chain, name), depth + 1)
+        elif set(node) == {"data"}:
+            if node["data"] not in _PROMPT_SOURCES or node["data"] == "rules":
+                raise ValueError(f"{' -> '.join(chain)}: unknown data source {node['data']!r}")
+        elif "items" in node and set(node) <= {"items", "format", "heading", "empty", "separator"}:
+            if node["items"] not in _PROMPT_SOURCES or type(node.get("format")) is not str:
+                raise ValueError(f"{' -> '.join(chain)}: items requires a known source and format")
+            fields = _formatFields(node["format"])
+            if node["items"] == "situation":
+                raise ValueError(f"{' -> '.join(chain)}: situation must use a data node")
+            required = {"text", "number", "protection"} if node["items"] == "rules" else {"text"}
+            allowed = _ROW_FIELDS if node["items"] == "rules" else {"text"}
+            if fields - allowed or not required <= fields:
+                raise ValueError(f"{' -> '.join(chain)}: item format must contain {sorted(required)}")
+            if type(node.get("separator", "\n")) is not str:
+                raise ValueError(f"{' -> '.join(chain)}: separator must be text")
+            for name in ("heading", "empty"):
+                if name in node:
+                    self._validate(node[name], chain, depth + 1)
+        elif "if" in node and set(node) <= {"if", "then", "else"} and "then" in node:
+            if node["if"] not in _PROMPT_FACTS:
+                raise ValueError(f"{' -> '.join(chain)}: unknown fact {node['if']!r}")
+            self._validate(node["then"], chain, depth + 1)
+            self._validate(node.get("else", []), chain, depth + 1)
+        elif set(node) == {"action", "text"}:
+            actions = node["action"] if isinstance(node["action"], list) else [node["action"]]
+            if not actions or any(
+                type(action) is not str or action not in (*_ACTION_TAGS, "reveal", "flag", "unflag")
+                for action in actions
+            ):
+                raise ValueError(f"{' -> '.join(chain)}: unknown action")
+
+            # Action text cannot hide context/action nodes behind an omitted action.
+            def wording(value):
+                if isinstance(value, str):
+                    self._validate(value, chain, depth + 1)
+                elif isinstance(value, list):
+                    for child in value:
+                        wording(child)
+                else:
+                    raise ValueError(f"{' -> '.join(chain)}: action text must be text or text lines")
+
+            wording(node["text"])
+        else:
+            raise ValueError(f"{' -> '.join(chain)}: unknown or mixed node properties {list(node)}")
+
+    def render(self, root: str, context: dict) -> tuple[str, dict]:
+        """Render twice so action prerequisites work regardless of section order."""
+        sources = context["sources"]
+        eligible = set(context["eligible"])
+        required = ({"situation"} if root == "active" else {"material"}) | {"thinkingProtocol", "latestExperiences"}
+        available = set()
+        evidence = {}
+        for emitActions in (False, True):
+            used = set()
+            sections = []
+            offered = set()
+            chars = nodes = 0
+
+            def checked(text):
+                nonlocal chars
+                chars += len(text)
+                if chars > _MAX_PROMPT_CHARS:
+                    raise ValueError("expanded prompt exceeds 1,000,000 characters")
+                return text
+
+            def use(source):
+                if source in used and source in ("rules", "situation"):
+                    raise ValueError(f"ambiguous repeated numbered/context source: {source}")
+                used.add(source)
+
+            def visit(node, depth=0):
+                nonlocal nodes
+                nodes += 1
+                if depth > 32 or nodes > _MAX_PROMPT_NODES:
+                    raise ValueError("prompt expansion exceeds limits")
+                if isinstance(node, str):
+                    return checked(node.format_map(context["scalars"]))
+                if isinstance(node, list):
+                    return "\n".join(text for child in node if (text := visit(child, depth + 1)))
+                if "ref" in node:
+                    text = visit(self.parts[node["ref"]], depth + 1)
+                    if text:
+                        sections.append(node["ref"])
+                    return text
+                if "if" in node:
+                    return visit(node.get("then" if context["facts"][node["if"]] else "else", []), depth + 1)
+                if "action" in node:
+                    actions = set(node["action"] if isinstance(node["action"], list) else [node["action"]])
+                    if not emitActions or not actions <= eligible:
+                        return ""
+                    prerequisites = set()
+                    if actions & {"revise", "reorder", "retire", "disregard"}:
+                        prerequisites.add("rules")
+                    if actions & {"choose", "reveal", "flag", "unflag"}:
+                        prerequisites.add(
+                            "situation" if context["facts"]["isActivity"] or "choose" in actions else "activity"
+                        )
+                    if not prerequisites <= available:
+                        return ""
+                    text = visit(node["text"], depth + 1)
+                    if text.strip():
+                        offered.update(actions)
+                    return text
+                source = node.get("data", node.get("items"))
+                rows = [dict(row, text=row["reference"]) if row.get("referenceSource") in available else row
+                        for row in sources[source]["rows"]]
+                if "data" in node:
+                    text = checked("\n".join(row["text"] for row in rows))
+                    if text:
+                        use(source)
+                    return text
+                if not rows:
+                    if source == "material":
+                        use(source)  # an explicitly empty passive batch is still observed
+                        return visit(node.get("empty", node.get("heading", [])), depth + 1)
+                    return visit(node.get("empty", []), depth + 1)
+                if source == "situation" and "items" in node:
+                    raise ValueError("situation is a structured block; render it with data, not items")
+                if source == "rules" and "protection" not in _formatFields(node["format"]):
+                    raise ValueError("numbered rules must retain their protection marker")
+                use(source)
+                body = checked(node.get("separator", "\n").join(node["format"].format_map(row) for row in rows))
+                heading = visit(node.get("heading", []), depth + 1)
+                return "\n".join(value for value in (heading, body) if value)
+
+            try:
+                template = self.templates[root]
+                text = "\n\n".join(
+                    value for node in (template if isinstance(template, list) else [template]) if (value := visit(node))
+                )
+                if len(text) > _MAX_PROMPT_CHARS:
+                    raise ValueError("expanded prompt exceeds 1,000,000 characters")
+                if not required <= used:
+                    raise ValueError(f"{root} must render its {sorted(required)} context")
+                if emitActions and not offered:
+                    raise ValueError(f"{root} must offer at least one eligible action")
+                if emitActions and context["facts"]["isChoice"] and "choose" not in offered:
+                    raise ValueError("choice must render its candidates and offer choose")
+            except (ValueError, KeyError) as error:
+                raise ValueError(f"{self.source}: templates.{root}: {error}") from error
+            available = used
+            evidence = {
+                "contract": RENDER_CONTRACT,
+                "root": root,
+                "configurationSha256": self.digest,
+                "sections": list(dict.fromkeys(sections)),
+                "sources": sorted(used),
+                "eligibleActions": sorted(eligible),
+                "offeredActions": sorted(offered),
+                "shown": {source: sources[source].get("ids", []) for source in sorted(used)},
+            }
+        return text, evidence
+
+
+def _loadPromptBundle(ctx=None) -> _PromptBundle:
+    """Read explicit files once per run; relative paths are based on the pack root."""
+    base = Path(__file__).resolve().parent if ctx is None else ctx.packRoot
+    config = {} if ctx is None else ctx.config.get("aiBuddy", {})
+    if not isinstance(config, dict):
+        raise ValueError("aiBuddy configuration must be an object")
+    paths = []
+
+    def read(setting, default):
+        selected = config.get(setting, default)
+        if type(selected) is not str or not selected:
+            raise ValueError(f"aiBuddy.{setting} must be a nonempty file path string")
+        path = Path(selected)
+        path = path if path.is_absolute() else base / path
+        paths.append(str(path))
+        value = _json5Object(path.read_text(encoding="utf-8") if ctx is None else ctx.io.readText(path), str(path))
+        return value
+
+    template = read("promptTemplate", "prompt-template.json5")
+    parts = read("promptParts", "prompt-parts.json5")
+    for number, (value, keys) in enumerate(((template, {"format", "templates"}), (parts, {"format", "parts", "phrases"}))):
+        if set(value) != keys or value.get("format") != PROMPT_FORMAT:
+            raise ValueError(f"{paths[number]}: expected {PROMPT_FORMAT} and properties {sorted(keys)}")
+        if any(not isinstance(value[key], dict) for key in keys - {"format"}):
+            raise ValueError(f"{paths[number]}: templates, parts and phrases must be objects")
+    if config.get("promptOverrides") is not None:
+        override = read("promptOverrides", "")
+        if override.get("format") not in (PROMPT_FORMAT, "aibuddy.prompt-template@1") or set(override) - {"format", "templates", "parts", "phrases"}:
+            raise ValueError(f"{paths[-1]}: invalid prompt override format/properties")
+        for key in ("templates", "parts", "phrases"):
+            changes = override.get(key, {})
+            target = template if key == "templates" else parts
+            if not isinstance(changes, dict):
+                raise ValueError(f"{paths[-1]}: overrides.{key} must be an object")
+            target[key].update(changes)
+    return _PromptBundle(template["templates"], parts["parts"], parts["phrases"], "; ".join(paths))
+
+
+@functools.lru_cache(maxsize=1)
+def _standalonePromptBundle():
+    """Default wording for pure helper calls outside a running Application."""
+    return _loadPromptBundle()
+
+
+def _promptBundle():
+    ctx = _INVOCATION.get()
+    link = None if ctx is None else _LINKS.get(ctx.identity.codeEntryInstanceId)
+    return link.promptBundle if link is not None else _standalonePromptBundle()
+
+
+def _phrase(identifier: str, **values) -> str:
+    bundle = _promptBundle()
+    return bundle.phrases[identifier].format_map(values)
+
+
+def _source(rows=(), ids=()):
+    return {"rows": [{"text": row} if isinstance(row, str) else row for row in rows], "ids": list(ids)}
+
+
+def _latestExperiences(view, work: dict, limit: int, *, materialIds=(), stepsInPrompt=None) -> dict:
+    """One stable experience snapshot, with references instead of duplicate text."""
+    experiences = sorted(_collection(view, "experience"), key=lambda item: int(item["id"][1:]))
+    cutoff = int(experiences[-1]["id"][1:]) if experiences else 0
+    previous = _lastInference(view, work)
+    prior = None if previous is None else previous.get("inputs", {}).get("experienceSnapshot", {}).get("cutoff")
+    selected = experiences[-limit:] if limit else []
+    changed = [item["id"] for item in experiences if prior is not None and int(item["id"][1:]) > prior]
+    rows = [_phrase("thinking.latest.snapshot", p0=cutoff)]
+    rows.append(_phrase("thinking.latest.first") if prior is None else
+                _phrase("thinking.latest.changed", p0=len(changed)) if changed else _phrase("thinking.latest.none"))
+    if not limit:
+        rows.append(_phrase("thinking.latest.disabled"))
+    elif len(experiences) > limit:
+        rows.append(_phrase("thinking.latest.limited", p0=len(selected), p1=len(experiences)))
+    visibleSteps = work["steps"][-stepsInPrompt:] if stepsInPrompt else work["steps"]
+    stepInferences = {step.get("inferenceId") for step in visibleSteps}
+    for item in selected:
+        row = {"text": describeMaterial(item)}
+        at = item.get("at", item.get("receivedAt"))
+        if item["id"] in work["inputExperienceIds"]:
+            row.update(reference=_phrase("thinking.latest.current", p0=item["id"], p1=at), referenceSource="situation")
+        elif item["id"] in materialIds:
+            row.update(reference=_phrase("thinking.latest.material", p0=item["id"], p1=at), referenceSource="material")
+        elif item.get("inferenceId") in stepInferences:
+            row.update(reference=_phrase("thinking.latest.previous", p0=item["id"], p1=at), referenceSource="previousSteps")
+        rows.append(row)
+    ids = [item["id"] for item in selected]
+    return {"source": _source(rows, ids), "evidence": {"cutoff": cutoff, "previousCutoff": prior,
+            "latestId": experiences[-1]["id"] if experiences else None, "selectedIds": ids,
+            "newIds": [identifier for identifier in ids if prior is not None and int(identifier[1:]) > prior],
+            "newCount": len(changed), "limit": limit, "limited": len(experiences) > limit}}
+
+
+def _activeContext(
+    *,
+    personality,
+    now,
+    work,
+    byId,
+    related,
+    recent,
+    relevant,
+    storedCount,
+    importantState,
+    relevantState,
+    allowContinue,
+    timeLines,
+    notices,
+    movesPerStep,
+    stepsInPrompt,
+    canStartActivity,
+    rules,
+    ruleScope,
+    retrievalEnabled=True,
+    latestExperiences=None,
+):
     game = related.get("game")
     isActivity = work["kind"] == "minesweeper"
-    gameAvailable = game is not None and (isActivity or work["kind"] == "process-user-input")
-    if game is not None and not isActivity:
-        lines.append(f"Current activity: {_gameSummary(game)}.")
-        if gameAvailable:
-            lines.append("Board (# hidden, F flagged, . no neighbouring mines, digits count neighbouring mines):")
-            lines.extend(renderBoard(game))
-        lines.append("")
-
-    if importantState:
-        lines.append("Important current information:")
-        lines.extend(f"- {item['text']}" for item in importantState)
-        lines.append("")
-    if relevantState:
-        lines.append("Current information that may be relevant:")
-        lines.extend(f"- {item['text']}" for item in relevantState)
-        lines.append("")
-    if recent:
-        lines.append("Your most recent experiences before this, oldest first:")
-        lines.extend(f"- {describeMaterial(item)}" for item in recent)
-        lines.append("")
-    if storedCount == 0:
-        lines += ["You have no personal memories yet.", ""]
-    elif relevant:
-        lines.append("Memories that may be relevant (found automatically; may be incomplete or inaccurate):")
-        lines.extend(f"- {describeMaterial(item)}" for item in relevant)
-        lines.append("")
-    else:
-        lines += ["No other memories were found that seem relevant.", ""]
-
-    if rules:
-        lines.append("Rules you follow, in order (you may disregard one for this occasion):")
-        lines.extend(f"{number}. {rule['text']}{'' if rule['editable'] else ' (protected)'}"
-                     for number, rule in enumerate(rules, start=1))
-        lines.append("")
-
-    lines += _situationLines(work, byId, related)
-    lines += _stepLines(work["steps"], byId, stepsInPrompt if isActivity else None)
-    lines += list(timeLines)
-
-    lines += [
-        "",
-        "What to do:",
-        "Decide what, if anything, to say or do. You may think in plain text first; your thinking is not shown to the user.",
-        "You can use these actions, each inside its own tag:",
-        "<say>text</say> - something the user receives.",
-        "<remember>text</remember> - store something you consider worth remembering, in your own words.",
-        "<intend>text</intend> - set yourself something to do later; it does not start now.",
-    ]
+    gameAvailable = game is not None and work["kind"] in ("minesweeper", "process-user-input")
+    eligible = {"say", "remember", "intend", "rule"}
     if work["kind"] == "choice":
-        lines.append("<choose>number</choose> - your choice from the list above.")
+        eligible.add("choose")
     if gameAvailable:
-        lines += [
-            f"<reveal>row,column</reveal>, <flag>row,column</flag>, <unflag>row,column</unflag> - Minesweeper moves, "
-            f"applied in order; at most {movesPerStep} in this step.",
-        ]
+        eligible.update(("reveal", "flag", "unflag"))
     if isActivity:
-        lines.append("<stop>why</stop> - stop playing for now; the game stays saved and can be resumed.")
+        eligible.add("stop")
     elif work["kind"] != "choice":
-        lines.append("<rest>why</rest> - rest if you have nothing you want to do; new work will wake you.")
+        eligible.add("rest")
     if canStartActivity:
-        lines.append("<activity>minesweeper</activity> - start or resume a Minesweeper game later.")
-    lines.append(f"<rule>text</rule> - establish a rule for future occasions ({ruleScope} rules).")
+        eligible.add("activity")
     if rules:
-        lines += [
-            "<disregard>N: why</disregard> - do not follow rule N this time; the rule stays unchanged.",
-            "<revise>N: new text</revise>, <reorder>N: new position</reorder>, <retire>N: why</retire> - "
-            "change rule N for the future; protected rules cannot be changed.",
+        eligible.update(("disregard", "revise", "reorder", "retire"))
+    if allowContinue and not isActivity:
+        eligible.update(("recall", "continue"))
+    if work["kind"] == "initiate-conversation":
+        eligible.intersection_update({"say", "remember", "recall", "continue", "rest"})
+    sources = {name: _source() for name in _PROMPT_SOURCES}
+    sources["thinkingProtocol"] = _source([_phrase("thinking.protocol")])
+    sources["latestExperiences"] = (latestExperiences or {"source": _source([_phrase("thinking.latest.unsupplied")])})["source"]
+    personalityLines = [_phrase("personality.heading"), personality["summary"]]
+    if personality.get("stableCharacteristics"):
+        personalityLines += [
+            _phrase("personality.characteristics"),
+            *[_phrase("list.item", p0=item) for item in personality["stableCharacteristics"]],
         ]
-    if isActivity:
-        lines.append("The game continues in further steps until it ends or you stop.")
-    elif not allowContinue and work["kind"] == "choice":
-        lines.append("This needs only your choice; searching memory or further steps are not available.")
-    elif not allowContinue:
-        if work["steps"]:
-            lines.append("You have used the steps available for this. Conclude now: say what is useful, or nothing.")
-        lines.append("Searching your memory is not available for this.")
-    else:
-        lines += [
-            "<recall>what to search for</recall> - search your memory; you will think again with the results.",
-            "<continue>why</continue> - keep thinking about this in another step.",
-            "If you use <recall>, you may wait to <say> anything until you have the results.",
-        ]
-    lines.append("If you decide not to say anything, do not use <say> at all.")
-    return "\n".join(lines)
+    if personality.get("communicationStyle"):
+        personalityLines.append(_phrase("personality.style", p0=personality["communicationStyle"]))
+    sources["personality"] = _source(personalityLines)
+    sources["lifecycle"] = _source(
+        _noticeLines(list(notices), now),
+        [number for number, notice in enumerate(notices) if notice["kind"] in ("activation", "restart")],
+    )
+    if game is not None and not isActivity:
+        activity = [_phrase("activity.summary", p0=_gameSummary(game))]
+        if gameAvailable:
+            activity += [_phrase("activity.board"), *renderBoard(game)]
+        sources["activity"] = _source(activity, [game["id"]])
+    for name, items in (("importantState", importantState), ("relevantState", relevantState)):
+        sources[name] = _source([item["text"] for item in items], [item["id"] for item in items])
+    for name, items in (("recent", recent), ("memories", relevant)):
+        sources[name] = _source([describeMaterial(item) for item in items], [item["id"] for item in items])
+    sources["rules"] = _source(
+        [
+            {
+                "number": number,
+                "text": rule["text"],
+                "protection": "" if rule["editable"] else _phrase("rules.protected"),
+            }
+            for number, rule in enumerate(rules, 1)
+        ],
+        [rule["id"] for rule in rules],
+    )
+    sources["situation"] = _source(
+        _situationLines(work, byId, related),
+        work["candidateIds"] if work["kind"] == "choice" else work["inputExperienceIds"],
+    )
+    visibleSteps = work["steps"][-stepsInPrompt:] if isActivity and stepsInPrompt else work["steps"]
+    recalledIds = list(
+        dict.fromkeys(
+            hit["id"]
+            for step in visibleSteps
+            for recall in step.get("recalls", [])
+            for hit in recall.get("results", [])
+        )
+    )
+    sources["previousSteps"] = _source(
+        _stepLines(work["steps"], byId, stepsInPrompt if isActivity else None), recalledIds
+    )
+    sources["timePressure"] = _source(timeLines)
+    return {
+        "scalars": {
+            "name": personality["name"],
+            "summary": personality["summary"],
+            "now": now,
+            "movesPerStep": movesPerStep,
+            "ruleScope": ruleScope,
+            "maxCandidates": 0,
+            "style": personality.get("communicationStyle", ""),
+        },
+        "facts": {
+            "hasPersonalMemories": storedCount != 0,
+            "retrievalEnabled": retrievalEnabled,
+            "isActivity": isActivity,
+            "isChoice": work["kind"] == "choice",
+            "canRecall": allowContinue,
+            "hasSteps": bool(work["steps"]),
+            "hasRules": bool(rules),
+            "hasStyle": bool(personality.get("communicationStyle")),
+            "canStartActivity": canStartActivity,
+        },
+        "eligible": sorted(eligible),
+        "sources": sources,
+    }
 
 
-def interpretResult(rawText: str) -> dict:
+def buildPrompt(
+    *,
+    personality: dict,
+    now: str,
+    work: dict,
+    byId: dict,
+    related: dict,
+    recent=(),
+    relevant=(),
+    storedCount: int = 0,
+    importantState=(),
+    relevantState=(),
+    allowContinue: bool = True,
+    timeLines=(),
+    notices=(),
+    movesPerStep: int = 3,
+    stepsInPrompt: int | None = None,
+    canStartActivity: bool = False,
+    rules=(),
+    ruleScope: str = "general",
+    retrievalEnabled=True,
+    latestExperiences=None,
+):
+    """Build text and evidence using the current run's ordered active template."""
+    context = _activeContext(**locals())
+    return _promptBundle().render("active", context)
+
+
+def buildPassivePrompt(
+    *,
+    personality: dict,
+    now: str,
+    kind: str,
+    items: list[dict],
+    associated: list[dict],
+    openPurposes: list[str],
+    settings: dict,
+    latestExperiences=None,
+):
+    """Render the selected passive root without granting active processing actions."""
+    sources = {name: _source() for name in _PROMPT_SOURCES}
+    sources["thinkingProtocol"] = _source([_phrase("thinking.protocol")])
+    sources["latestExperiences"] = (latestExperiences or {"source": _source([_phrase("thinking.latest.unsupplied")])})["source"]
+    sources["personality"] = _source([_phrase("personality.heading"), personality["summary"]])
+    for name, material in (("material", items), ("associated", associated)):
+        sources[name] = _source([describeMaterial(item) for item in material], [item["id"] for item in material])
+    sources["openPurposes"] = _source(openPurposes)
+    facts = dict.fromkeys(_PROMPT_FACTS, False)
+    return _promptBundle().render(
+        kind,
+        {
+            "scalars": {
+                "name": personality["name"],
+                "summary": personality["summary"],
+                "now": now,
+                "movesPerStep": 0,
+                "ruleScope": "general",
+                "maxCandidates": settings["passive"]["maxCandidates"],
+                "style": personality.get("communicationStyle", ""),
+            },
+            "facts": facts,
+            "eligible": _PASSIVE_ALLOWED[kind],
+            "sources": sources,
+        },
+    )
+
+
+class ThinkingFormatError(ValueError):
+    """The explicit-thought frame is invalid; no part of the output may act."""
+
+
+def interpretResult(rawText: str, *, contract: str = RESULT_CONTRACT) -> dict:
+    """Validate the leading explicit thought before interpreting any commands."""
+    if contract == LEGACY_RESULT_CONTRACT:
+        return _interpretActions(rawText, contract)
+    if contract != RESULT_CONTRACT:
+        raise ValueError(f"Unsupported AI Buddy result contract: {contract!r}.")
+    framed = rawText.lstrip()
+    if not framed.startswith("<thinking>"):
+        raise ThinkingFormatError("Response must start with <thinking> before any command or other text.")
+    closing = framed.find("</thinking>", len("<thinking>"))
+    if closing < 0:
+        raise ThinkingFormatError("The leading <thinking> block is not closed.")
+    thought = framed[len("<thinking>"):closing].strip()
+    suffix = framed[closing + len("</thinking>"):]
+    if not thought:
+        raise ThinkingFormatError("The leading thinking block must not be empty.")
+    if re.search(r"</?thinking\b", thought + suffix, re.IGNORECASE):
+        raise ThinkingFormatError("Exactly one non-nested leading thinking block is allowed.")
+    result = _interpretActions("", contract)
+    remaining = suffix.strip()
+    nativeArtifacts = False
+    actionParts = []
+    while remaining:
+        native = _THINK.match(remaining)
+        if native is not None:
+            if not native.group().lower().endswith("</think>"):
+                raise ThinkingFormatError("Unclosed native reasoning artifact after the thinking block.")
+            nativeArtifacts = True
+            remaining = remaining[native.end():].lstrip()
+            continue
+        opening = re.match(r"<([a-z]+)(\s*/)?\s*>", remaining, re.IGNORECASE)
+        if opening is None:
+            raise ThinkingFormatError("Only closed action commands may follow the thinking block.")
+        tag = opening[1].lower()
+        if tag not in (*_ACTION_TAGS, "reveal", "flag", "unflag"):
+            raise ThinkingFormatError(f"Unknown action tag after thinking: {tag}.")
+        if opening[2]:
+            value, end = "", opening.end()
+        else:
+            closingTag = re.search(rf"</{tag}>", remaining[opening.end():], re.IGNORECASE)
+            if closingTag is None:
+                raise ThinkingFormatError(f"Unclosed action command after thinking: {tag}.")
+            value = remaining[opening.end():opening.end() + closingTag.start()].strip()
+            end = opening.end() + closingTag.end()
+        # A command's content is data: never search it for another executable tag.
+        if tag in ("reveal", "flag", "unflag"):
+            result["gameMoves"].append({"op": tag, "cell": value})
+        elif value or tag in ("continue", "stop", "rest"):
+            result[{"say": "communications", "recall": "recalls"}.get(tag, tag)].append(value)
+        actionParts.append(remaining[:end])
+        remaining = remaining[end:].lstrip()
+    result["unparsedOutput"] = ""
+    result["nativeReasoningArtifacts"] = nativeArtifacts
+    result["thinking"] = thought
+    result["actionText"] = "\n".join(actionParts)
+    return result
+
+
+def _interpretActions(rawText: str, contract: str) -> dict:
     """Interprets raw inference text under the provisional action-tag contract.
 
     Only closed action tags outside <think> reasoning are actions. Everything
@@ -1142,8 +2054,9 @@ def interpretResult(rawText: str) -> dict:
     remainder = _THINK.sub("", rawText)
     actions = {}
     warnings = []
-    gameMoves = [{"op": match.group(1).lower(), "cell": match.group(2).strip()}
-                 for match in _GAME_OPS.finditer(remainder)]
+    gameMoves = [
+        {"op": match.group(1).lower(), "cell": match.group(2).strip()} for match in _GAME_OPS.finditer(remainder)
+    ]
     remainder = _GAME_OPS.sub("", remainder)
     for tag in ("reveal", "flag", "unflag"):
         if re.search(rf"<{tag}>", remainder, re.IGNORECASE):
@@ -1156,7 +2069,7 @@ def interpretResult(rawText: str) -> dict:
         if re.search(rf"<{tag}>", remainder, re.IGNORECASE):
             warnings.append(f"unclosed-{tag}-ignored")
     return {
-        "contract": RESULT_CONTRACT,
+        "contract": contract,
         "communications": actions["say"],
         "recalls": actions["recall"],
         "remember": actions["remember"],
@@ -1183,55 +2096,9 @@ def interpretResult(rawText: str) -> dict:
 # Passive processing (may run while inactive; never expresses or activates)
 # ---------------------------------------------------------------------------
 
+
 def _itemNumber(item: dict) -> int:
     return int(item["id"][1:])
-
-
-def buildPassivePrompt(*, personality: dict, now: str, kind: str, items: list[dict], associated: list[dict],
-                       openPurposes: list[str], settings: dict) -> str:
-    """Builds a background-processing prompt. Only passive actions are offered."""
-    lines = [
-        f"You are {personality['name']}. This is background processing: you are reviewing your memories on your own.",
-        "Nothing you write here is said to anyone, and it does not wake you or change what you are doing.",
-        "",
-        "About you:",
-        personality["summary"],
-        "",
-        f"Current time: {now}",
-        "",
-    ]
-    if kind == "memory-processing":
-        lines.append("Memories you have not reflected on yet, oldest first:")
-        lines.extend(f"- {describeMaterial(item)}" for item in items)
-        if associated:
-            lines += ["", "Older memories that may be related:"]
-            lines.extend(f"- {describeMaterial(item)}" for item in associated)
-        lines += [
-            "",
-            "What to do:",
-            "Look for conclusions, associations or generalizations worth keeping, and for anything you should",
-            "consider later when you are active. You can use these actions, each inside its own tag:",
-            "<remember>text</remember> - record a conclusion or association; it is kept as a reflection, not as "
-            "something that happened.",
-            "<react>text</react> - note something to consider when you are next active; it becomes something to do.",
-            "Writing nothing is fine.",
-        ]
-    else:
-        lines.append("Your recent memories, oldest first:")
-        lines.extend(f"- {describeMaterial(item)}" for item in items)
-        if openPurposes:
-            lines += ["", "Things you already have to do:"]
-            lines.extend(f"- {purpose}" for purpose in openPurposes)
-        maximum = settings["passive"]["maxCandidates"]
-        lines += [
-            "",
-            "What to do:",
-            f"Choose up to {maximum} subjects that would be worth spending spare time on, and write each as",
-            "<candidate>what to do</candidate>. They wait for spare time and may expire unstarted.",
-            "<remember>text</remember> - record a conclusion or association, kept as a reflection.",
-            "Choosing nothing is fine.",
-        ]
-    return "\n".join(lines)
 
 
 def _preparePassive(transaction, work: dict, settings: dict, now: str, schedulingRecord: dict, lifecycle: dict):
@@ -1243,50 +2110,105 @@ def _preparePassive(transaction, work: dict, settings: dict, now: str, schedulin
     openPurposes = []
     if work["kind"] == "memory-processing":
         cursor = _load(transaction, _PASSIVE_CURSOR) or {"experience": 0, "memory": 0}
-        items = [item for item in material
-                 if _itemNumber(item) > cursor["experience" if item["id"][0] == "e" else "memory"]][:batchSize]
+        items = [
+            item for item in material if _itemNumber(item) > cursor["experience" if item["id"][0] == "e" else "memory"]
+        ][:batchSize]
         if not items:
-            _closeWork(transaction, {**work, "startedAt": work["startedAt"] or now, "lastAdvancedAt": now},
-                       state="completed", reason="nothing-to-process", at=now)
+            _closeWork(
+                transaction,
+                {**work, "startedAt": work["startedAt"] or now, "lastAdvancedAt": now},
+                state="completed",
+                reason="nothing-to-process",
+                at=now,
+            )
             transaction.set(_LIFECYCLE, {**lifecycle, "lastSeenAt": now})
             transaction.commit()
-            return {"deterministic": True, "workId": work["id"], "result": {"nothingToProcess": True},
-                    "scheduling": schedulingRecord, "expired": []}
+            return {
+                "deterministic": True,
+                "workId": work["id"],
+                "result": {"nothingToProcess": True},
+                "scheduling": schedulingRecord,
+                "expired": [],
+            }
         cursorTo = dict(cursor)
         for item in items:
             key = "experience" if item["id"][0] == "e" else "memory"
             cursorTo[key] = max(cursorTo[key], _itemNumber(item))
-        associatedHits = retrieve(material, " ".join(item["text"] for item in items),
-                                  limit=settings["memory"]["automaticLimit"], exclude={item["id"] for item in items})
+        associatedHits = retrieve(
+            material,
+            " ".join(item["text"] for item in items),
+            limit=settings["memory"]["automaticLimit"],
+            exclude={item["id"] for item in items},
+        )
         byId = {item["id"]: item for item in material}
         associated = [byId[hit["id"]] for hit in associatedHits]
         inputs.update(cursorFrom=cursor, cursorTo=cursorTo, associatedIds=[item["id"] for item in associated])
     else:
         items = sorted(material, key=_orderKey)[-batchSize:]
-        openPurposes = [item["purpose"] for item in _openWork(transaction)
-                        if item["purpose"] and not ACTIVITIES[item["kind"]]["passive"]]
+        openPurposes = [
+            item["purpose"]
+            for item in _openWork(transaction)
+            if item["purpose"] and not ACTIVITIES[item["kind"]]["passive"]
+        ]
     inputs["materialIds"] = [item["id"] for item in items]
-    prompt = buildPassivePrompt(personality=_load(transaction, _PERSONALITY), now=now, kind=work["kind"],
-                                items=items, associated=associated, openPurposes=openPurposes, settings=settings)
+    latest = _latestExperiences(transaction, work, settings["memory"]["recentLimit"], materialIds=inputs["materialIds"])
+    inputs["experienceSnapshot"] = latest["evidence"]
+    prompt, rendering = buildPassivePrompt(
+        personality=_load(transaction, _PERSONALITY),
+        now=now,
+        kind=work["kind"],
+        items=items,
+        associated=associated,
+        openPurposes=openPurposes,
+        settings=settings,
+        latestExperiences=latest,
+    )
     inferenceId, inferenceAddress = _allocate(transaction, "inference")
-    transaction.set(inferenceAddress, {
-        "id": inferenceId, "workId": work["id"], "purpose": work["kind"], "continuation": 0, "state": "prepared",
-        "preparedAt": now, "builtPrompt": prompt, "prompt": prompt, "scheduling": schedulingRecord,
-        "inputs": inputs, "interventions": [],
-    })
-    transaction.set(_addressOf(work["id"]), {
-        **work, "state": "in-progress", "interrupt": False, "startedAt": work["startedAt"] or now,
-        "lastAdvancedAt": now, "inferenceIds": [*work["inferenceIds"], inferenceId],
-    })
+    transaction.set(
+        inferenceAddress,
+        {
+            "id": inferenceId,
+            "workId": work["id"],
+            "purpose": work["kind"],
+            "continuation": 0,
+            "state": "prepared",
+            "preparedAt": now,
+            "resultContract": RESULT_CONTRACT,
+            "builtPrompt": prompt,
+            "prompt": prompt,
+            "scheduling": schedulingRecord,
+            "inputs": inputs,
+            "rendering": rendering,
+            "interventions": [],
+        },
+    )
+    transaction.set(
+        _addressOf(work["id"]),
+        {
+            **work,
+            "state": "in-progress",
+            "interrupt": False,
+            "startedAt": work["startedAt"] or now,
+            "lastAdvancedAt": now,
+            "inferenceIds": [*work["inferenceIds"], inferenceId],
+        },
+    )
     transaction.set(_LIFECYCLE, {**lifecycle, "lastSeenAt": now})
     transaction.commit()
-    return {"inferenceId": inferenceId, "workId": work["id"], "prompt": prompt, "reoffered": False,
-            "scheduling": schedulingRecord, "passive": True}
+    return {
+        "inferenceId": inferenceId,
+        "workId": work["id"],
+        "prompt": prompt,
+        "reoffered": False,
+        "scheduling": schedulingRecord,
+        "passive": True,
+    }
 
 
 # ---------------------------------------------------------------------------
 # Capabilities: input and the processing cycle
 # ---------------------------------------------------------------------------
+
 
 def receiveInput(ctx, payload):
     """Records one user message and establishes or amends work to process it.
@@ -1301,36 +2223,70 @@ def receiveInput(ctx, payload):
     if type(text) is not str:
         raise TypeError("User input text must be a string.")
     receivedAt = payload.get("receivedAt") or _now(payload)
+    for pending in _openWork(ctx.memory):
+        if pending["kind"] == "initiate-conversation":
+            last = _lastInference(ctx.memory, pending)
+            if last:
+                _clearPauseOf(ctx, last["id"])
     transaction = ctx.memory.openTransaction()
+    _resetConversation(transaction, receivedAt)
+    userSequence = _load(transaction, _USER_SEQUENCE, 0) + 1
+    transaction.set(_USER_SEQUENCE, userSequence)
     experienceId, experienceAddress = _allocate(transaction, "experience")
-    transaction.set(experienceAddress, {
-        "id": experienceId, "kind": "user-message", "text": text,
-        "receivedAt": receivedAt, "source": payload.get("source", "terminal"),
-    })
-    target = next((work for work in _openWork(transaction)
-                   if work["category"] == "user-input" and work["state"] in ("pending", "in-progress")), None)
+    transaction.set(
+        experienceAddress,
+        {
+            "id": experienceId,
+            "kind": "user-message",
+            "text": text,
+            "receivedAt": receivedAt,
+            "source": payload.get("source", "terminal"),
+        },
+    )
+    target = next(
+        (
+            work
+            for work in _openWork(transaction)
+            if work["category"] == "user-input" and work["state"] in ("pending", "in-progress")
+        ),
+        None,
+    )
     if target is None:
-        workId = _newWork(transaction, kind="process-user-input", now=receivedAt, origin={"by": "user-input"},
-                          inputExperienceIds=[experienceId])
+        workId = _newWork(
+            transaction,
+            kind="process-user-input",
+            now=receivedAt,
+            origin={"by": "user-input"},
+            inputExperienceIds=[experienceId],
+        )
         transaction.commit()
-        return {"experienceId": experienceId, "workId": workId, "amended": False, "supersededInferenceId": None}
+        return {"experienceId": experienceId, "workId": workId, "amended": False, "supersededInferenceId": None,
+                "userSequence": userSequence}
 
     superseded = None
     last = _lastInference(transaction, target)
     if last is not None and last["state"] == "prepared":
-        transaction.set(_addressOf(last["id"]), {**last, "state": "superseded", "supersededBy": experienceId,
-                                                 "supersededAt": receivedAt})
+        transaction.set(
+            _addressOf(last["id"]),
+            {**last, "state": "superseded", "supersededBy": experienceId, "supersededAt": receivedAt},
+        )
         superseded = last["id"]
-    transaction.set(_addressOf(target["id"]), {
-        **target,
-        "inputExperienceIds": [*target["inputExperienceIds"], experienceId],
-        "amendments": [*target["amendments"], {"experienceId": experienceId, "at": receivedAt,
-                                               "afterStart": bool(target["steps"])}],
-    })
+    transaction.set(
+        _addressOf(target["id"]),
+        {
+            **target,
+            "inputExperienceIds": [*target["inputExperienceIds"], experienceId],
+            "amendments": [
+                *target["amendments"],
+                {"experienceId": experienceId, "at": receivedAt, "afterStart": bool(target["steps"])},
+            ],
+        },
+    )
     transaction.commit()
     if superseded is not None:
         _clearPauseOf(ctx, superseded)
-    return {"experienceId": experienceId, "workId": target["id"], "amended": True, "supersededInferenceId": superseded}
+    return {"experienceId": experienceId, "workId": target["id"], "amended": True, "supersededInferenceId": superseded,
+            "userSequence": userSequence}
 
 
 def _ensurePeriodic(transaction, settings, now: str) -> list[str]:
@@ -1339,16 +2295,28 @@ def _ensurePeriodic(transaction, settings, now: str) -> list[str]:
     openNames = {work.get("periodicName") for work in _openWork(transaction) if work["kind"] == "periodic-check"}
     for definition in settings["periodic"]:
         if definition["name"] not in openNames:
-            created.append(_newWork(
-                transaction, kind="periodic-check", now=now, origin={"by": "periodic"},
-                purpose=f"periodic check {definition['name']}", important=bool(definition.get("important")),
-                notBefore=now, extra={"periodicName": definition["name"], "everySeconds": definition["everySeconds"],
-                                      "establishes": definition.get("establishes")}))
+            created.append(
+                _newWork(
+                    transaction,
+                    kind="periodic-check",
+                    now=now,
+                    origin={"by": "periodic"},
+                    purpose=f"periodic check {definition['name']}",
+                    important=bool(definition.get("important")),
+                    notBefore=now,
+                    extra={
+                        "periodicName": definition["name"],
+                        "everySeconds": definition["everySeconds"],
+                        "establishes": definition.get("establishes"),
+                    },
+                )
+            )
     return created
 
 
-def _establishActivity(transaction, kind: str, *, now: str, origin: dict, important: bool = False,
-                       params: dict | None = None) -> tuple[str, bool]:
+def _establishActivity(
+    transaction, kind: str, *, now: str, origin: dict, important: bool = False, params: dict | None = None
+) -> tuple[str, bool]:
     """Establishes an activity undertaking unless one is already open.
 
     Returns (workId, created). Multiplicity is limited to one open
@@ -1360,8 +2328,15 @@ def _establishActivity(transaction, kind: str, *, now: str, origin: dict, import
         if important and not existing["important"]:
             transaction.set(_addressOf(existing["id"]), {**existing, "important": True})
         return existing["id"], False
-    workId = _newWork(transaction, kind=kind, now=now, origin=origin, important=important,
-                      optional=not important, extra={"gameParams": params or {}})
+    workId = _newWork(
+        transaction,
+        kind=kind,
+        now=now,
+        origin=origin,
+        important=important,
+        optional=not important,
+        extra={"gameParams": params or {}},
+    )
     return workId, True
 
 
@@ -1375,15 +2350,21 @@ def _runDeterministic(transaction, work: dict, now: str) -> dict:
     if establishes:
         existing = next((item for item in _openWork(transaction) if item["kind"] == establishes), None)
         if existing is None:
-            workId, _created = _establishActivity(transaction, establishes, now=now,
-                                                  origin={"by": "periodic", "periodicWorkId": work["id"]})
+            workId, _created = _establishActivity(
+                transaction, establishes, now=now, origin={"by": "periodic", "periodicWorkId": work["id"]}
+            )
             result["established"] = workId
         elif ACTIVITIES[establishes]["passive"]:
             result["alreadyOpen"] = existing["id"]
         elif not existing["important"]:
-            transaction.set(_addressOf(existing["id"]), {
-                **existing, "important": True,
-                "escalations": [*existing.get("escalations", []), {"at": now, "by": work["id"]}]})
+            transaction.set(
+                _addressOf(existing["id"]),
+                {
+                    **existing,
+                    "important": True,
+                    "escalations": [*existing.get("escalations", []), {"at": now, "by": work["id"]}],
+                },
+            )
             result["escalated"] = existing["id"]
         else:
             result["alreadyImportant"] = existing["id"]
@@ -1391,10 +2372,20 @@ def _runDeterministic(transaction, work: dict, now: str) -> dict:
     finished = {**work, "startedAt": work["startedAt"] or now, "lastAdvancedAt": now, "steps": [*work["steps"], step]}
     _closeWork(transaction, finished, state="completed", reason="deterministic-completion", at=now)
     nextId = _newWork(
-        transaction, kind="periodic-check", now=now, origin={"by": "periodic"}, purpose=work["purpose"],
-        important=work["important"], notBefore=_shift(now, work["everySeconds"]),
-        extra={"periodicName": work.get("periodicName"), "everySeconds": work["everySeconds"],
-               "establishes": work.get("establishes"), "previousId": work["id"]})
+        transaction,
+        kind="periodic-check",
+        now=now,
+        origin={"by": "periodic"},
+        purpose=work["purpose"],
+        important=work["important"],
+        notBefore=_shift(now, work["everySeconds"]),
+        extra={
+            "periodicName": work.get("periodicName"),
+            "everySeconds": work["everySeconds"],
+            "establishes": work.get("establishes"),
+            "previousId": work["id"],
+        },
+    )
     return {**result, "nextId": nextId}
 
 
@@ -1408,12 +2399,19 @@ def prepareCycle(ctx, payload):
     """
     now = _now(payload)
     for work in _openWork(ctx.memory):
+        if work["kind"] == "initiate-conversation" and _compositionUntil(ctx.memory, now):
+            continue
         last = _lastInference(ctx.memory, work)
         if last is not None and last["state"] == "prepared":
             return {"inferenceId": last["id"], "workId": work["id"], "prompt": last["prompt"], "reoffered": True}
         if last is not None and last["state"] == "generated":
-            return {"inferenceId": last["id"], "workId": work["id"], "rawOutput": last["rawOutput"],
-                    "generated": True, "reoffered": True}
+            return {
+                "inferenceId": last["id"],
+                "workId": work["id"],
+                "rawOutput": last["rawOutput"],
+                "generated": True,
+                "reoffered": True,
+            }
 
     settings = _settings(ctx)
     transaction = ctx.memory.openTransaction()
@@ -1422,45 +2420,77 @@ def prepareCycle(ctx, payload):
     decision = evaluateSchedule(transaction, now)
     for workId in decision["expire"]:
         _closeWork(transaction, _work(transaction, workId), state="expired", reason="expired-unstarted", at=now)
+    conversationChanged = _conversationCycle(transaction, settings["proactive"], now, decision)
+    if conversationChanged:
+        lifecycle = _lifecycle(transaction)
+        decision = evaluateSchedule(transaction, now)
     if decision["selected"] is None:
-        if established or decision["expire"]:
+        if established or decision["expire"] or conversationChanged:
             transaction.set(_LIFECYCLE, {**lifecycle, "lastSeenAt": now})
             transaction.commit()
         else:
             transaction.abort()  # a check that changed nothing writes nothing (also not lastSeenAt)
-        return {"idle": True, "expired": decision["expire"], "established": established,
-                "lifecycle": lifecycle["state"]}
+        return {
+            "idle": True,
+            "expired": decision["expire"],
+            "established": established,
+            "lifecycle": lifecycle["state"],
+        }
 
     work = _work(transaction, decision["selected"])
-    schedulingRecord = {"policy": decision["policy"], "selected": decision["selected"], "reason": decision["reason"],
-                        "lifecycle": decision["lifecycle"], "candidates": decision["candidates"]}
+    schedulingRecord = {
+        "policy": decision["policy"],
+        "selected": decision["selected"],
+        "reason": decision["reason"],
+        "lifecycle": decision["lifecycle"],
+        "candidates": decision["candidates"],
+    }
     if ACTIVITIES[work["kind"]]["strategy"] == "deterministic":
         result = _runDeterministic(transaction, work, now)
         transaction.set(_LIFECYCLE, {**lifecycle, "lastSeenAt": now})
         transaction.commit()
-        return {"deterministic": True, "workId": work["id"], "result": result, "scheduling": schedulingRecord,
-                "expired": decision["expire"]}
+        return {
+            "deterministic": True,
+            "workId": work["id"],
+            "result": result,
+            "scheduling": schedulingRecord,
+            "expired": decision["expire"],
+        }
 
     if work["kind"] in _PASSIVE_INFERENCE:
         return _preparePassive(transaction, work, settings, now, schedulingRecord, lifecycle)
 
     lifecycleChange = None
     if lifecycle["state"] == "resting" and not ACTIVITIES[work["kind"]]["passive"]:
-        lifecycle = _setLifecycle(transaction, lifecycle, "active", now=now, by="orchestration",
-                                  reason=f"work {work['id']} selected")
+        lifecycle = _setLifecycle(
+            transaction, lifecycle, "active", now=now, by="orchestration", reason=f"work {work['id']} selected"
+        )
         lifecycleChange = {"from": "resting", "to": "active", "reason": lifecycle["reason"]}
 
     game = _currentGame(transaction)
     if work["kind"] == "minesweeper":
         if game is None:
-            params = {**settings["minesweeper"], **{key: value for key, value in work.get("gameParams", {}).items()
-                                                    if key in ("width", "height", "mines")}}
+            params = {
+                **settings["minesweeper"],
+                **{
+                    key: value
+                    for key, value in work.get("gameParams", {}).items()
+                    if key in ("width", "height", "mines")
+                },
+            }
             gameId, gameAddress = _allocate(transaction, "game")
             seed = work.get("gameParams", {}).get("seed")
             if seed is None:
                 seed = int(_sha256(f"{gameId}:{now}")[:8], 16)
-            game = newGame(gameId=gameId, width=params["width"], height=params["height"], mines=params["mines"],
-                           seed=seed, now=now, workId=work["id"])
+            game = newGame(
+                gameId=gameId,
+                width=params["width"],
+                height=params["height"],
+                mines=params["mines"],
+                seed=seed,
+                now=now,
+                workId=work["id"],
+            )
             transaction.set(gameAddress, game)
         elif work["id"] not in game["workIds"]:
             game = {**game, "workIds": [*game["workIds"], work["id"]]}
@@ -1493,13 +2523,11 @@ def prepareCycle(ctx, payload):
     query = " ".join(queryParts)
 
     ownOutput = {item["id"] for item in material if _workOf(item) == work["id"]}
-    experiences = [item for item in material if item["id"][0] == "e"]
-    if work["inputExperienceIds"]:
-        earliest = min(work["inputExperienceIds"])
-        experiences = [item for item in experiences if item["id"] < earliest]
-    experiences = [item for item in experiences if item["id"] not in ownOutput]
-    recent = experiences[-memorySettings["recentLimit"]:] if memorySettings["recentLimit"] else []
-    excluded = set(work["inputExperienceIds"]) | ownOutput | {item["id"] for item in recent}
+    latest = _latestExperiences(transaction, work, memorySettings["recentLimit"],
+                                stepsInPrompt=settings["activity"]["stepsInPrompt"] if work["kind"] == "minesweeper" else None)
+    recent = [byId[identifier] for identifier in latest["evidence"]["selectedIds"]
+              if identifier not in set(work["inputExperienceIds"]) | ownOutput]
+    excluded = set(work["inputExperienceIds"]) | ownOutput | set(latest["evidence"]["selectedIds"])
     relevantHits = retrieve(material, query, limit=memorySettings["automaticLimit"], exclude=excluded)
     storedCount = len(material) - len(work["inputExperienceIds"]) - len(ownOutput)
 
@@ -1513,60 +2541,107 @@ def prepareCycle(ctx, payload):
     timeLines, pressure = _timeLines(work, now, settings, byId)
     notices = list(lifecycle.get("notices", []))
     canStartActivity = work["kind"] != "minesweeper" and not any(
-        item["kind"] == "minesweeper" for item in _openWork(transaction))
+        item["kind"] == "minesweeper" for item in _openWork(transaction)
+    )
     gameMovesAvailable = game is not None and work["kind"] in ("minesweeper", "process-user-input")
     scopes = _ruleScopes(work, gameMovesAvailable)
     rules = [rule for rule in _rules(transaction) if rule["scope"] in scopes]
     ruleScope = _ruleScopeFor(work)
-    prompt = buildPrompt(
-        personality=personality, now=now, work=work, byId=byId, related=related, recent=recent,
-        relevant=[byId[hit["id"]] for hit in relevantHits], storedCount=storedCount,
-        importantState=importantState, relevantState=relevantState, allowContinue=allowContinue,
-        timeLines=timeLines, notices=notices, movesPerStep=settings["activity"]["movesPerStep"],
-        stepsInPrompt=settings["activity"]["stepsInPrompt"], canStartActivity=canStartActivity,
-        rules=rules, ruleScope=ruleScope)
-    transaction.set(_LIFECYCLE, {**lifecycle, "notices": [], "lastSeenAt": now})
+    prompt, rendering = buildPrompt(
+        personality=personality,
+        now=now,
+        work=work,
+        byId=byId,
+        related=related,
+        recent=recent,
+        relevant=[byId[hit["id"]] for hit in relevantHits],
+        storedCount=storedCount,
+        importantState=importantState,
+        relevantState=relevantState,
+        allowContinue=allowContinue,
+        timeLines=timeLines,
+        notices=notices,
+        movesPerStep=settings["activity"]["movesPerStep"],
+        stepsInPrompt=settings["activity"]["stepsInPrompt"],
+        canStartActivity=canStartActivity,
+        rules=rules,
+        ruleScope=ruleScope,
+        retrievalEnabled=memorySettings["automaticLimit"] > 0,
+        latestExperiences=latest,
+    )
+    consumed = set(rendering["shown"].get("lifecycle", []))
+    work = {
+        **work,
+        "shownMemoryIds": list(dict.fromkeys([*work["shownMemoryIds"], *rendering["shown"].get("previousSteps", [])])),
+    }
+    transaction.set(
+        _LIFECYCLE,
+        {
+            **lifecycle,
+            "notices": [notice for number, notice in enumerate(notices) if number not in consumed],
+            "lastSeenAt": now,
+        },
+    )
 
     inferenceId, inferenceAddress = _allocate(transaction, "inference")
-    transaction.set(inferenceAddress, {
-        "id": inferenceId,
-        "workId": work["id"],
-        "purpose": work["kind"] if not work["steps"] else "continuation",
-        "continuation": len(work["steps"]),
-        "state": "prepared",
-        "preparedAt": now,
-        "builtPrompt": prompt,
-        "prompt": prompt,
-        "scheduling": schedulingRecord,
-        "inputs": {
-            "personality": True,
-            "currentTime": now,
-            "experienceIds": list(work["inputExperienceIds"]),
-            "recentIds": [item["id"] for item in recent],
-            "automaticRetrieval": {"method": RETRIEVAL_METHOD, "results": relevantHits},
-            "storedMemoryCount": storedCount,
-            "importantStateIds": [item["id"] for item in importantState],
-            "stateRetrieval": stateHits,
-            "stepCount": len(work["steps"]),
-            "recallOffered": allowContinue,
-            "activeProcessingSeconds": round(work["activeProcessingNs"] / 1e9, 3),
-            "timePressure": pressure,
-            "notices": notices,
-            "gameId": game["id"] if game is not None else None,
-            "gameMovesAvailable": gameMovesAvailable,
-            "ruleIds": [rule["id"] for rule in rules],
-            "ruleScopes": scopes,
-            "ruleScope": ruleScope,
+    transaction.set(
+        inferenceAddress,
+        {
+            "id": inferenceId,
+            "workId": work["id"],
+            "purpose": work["kind"] if not work["steps"] else "continuation",
+            "continuation": len(work["steps"]),
+            "state": "prepared",
+            "preparedAt": now,
+            "resultContract": RESULT_CONTRACT,
+            "builtPrompt": prompt,
+            "rendering": rendering,
+            "prompt": prompt,
+            "scheduling": schedulingRecord,
+            "inputs": {
+                "personality": True,
+                "experienceSnapshot": latest["evidence"],
+                "currentTime": now,
+                "experienceIds": list(work["inputExperienceIds"]),
+                "recentIds": [item["id"] for item in recent],
+                "automaticRetrieval": {"method": RETRIEVAL_METHOD, "results": relevantHits},
+                "storedMemoryCount": storedCount,
+                "importantStateIds": [item["id"] for item in importantState],
+                "stateRetrieval": stateHits,
+                "stepCount": len(work["steps"]),
+                "recallOffered": allowContinue,
+                "activeProcessingSeconds": round(work["activeProcessingNs"] / 1e9, 3),
+                "timePressure": pressure,
+                "notices": notices,
+                "gameId": game["id"] if game is not None else None,
+                "gameMovesAvailable": gameMovesAvailable,
+                "ruleIds": [rule["id"] for rule in rules],
+                "ruleScopes": scopes,
+                "ruleScope": ruleScope,
+            },
+            "interventions": [],
         },
-        "interventions": [],
-    })
-    transaction.set(_addressOf(work["id"]), {
-        **work, "state": "in-progress", "interrupt": False, "startedAt": work["startedAt"] or now,
-        "lastAdvancedAt": now, "inferenceIds": [*work["inferenceIds"], inferenceId],
-    })
+    )
+    transaction.set(
+        _addressOf(work["id"]),
+        {
+            **work,
+            "state": "in-progress",
+            "interrupt": False,
+            "startedAt": work["startedAt"] or now,
+            "lastAdvancedAt": now,
+            "inferenceIds": [*work["inferenceIds"], inferenceId],
+        },
+    )
     transaction.commit()
-    return {"inferenceId": inferenceId, "workId": work["id"], "prompt": prompt, "reoffered": False,
-            "scheduling": schedulingRecord, "lifecycleChange": lifecycleChange}
+    return {
+        "inferenceId": inferenceId,
+        "workId": work["id"],
+        "prompt": prompt,
+        "reoffered": False,
+        "scheduling": schedulingRecord,
+        "lifecycleChange": lifecycleChange,
+    }
 
 
 def replacePrompt(ctx, payload):
@@ -1580,14 +2655,23 @@ def replacePrompt(ctx, payload):
     if inference is None or inference["state"] != "prepared":
         raise RuntimeError("Only a prepared inference prompt can be replaced.")
     transaction = ctx.memory.openTransaction()
-    transaction.set(address, {
-        **inference,
-        "prompt": prompt,
-        "interventions": [*inference["interventions"], {
-            "kind": "prompt-replaced", "by": "developer", "at": _now(payload),
-            "previousSha256": _sha256(inference["prompt"]), "newSha256": _sha256(prompt),
-        }],
-    })
+    transaction.set(
+        address,
+        {
+            **inference,
+            "prompt": prompt,
+            "interventions": [
+                *inference["interventions"],
+                {
+                    "kind": "prompt-replaced",
+                    "by": "developer",
+                    "at": _now(payload),
+                    "previousSha256": _sha256(inference["prompt"]),
+                    "newSha256": _sha256(prompt),
+                },
+            ],
+        },
+    )
     transaction.commit()
     return {"inferenceId": inference["id"], "promptSha256": _sha256(prompt)}
 
@@ -1603,14 +2687,25 @@ def replaceOutput(ctx, payload):
     if inference is None or inference["state"] != "generated":
         raise RuntimeError("Only the output of a generated, unprocessed inference can be replaced.")
     transaction = ctx.memory.openTransaction()
-    transaction.set(address, {
-        **inference,
-        "rawOutput": rawOutput,
-        "interventions": [*inference["interventions"], {
-            "kind": "output-replaced", "by": "developer", "at": _now(payload),
-            "previousSha256": _sha256(inference["rawOutput"]), "newSha256": _sha256(rawOutput),
-        }],
-    })
+    transaction.set(
+        address,
+        {
+            **inference,
+            "rawOutput": rawOutput,
+        "formatError": None,
+        "formatErrorOutputSha256": None,
+            "interventions": [
+                *inference["interventions"],
+                {
+                    "kind": "output-replaced",
+                    "by": "developer",
+                    "at": _now(payload),
+                    "previousSha256": _sha256(inference["rawOutput"]),
+                    "newSha256": _sha256(rawOutput),
+                },
+            ],
+        },
+    )
     transaction.commit()
     return {"inferenceId": inference["id"], "outputSha256": _sha256(rawOutput)}
 
@@ -1628,8 +2723,11 @@ def recordInterrupted(ctx, payload):
     if inference is None or inference["state"] != "prepared":
         if payload.get("ifPrepared") is True:
             # The cancellation came too late: the inference completed (or failed) on its own.
-            return {"inferenceId": payload["inferenceId"], "recorded": False,
-                    "state": None if inference is None else inference["state"]}
+            return {
+                "inferenceId": payload["inferenceId"],
+                "recorded": False,
+                "state": None if inference is None else inference["state"],
+            }
         raise RuntimeError("Only a prepared (cancelled) inference can be recorded as interrupted.")
     partial = payload.get("partialOutput")
     if partial is None:
@@ -1639,17 +2737,30 @@ def recordInterrupted(ctx, payload):
         raise TypeError("partialOutput must be a string.")
     now = _now(payload)
     transaction = ctx.memory.openTransaction()
-    transaction.set(address, {**inference, "state": "interrupted", "interruptedAt": now,
-                              "interruptReason": payload["reason"], "partialOutput": partial,
-                              "submittedPrompt": inference["prompt"]})
+    transaction.set(
+        address,
+        {
+            **inference,
+            "state": "interrupted",
+            "interruptedAt": now,
+            "interruptReason": payload["reason"],
+            "partialOutput": partial,
+            "submittedPrompt": inference["prompt"],
+        },
+    )
     work = _work(transaction, inference["workId"])
-    step = {"kind": "interrupted", "inferenceId": inference["id"], "at": now, "reason": payload["reason"],
-            "partialOutput": _THINK.sub("", partial).strip()}
+    step = {
+        "kind": "interrupted",
+        "inferenceId": inference["id"],
+        "at": now,
+        "reason": payload["reason"],
+        "partialOutput": partial.strip() if inference.get("resultContract") == RESULT_CONTRACT else _THINK.sub("", partial).strip(),
+        "thinkingIncomplete": inference.get("resultContract") == RESULT_CONTRACT,
+    }
     transaction.set(_addressOf(work["id"]), {**work, "steps": [*work["steps"], step]})
     transaction.commit()
     _clearPauseOf(ctx, inference["id"])
-    return {"inferenceId": inference["id"], "workId": work["id"], "partialCharacters": len(partial),
-            "recorded": True}
+    return {"inferenceId": inference["id"], "workId": work["id"], "partialCharacters": len(partial), "recorded": True}
 
 
 def executeInference(ctx, payload):
@@ -1678,10 +2789,21 @@ def executeInference(ctx, payload):
     prompt = inference["prompt"]
     partial = payload.get("partialOutput")
     link = _LINKS.get(ctx.identity.codeEntryInstanceId)
+    firstGenerationNs = None
+    firstGenerationKind = None
+    generationStartedNs = None
+    nativeObserved = False
 
     def observe(event):
         """Copies streamed fragments to the HostLink and a caller-owned sink."""
+        nonlocal firstGenerationNs, firstGenerationKind, nativeObserved
         if event.eventType == "delta":
+            reasoning = event.metadata.get("llamaCppReasoning")
+            reasoningText = reasoning.get("content") if isinstance(reasoning, Mapping) else None
+            nativeObserved = nativeObserved or bool(reasoningText)
+            if firstGenerationNs is None and (event.text or reasoningText):
+                firstGenerationNs = max(0, time.monotonic_ns() - generationStartedNs)
+                firstGenerationKind = "reasoning" if reasoningText else "content"
             if link is not None:
                 link.appendPartial(event.text)
             if isinstance(partial, list):
@@ -1691,6 +2813,10 @@ def executeInference(ctx, payload):
     model = _selectedModel(ctx, ctx.memory)
     managed = _managedModels(ctx) is not None
     if managed:
+        llama = ctx.config.get("llamaCpp", {})
+        modelConfig = llama.get("models", {}).get(model, {})
+        if settings["nativeReasoning"] == "off" and modelConfig.get("serverReasoning", llama.get("serverReasoning")) == "on":
+            raise ValueError("Selected model explicitly enables server reasoning; change that policy or use nativeReasoning=preserve.")
         # A server that cannot provide the model is not this inference's failure:
         # the Job fails, the inference stays prepared, and the loop pauses with the reason.
         try:
@@ -1703,6 +2829,7 @@ def executeInference(ctx, payload):
         scope = currentExecutionScope()
         link.beginInference(inference["id"], None if scope is None else scope.jobId)
     try:
+        generationStartedNs = time.monotonic_ns()
         result = ctx.llm.run(
             providerName=settings["providerName"],
             model=model,
@@ -1716,12 +2843,22 @@ def executeInference(ctx, payload):
     except Exception as error:  # noqa: BLE001 - provider failure is information, not a crash.
         message = f"{type(error).__qualname__}: {error}"
         transaction = ctx.memory.openTransaction()
-        transaction.set(address, {
-            **inference, "state": "failed", "startedAt": startedAt,
-            "submittedPrompt": prompt, "provider": settings["providerName"], "model": model,
-            "error": message,
-        })
+        transaction.set(
+            address,
+            {
+                **inference,
+                "state": "failed",
+                "startedAt": startedAt,
+                "submittedPrompt": prompt,
+                "provider": settings["providerName"],
+                "model": model,
+                "error": message,
+            },
+        )
         _closeWork(transaction, _work(transaction, inference["workId"]), state="failed", reason="inference-failed")
+        if _work(transaction, inference["workId"])["kind"] == "initiate-conversation":
+            episode = _load(transaction, _PROACTIVE)
+            transaction.set(_PROACTIVE, {**episode, "state": "exhausted", "nextAt": None})
         transaction.commit()
         return {"inferenceId": inference["id"], "state": "failed", "workState": "failed", "error": message}
     finally:
@@ -1729,23 +2866,84 @@ def executeInference(ctx, payload):
             link.endInference()
 
     generatedAt = _now({})
+    native = result.providerMetadata.get("llamaCppReasoning", {})
+    nativeObserved = nativeObserved or bool(native.get("content") if isinstance(native, Mapping) else None)
+    if inference.get("resultContract") == RESULT_CONTRACT:
+        nativeObserved = nativeObserved or bool(_THINK.match(result.rawText.lstrip()))
+        try:
+            nativeObserved = nativeObserved or interpretResult(result.rawText)["nativeReasoningArtifacts"]
+        except ThinkingFormatError:
+            pass  # The processing phase owns format errors and pauses, not transport.
+    else:
+        nativeObserved = nativeObserved or bool(_THINK.search(result.rawText))
+    if nativeObserved and settings["nativeReasoning"] == "off":
+        _diagnostic("provider-native reasoning was observed despite the off request; model/server support is not confirmed")
     transaction = ctx.memory.openTransaction()
-    transaction.set(address, {
-        **inference,
-        "state": "generated",
-        "startedAt": startedAt,
-        "generatedAt": generatedAt,
-        "submittedPrompt": prompt,
-        "submittedPromptSha256": _sha256(prompt),
-        "provider": settings["providerName"],
-        "model": model,
-        "generatedOutput": result.rawText,
-        "rawOutput": result.rawText,
-        "timing": result.timingSnapshot(),
-    })
+    transaction.set(
+        address,
+        {
+            **inference,
+            "state": "generated",
+            "startedAt": startedAt,
+            "generatedAt": generatedAt,
+            "submittedPrompt": prompt,
+            "submittedPromptSha256": _sha256(prompt),
+            "provider": settings["providerName"],
+            "model": model,
+            "generatedOutput": result.rawText,
+            "rawOutput": result.rawText,
+            "timing": result.timingSnapshot(),
+            "metrics": _inferenceMetrics(result.providerMetadata, firstGenerationNs, firstGenerationKind),
+            "nativeReasoning": {"policy": settings["nativeReasoning"], "observed": nativeObserved},
+        },
+    )
     transaction.commit()
-    return {"inferenceId": inference["id"], "state": "generated", "rawOutput": result.rawText,
-            "durationNs": result.durationNs}
+    return {
+        "inferenceId": inference["id"],
+        "state": "generated",
+        "rawOutput": result.rawText,
+        "durationNs": result.durationNs,
+    }
+
+
+def _inferenceMetrics(metadata, firstGenerationNs, firstGenerationKind) -> dict:
+    """Keep only numeric generation evidence, never private provider reasoning."""
+
+    def number(value, *, positive=False):
+        try:
+            return type(value) in (int, float) and math.isfinite(value) and (value > 0 if positive else value >= 0)
+        except OverflowError:
+            return False
+
+    timing = metadata.get("timings", {}) if isinstance(metadata, Mapping) else {}
+    if not isinstance(timing, Mapping):
+        timing = {}
+    tokens = timing.get("predicted_n")
+    tokens = tokens if type(tokens) is int and 0 <= tokens <= 2**63 - 1 else None
+    generationMs = timing.get("predicted_ms")
+    generationMs = generationMs if number(generationMs, positive=True) else None
+    speed = source = None
+    if tokens is not None and generationMs is not None:
+        try:
+            speed = tokens * 1000 / generationMs
+        except OverflowError:
+            speed = None
+        source = "llama.cpp.timings.predicted_n/predicted_ms"
+    elif number(timing.get("predicted_per_second")):
+        speed = timing["predicted_per_second"]
+        source = "llama.cpp.timings.predicted_per_second"
+    if speed is not None and not number(speed):
+        speed = source = None
+    return {
+        "contract": "aibuddy.inference-metrics@1",
+        "firstGenerationNs": firstGenerationNs,
+        "firstGenerationKind": firstGenerationKind,
+        "latencySource": "llm-invocation-to-first-observed-generation",
+        "tokensPerSecond": speed,
+        "throughputSource": source,
+        "generatedTokens": tokens,
+        "generationMs": generationMs,
+    }
 
 
 def processInference(ctx, payload):
@@ -1765,56 +2963,120 @@ def processInference(ctx, payload):
     settings = _settings(ctx)
     rawText = inference["rawOutput"]
     durationNs = inference["timing"].get("durationNs", 0)
-    interpretation = interpretResult(rawText)
+    try:
+        interpretation = interpretResult(rawText, contract=inference.get("resultContract", LEGACY_RESULT_CONTRACT))
+    except ThinkingFormatError as error:
+        digest = _sha256(rawText)
+        if inference.get("formatErrorOutputSha256") != digest:
+            transaction = ctx.memory.openTransaction()
+            transaction.set(address, {**inference, "formatError": str(error), "formatErrorOutputSha256": digest})
+            transaction.commit()
+        _diagnostic(f"output format error in {inference['id']}: {error}; edit the response or retry generation")
+        _pauseAt(ctx, _debugState(ctx, ctx.memory), inference, "output")
+        return {"inferenceId": inference["id"], "state": "generated", "formatInvalid": True, "error": str(error)}
     endedAt = _now(payload)
     memorySettings = settings["memory"]
     transaction = ctx.memory.openTransaction()
     work = _work(transaction, inference["workId"])
     material = _memoryMaterial(transaction)
     warnings = list(interpretation["warnings"])
+    proactive = work["kind"] == "initiate-conversation"
+    if proactive:
+        for action in _ACTION_TAGS:
+            if action not in ("say", "remember", "recall", "continue", "rest") and interpretation[action]:
+                warnings.append(f"{action}-not-offered-ignored")
+                interpretation[action] = []
+        interpretation["gameMoves"] = []
+    rendering = inference.get("rendering")
+    if rendering is not None:
+        if rendering.get("contract") not in (RENDER_CONTRACT, LEGACY_RENDER_CONTRACT):
+            raise RuntimeError("Unsupported prompt rendering evidence contract.")
+        offered = set(rendering["offeredActions"])
+        passive = work["kind"] in _PASSIVE_INFERENCE
+        for action in _ACTION_TAGS:
+            # Preserve the passive handler's existing diagnostics for active-only tags.
+            if passive and action not in _PASSIVE_ALLOWED[work["kind"]]:
+                continue
+            if not passive and action in ("react", "candidate"):
+                continue  # existing active/passive check provides the precise warning
+            if action in ("recall", "continue") and not inference["inputs"].get("recallOffered", True):
+                continue  # retain unavailable-recall evidence and continuation-limit reason
+            key = {"say": "communications", "recall": "recalls"}.get(action, action)
+            if interpretation[key] and action not in offered:
+                warnings.append(f"{action}-not-offered-ignored")
+                interpretation[key] = []
+        if not passive:
+            rejected = [move for move in interpretation["gameMoves"] if move["op"] not in offered]
+            if rejected:
+                warnings.append("game-action-not-offered-ignored")
+                if not inference["inputs"].get("gameMovesAvailable"):
+                    warnings.append("game-action-not-available-ignored")
+            interpretation["gameMoves"] = [move for move in interpretation["gameMoves"] if move["op"] in offered]
     if work["kind"] in _PASSIVE_INFERENCE:
-        return _processPassive(transaction, address, inference, work, interpretation, warnings, settings,
-                               endedAt, durationNs)
+        return _processPassive(
+            transaction, address, inference, work, interpretation, warnings, settings, endedAt, durationNs
+        )
     for key in ("react", "candidate"):
         if interpretation[key]:
             warnings.append(f"{key}-only-in-passive-processing-ignored")
 
-    continueAvailable = inference["inputs"].get("recallOffered", True) \
-        and work["continuations"] < memorySettings["maxContinuations"]
+    continueAvailable = (
+        inference["inputs"].get("recallOffered", True) and work["continuations"] < memorySettings["maxContinuations"]
+    )
     recalls = []
     shown = list(work["shownMemoryIds"])
     inPrompt = set(inference["inputs"].get("recentIds", [])) | {
-        hit["id"] for hit in inference["inputs"].get("automaticRetrieval", {}).get("results", [])}
+        hit["id"] for hit in inference["inputs"].get("automaticRetrieval", {}).get("results", [])
+    }
+    if rendering is not None:
+        inPrompt = (set(rendering["shown"].get("recent", [])) | set(rendering["shown"].get("memories", []))
+                    | set(rendering["shown"].get("latestExperiences", [])))
     excluded = set(work["inputExperienceIds"]) | {item["id"] for item in material if _workOf(item) == work["id"]}
     for query in interpretation["recalls"]:
         if not continueAvailable:
             recalls.append({"query": query, "method": RETRIEVAL_METHOD, "results": [], "outcome": "not-available"})
             continue
         everything = retrieve(material, query, limit=len(material), exclude=excluded)
-        results = retrieve(material, query, limit=memorySettings["recallLimit"],
-                           exclude=excluded | set(shown) | inPrompt)
+        results = retrieve(
+            material, query, limit=memorySettings["recallLimit"], exclude=excluded | set(shown) | inPrompt
+        )
         outcome = "found" if results else ("no-further" if everything else "no-match")
         recalls.append({"query": query, "method": RETRIEVAL_METHOD, "results": results, "outcome": outcome})
-        shown.extend(item["id"] for item in results)
+        if rendering is None:
+            shown.extend(item["id"] for item in results)
 
     sourceIds = list(work["inputExperienceIds"])
     rememberedIds = []
     for text in interpretation["remember"]:
         memoryId, memoryAddress = _allocate(transaction, "memory")
-        transaction.set(memoryAddress, {
-            "id": memoryId, "kind": "deliberate", "text": text, "establishedAt": endedAt,
-            "origin": {"by": "ai-buddy", "inferenceId": inference["id"], "workId": work["id"],
-                       "sourceExperienceIds": sourceIds},
-        })
+        transaction.set(
+            memoryAddress,
+            {
+                "id": memoryId,
+                "kind": "deliberate",
+                "text": text,
+                "establishedAt": endedAt,
+                "origin": {
+                    "by": "ai-buddy",
+                    "inferenceId": inference["id"],
+                    "workId": work["id"],
+                    "sourceExperienceIds": sourceIds,
+                },
+            },
+        )
         rememberedIds.append(memoryId)
 
     intended = []
     lifetime = settings["intentionLifetimeSeconds"]
     for text in interpretation["intend"]:
         intendedId = _newWork(
-            transaction, kind="task", now=endedAt, purpose=text,
+            transaction,
+            kind="task",
+            now=endedAt,
+            purpose=text,
             origin={"by": "ai-buddy", "inferenceId": inference["id"], "workId": work["id"]},
-            expiresAt=_shift(endedAt, lifetime) if lifetime else None)
+            expiresAt=_shift(endedAt, lifetime) if lifetime else None,
+        )
         intended.append({"workId": intendedId, "purpose": text})
 
     chosen = None
@@ -1823,7 +3085,7 @@ def processInference(ctx, payload):
             warnings.append("choose-not-applicable-ignored")
         else:
             selection = interpretation["choose"][0].strip()
-            candidates = work["candidateIds"]
+            candidates = work["candidateIds"] if rendering is None else rendering["shown"].get("situation", [])
             if selection.isdigit() and 1 <= int(selection) <= len(candidates):
                 chosen = candidates[int(selection) - 1]
                 target = _work(transaction, chosen)
@@ -1837,8 +3099,11 @@ def processInference(ctx, payload):
 
     gameMoves = []
     game = _currentGame(transaction)
-    movesAvailable = bool(inference["inputs"].get("gameMovesAvailable")) and game is not None \
+    movesAvailable = (
+        bool(inference["inputs"].get("gameMovesAvailable"))
+        and game is not None
         and game["id"] == inference["inputs"].get("gameId")
+    )
     if interpretation["gameMoves"]:
         if not movesAvailable:
             warnings.append("game-action-not-available-ignored")
@@ -1853,34 +3118,61 @@ def processInference(ctx, payload):
                     break
                 cell = _parseCell(requested["cell"])
                 if cell is None:
-                    gameMoves.append({"op": requested["op"], "cell": requested["cell"], "row": None, "column": None,
-                                      "outcome": "illegal: no row,column could be read"})
+                    gameMoves.append(
+                        {
+                            "op": requested["op"],
+                            "cell": requested["cell"],
+                            "row": None,
+                            "column": None,
+                            "outcome": "illegal: no row,column could be read",
+                        }
+                    )
                     continue
                 game, outcome = applyMove(game, requested["op"], cell[0], cell[1], now=endedAt, by="ai-buddy")
                 game["moves"][-1]["inferenceId"] = inference["id"]
-                gameMoves.append({"op": requested["op"], "cell": requested["cell"], "row": cell[0],
-                                  "column": cell[1], "outcome": outcome})
+                gameMoves.append(
+                    {
+                        "op": requested["op"],
+                        "cell": requested["cell"],
+                        "row": cell[0],
+                        "column": cell[1],
+                        "outcome": outcome,
+                    }
+                )
             transaction.set(_addressOf(game["id"]), game)
 
     investigationId = None
-    if game is not None and game["status"] == "lost" and settings["activity"]["investigateLosses"] \
-            and any(move["outcome"].startswith("hit a mine") for move in gameMoves):
+    if (
+        game is not None
+        and game["status"] == "lost"
+        and settings["activity"]["investigateLosses"]
+        and any(move["outcome"].startswith("hit a mine") for move in gameMoves)
+    ):
         investigationId = _newWork(
-            transaction, kind="investigation", now=endedAt, purpose=f"investigate the loss of game {game['id']}",
+            transaction,
+            kind="investigation",
+            now=endedAt,
+            purpose=f"investigate the loss of game {game['id']}",
             origin={"by": "orchestration", "gameId": game["id"], "inferenceId": inference["id"]},
-            extra={"investigates": game["id"]})
+            extra={"investigates": game["id"]},
+        )
 
     ruleChanges = []
     disregarded = []
-    displayed = [_load(transaction, _addressOf(ruleId)) for ruleId in inference["inputs"].get("ruleIds", [])]
+    displayedIds = inference["inputs"].get("ruleIds", []) if rendering is None else rendering["shown"].get("rules", [])
+    displayed = [_load(transaction, _addressOf(ruleId)) for ruleId in displayedIds]
 
     def resolveRule(text, action):
         """Maps "N: rest" to the Nth rule shown in this inference's prompt."""
         parsed = _numbered(text)
         if parsed is None or not 1 <= parsed[0] <= len(displayed):
             warnings.append("rule-reference-invalid-ignored")
-            ruleChanges.append({"action": action, "ruleId": None, "applied": False,
-                                "outcome": f"no rule matches {text!r}"})
+            ruleChanges.append(
+                {"action": action, "ruleId": None, "applied": False, "outcome": f"no rule matches {text!r}"}
+            )
+            return None, None
+        if displayed[parsed[0] - 1] is None:
+            warnings.append("rule-reference-no-longer-exists-ignored")
             return None, None
         return displayed[parsed[0] - 1], parsed[1]
 
@@ -1896,43 +3188,71 @@ def processInference(ctx, payload):
             current = _load(transaction, _addressOf(rule["id"]))
             if not current["editable"]:
                 warnings.append("rule-protected-change-rejected")
-                ruleChanges.append({"action": action, "ruleId": current["id"], "applied": False,
-                                    "outcome": f"rule {current['id']} is protected; {action} rejected"})
+                ruleChanges.append(
+                    {
+                        "action": action,
+                        "ruleId": current["id"],
+                        "applied": False,
+                        "outcome": f"rule {current['id']} is protected; {action} rejected",
+                    }
+                )
                 continue
             revision = {"at": endedAt, "by": "ai-buddy", "inferenceId": inference["id"], "action": action}
             if action == "revise":
                 if not rest:
                     warnings.append("rule-revision-empty-ignored")
                     continue
-                updated = {**current, "text": rest,
-                           "revisions": [*current["revisions"], {**revision, "previousText": current["text"]}]}
+                updated = {
+                    **current,
+                    "text": rest,
+                    "revisions": [*current["revisions"], {**revision, "previousText": current["text"]}],
+                }
                 outcome = f"rule {current['id']} now reads: {rest}"
             elif action == "reorder":
                 target = _numbered(rest)
                 if target is None:
                     warnings.append("rule-reorder-invalid-ignored")
                     continue
-                updated = {**current, "order": _orderBetween(displayed, current, target[0]),
-                           "revisions": [*current["revisions"], {**revision, "previousOrder": current["order"]}]}
+                updated = {
+                    **current,
+                    "order": _orderBetween(displayed, current, target[0]),
+                    "revisions": [*current["revisions"], {**revision, "previousOrder": current["order"]}],
+                }
                 outcome = f"rule {current['id']} moved to position {target[0]}"
             else:
-                updated = {**current, "active": False, "retiredAt": endedAt, "retiredReason": rest,
-                           "revisions": [*current["revisions"], {**revision, "reason": rest}]}
+                updated = {
+                    **current,
+                    "active": False,
+                    "retiredAt": endedAt,
+                    "retiredReason": rest,
+                    "revisions": [*current["revisions"], {**revision, "reason": rest}],
+                }
                 outcome = f"rule {current['id']} retired"
             transaction.set(_addressOf(current["id"]), updated)
             ruleChanges.append({"action": action, "ruleId": current["id"], "applied": True, "outcome": outcome})
     for text in interpretation["rule"]:
-        origin = {"by": "ai-buddy", "inferenceId": inference["id"], "workId": work["id"],
-                  "sourceExperienceIds": list(work["inputExperienceIds"])}
+        origin = {
+            "by": "ai-buddy",
+            "inferenceId": inference["id"],
+            "workId": work["id"],
+            "sourceExperienceIds": list(work["inputExperienceIds"]),
+        }
         if work.get("investigates"):
             origin["investigates"] = work["investigates"]
-        ruleId = _newRule(transaction, text=text, scope=inference["inputs"].get("ruleScope", "general"),
-                          editable=True, origin=origin, now=endedAt)
-        ruleChanges.append({"action": "establish", "ruleId": ruleId, "applied": True,
-                            "outcome": f"new rule {ruleId}: {text}"})
+        ruleId = _newRule(
+            transaction,
+            text=text,
+            scope=inference["inputs"].get("ruleScope", "general"),
+            editable=True,
+            origin=origin,
+            now=endedAt,
+        )
+        ruleChanges.append(
+            {"action": "establish", "ruleId": ruleId, "applied": True, "outcome": f"new rule {ruleId}: {text}"}
+        )
 
     lifecycleChange = None
-    if interpretation["rest"]:
+    if interpretation["rest"] and not proactive:
         if work["kind"] in ("minesweeper", "choice"):
             warnings.append("rest-not-applicable-ignored")
         else:
@@ -1949,8 +3269,11 @@ def processInference(ctx, payload):
             warnings.append("activity-unknown-ignored")
             continue
         activityId, created = _establishActivity(
-            transaction, name, now=endedAt,
-            origin={"by": "ai-buddy", "inferenceId": inference["id"], "workId": work["id"]})
+            transaction,
+            name,
+            now=endedAt,
+            origin={"by": "ai-buddy", "inferenceId": inference["id"], "workId": work["id"]},
+        )
         startedActivities.append({"activity": name, "workId": activityId, "created": created})
 
     stopped = bool(interpretation["stop"])
@@ -1961,27 +3284,57 @@ def processInference(ctx, payload):
     deliveries = []
     for text in interpretation["communications"]:
         experienceId, experienceAddress = _allocate(transaction, "experience")
-        transaction.set(experienceAddress, {
-            "id": experienceId, "kind": "communication", "text": text, "at": endedAt,
-            "inferenceId": inference["id"], "workId": work["id"],
-        })
+        transaction.set(
+            experienceAddress,
+            {
+                "id": experienceId,
+                "kind": "communication",
+                "text": text,
+                "at": endedAt,
+                "inferenceId": inference["id"],
+                "workId": work["id"],
+                **({"deliveryState": "pending"} if proactive else {}),
+            },
+        )
         outboxId, outboxAddress = _allocate(transaction, "outbox")
-        transaction.set(outboxAddress, {
-            "id": outboxId, "text": text, "at": endedAt,
-            "inferenceId": inference["id"], "experienceId": experienceId,
-        })
+        transaction.set(
+            outboxAddress,
+            {
+                "id": outboxId,
+                "text": text,
+                "at": endedAt,
+                "inferenceId": inference["id"],
+                "experienceId": experienceId,
+                **({"conversationUserSequence": work["conversation"]["userSequence"],
+                    "conversationWorkId": work["id"]} if proactive else {}),
+            },
+        )
         deliveries.append(outboxId)
 
     step = {
-        "inferenceId": inference["id"], "at": endedAt, "thinking": interpretation["thinking"],
-        "communications": interpretation["communications"], "rememberedIds": rememberedIds,
-        "recalls": recalls, "continueReasons": interpretation["continue"], "intended": intended,
-        "chosen": chosen, "gameMoves": gameMoves, "rested": lifecycleChange is not None,
-        "startedActivities": startedActivities, "stopped": stopped,
-        "ruleChanges": ruleChanges, "disregarded": disregarded, "investigationId": investigationId,
+        "inferenceId": inference["id"],
+        "at": endedAt,
+        "thinking": interpretation["thinking"],
+        "communications": interpretation["communications"],
+        "rememberedIds": rememberedIds,
+        "recalls": recalls,
+        "continueReasons": interpretation["continue"],
+        "intended": intended,
+        "chosen": chosen,
+        "gameMoves": gameMoves,
+        "rested": lifecycleChange is not None,
+        "startedActivities": startedActivities,
+        "stopped": stopped,
+        "ruleChanges": ruleChanges,
+        "disregarded": disregarded,
+        "investigationId": investigationId,
     }
-    updated = {**work, "steps": [*work["steps"], step], "shownMemoryIds": shown,
-               "activeProcessingNs": work["activeProcessingNs"] + durationNs}
+    updated = {
+        **work,
+        "steps": [*work["steps"], step],
+        "shownMemoryIds": shown,
+        "activeProcessingNs": work["activeProcessingNs"] + durationNs,
+    }
     gameStatus = None
     if work["kind"] == "minesweeper":
         activitySettings = settings["activity"]
@@ -2007,7 +3360,8 @@ def processInference(ctx, payload):
             workState = "completed"
     else:
         wantsMore = bool(recalls) or bool(interpretation["continue"])
-        continuing = wantsMore and continueAvailable and work["kind"] != "choice"
+        continuing = (wantsMore and continueAvailable and work["kind"] != "choice"
+                      and not (proactive and (deliveries or interpretation["rest"])))
         if wantsMore and not continuing:
             warnings.append("continuation-not-available-ignored")
         if continuing:
@@ -2018,23 +3372,38 @@ def processInference(ctx, payload):
             _closeWork(transaction, updated, state="completed", reason=reason, at=endedAt)
             workState = "completed"
 
-    transaction.set(address, {
-        **inference,
-        "state": "completed",
-        "endedAt": endedAt,
-        "interpretation": {**interpretation, "warnings": warnings},
-        "recalls": recalls,
-        "rememberedIds": rememberedIds,
-        "intendedWorkIds": [item["workId"] for item in intended],
-        "chosenWorkId": chosen,
-        "gameMoves": gameMoves,
-        "startedActivities": [item["workId"] for item in startedActivities],
-        "lifecycleChange": lifecycleChange,
-        "ruleChanges": ruleChanges,
-        "disregarded": disregarded,
-        "investigationId": investigationId,
-        "outboxIds": deliveries,
-    })
+    if proactive and workState == "completed":
+        episode = _load(transaction, _PROACTIVE)
+        if deliveries:
+            transaction.set(_PROACTIVE, {**episode, "state": "delivery",
+                                         "through": int(deliveries[-1][1:]),
+                                         "history": [*episode["history"], "\n".join(interpretation["communications"])],
+                                         "restAfter": bool(interpretation["rest"])})
+        else:
+            transaction.set(_PROACTIVE, {**episode, "state": "exhausted", "nextAt": None})
+            _setLifecycle(transaction, _lifecycle(transaction), "resting", now=endedAt,
+                          by="orchestration", reason="no conversational initiation")
+
+    transaction.set(
+        address,
+        {
+            **inference,
+            "state": "completed",
+            "endedAt": endedAt,
+            "interpretation": {**interpretation, "warnings": warnings},
+            "recalls": recalls,
+            "rememberedIds": rememberedIds,
+            "intendedWorkIds": [item["workId"] for item in intended],
+            "chosenWorkId": chosen,
+            "gameMoves": gameMoves,
+            "startedActivities": [item["workId"] for item in startedActivities],
+            "lifecycleChange": lifecycleChange,
+            "ruleChanges": ruleChanges,
+            "disregarded": disregarded,
+            "investigationId": investigationId,
+            "outboxIds": deliveries,
+        },
+    )
     transaction.commit()
     return {
         "inferenceId": inference["id"],
@@ -2058,8 +3427,25 @@ def processInference(ctx, payload):
 
 
 _PASSIVE_ALLOWED = {"memory-processing": ("remember", "react"), "salient-subjects": ("remember", "candidate")}
-_PASSIVE_IGNORED = ("communications", "recalls", "continue", "intend", "choose", "stop", "rest", "activity",
-                    "rule", "revise", "reorder", "retire", "disregard", "gameMoves", "react", "candidate", "remember")
+_PASSIVE_IGNORED = (
+    "communications",
+    "recalls",
+    "continue",
+    "intend",
+    "choose",
+    "stop",
+    "rest",
+    "activity",
+    "rule",
+    "revise",
+    "reorder",
+    "retire",
+    "disregard",
+    "gameMoves",
+    "react",
+    "candidate",
+    "remember",
+)
 
 
 def _processPassive(transaction, address, inference, work, interpretation, warnings, settings, endedAt, durationNs):
@@ -2075,14 +3461,21 @@ def _processPassive(transaction, address, inference, work, interpretation, warni
         if interpretation[key] and key not in allowed:
             warnings.append(f"passive-{key}-ignored")
     sourceIds = list(inference["inputs"].get("materialIds", []))
-    origin = {"by": "passive-processing", "activity": work["kind"], "inferenceId": inference["id"],
-              "workId": work["id"], "sourceIds": sourceIds}
+    origin = {
+        "by": "passive-processing",
+        "activity": work["kind"],
+        "inferenceId": inference["id"],
+        "workId": work["id"],
+        "sourceIds": sourceIds,
+    }
 
     processedIds = []
     for text in interpretation["remember"]:
         memoryId, memoryAddress = _allocate(transaction, "memory")
-        transaction.set(memoryAddress, {"id": memoryId, "kind": "processed", "text": text, "establishedAt": endedAt,
-                                        "origin": origin})
+        transaction.set(
+            memoryAddress,
+            {"id": memoryId, "kind": "processed", "text": text, "establishedAt": endedAt, "origin": origin},
+        )
         processedIds.append(memoryId)
     reactionIds = []
     if "react" in allowed:
@@ -2095,37 +3488,71 @@ def _processPassive(transaction, address, inference, work, interpretation, warni
         if len(interpretation["candidate"]) > maximum:
             warnings.append("candidates-beyond-limit-ignored")
         for text in interpretation["candidate"][:maximum]:
-            candidateIds.append(_newWork(
-                transaction, kind="task", now=endedAt, purpose=text, origin=origin, optional=True,
-                expiresAt=_shift(endedAt, lifetime) if lifetime else None, extra={"spontaneous": True}))
+            candidateIds.append(
+                _newWork(
+                    transaction,
+                    kind="task",
+                    now=endedAt,
+                    purpose=text,
+                    origin=origin,
+                    optional=True,
+                    expiresAt=_shift(endedAt, lifetime) if lifetime else None,
+                    extra={"spontaneous": True},
+                )
+            )
     if work["kind"] == "memory-processing" and inference["inputs"].get("cursorTo"):
         cursor = dict(inference["inputs"]["cursorTo"])
         if processedIds:
             cursor["memory"] = max(cursor["memory"], *(int(memoryId[1:]) for memoryId in processedIds))
         transaction.set(_PASSIVE_CURSOR, cursor)
 
-    step = {"inferenceId": inference["id"], "at": endedAt, "thinking": interpretation["thinking"],
-            "processedMemoryIds": processedIds, "reactionIds": reactionIds, "candidateIds": candidateIds}
-    updated = {**work, "steps": [*work["steps"], step],
-               "activeProcessingNs": work["activeProcessingNs"] + durationNs}
+    step = {
+        "inferenceId": inference["id"],
+        "at": endedAt,
+        "thinking": interpretation["thinking"],
+        "processedMemoryIds": processedIds,
+        "reactionIds": reactionIds,
+        "candidateIds": candidateIds,
+    }
+    updated = {**work, "steps": [*work["steps"], step], "activeProcessingNs": work["activeProcessingNs"] + durationNs}
     _closeWork(transaction, updated, state="completed", reason="processed", at=endedAt)
-    transaction.set(address, {
-        **inference, "state": "completed", "endedAt": endedAt,
-        "interpretation": {**interpretation, "warnings": warnings},
-        "processedMemoryIds": processedIds, "reactionIds": reactionIds, "candidateIds": candidateIds,
-    })
+    transaction.set(
+        address,
+        {
+            **inference,
+            "state": "completed",
+            "endedAt": endedAt,
+            "interpretation": {**interpretation, "warnings": warnings},
+            "processedMemoryIds": processedIds,
+            "reactionIds": reactionIds,
+            "candidateIds": candidateIds,
+        },
+    )
     transaction.commit()
-    return {"inferenceId": inference["id"], "state": "completed", "workId": work["id"], "workState": "completed",
-            "passive": True, "communications": [], "processedMemoryIds": processedIds,
-            "reactionIds": reactionIds, "candidateIds": candidateIds, "warnings": warnings,
-            "durationNs": durationNs}
+    return {
+        "inferenceId": inference["id"],
+        "state": "completed",
+        "workId": work["id"],
+        "workState": "completed",
+        "passive": True,
+        "communications": [],
+        "processedMemoryIds": processedIds,
+        "reactionIds": reactionIds,
+        "candidateIds": candidateIds,
+        "warnings": warnings,
+        "durationNs": durationNs,
+    }
 
 
 def pendingOutbox(ctx, payload):
     """Read-only: returns deliberate communications not yet delivered."""
     delivered = _load(ctx.memory, _OUTBOX_DELIVERED, 0)
     last = _load(ctx.memory, _SEQUENCES["outbox"][0], 0)
-    return [_load(ctx.memory, _itemAddress("outbox", number)[1]) for number in range(delivered + 1, last + 1)]
+    episode = _load(ctx.memory, _PROACTIVE)
+    entries = [_load(ctx.memory, _itemAddress("outbox", number)[1]) for number in range(delivered + 1, last + 1)]
+    return [{**entry, "suppressed": True} if "conversationWorkId" in entry and (
+        not episode or episode["workId"] != entry["conversationWorkId"]
+        or episode["userSequence"] != _load(ctx.memory, _USER_SEQUENCE, 0)) else entry for entry in entries]
 
 
 def acknowledgeOutbox(ctx, payload):
@@ -2133,8 +3560,19 @@ def acknowledgeOutbox(ctx, payload):
     payload = _requirePayload(payload, "throughId")
     number = int(_addressOf(payload["throughId"]).rsplit("/o", 1)[1])
     transaction = ctx.memory.openTransaction()
+    if number > _load(transaction, _SEQUENCES["outbox"][0], 0):
+        transaction.abort()
+        raise ValueError("Cannot acknowledge an outbox entry that does not exist.")
+    suppressed = set(payload.get("suppressedIds", []))
+    for ordinal in range(_load(transaction, _OUTBOX_DELIVERED, 0) + 1, number + 1):
+        entry = _load(transaction, _itemAddress("outbox", ordinal)[1])
+        if "conversationWorkId" in entry:
+            experience = _load(transaction, _addressOf(entry["experienceId"]))
+            transaction.set(_addressOf(experience["id"]), {**experience,
+                            "deliveryState": "suppressed" if entry["id"] in suppressed else "delivered"})
     if number > _load(transaction, _OUTBOX_DELIVERED, 0):
         transaction.set(_OUTBOX_DELIVERED, number)
+    _finishConversation(transaction, _now(payload))
     transaction.commit()
     return {"delivered": number}
 
@@ -2142,6 +3580,7 @@ def acknowledgeOutbox(ctx, payload):
 # ---------------------------------------------------------------------------
 # Debugger state (run-scoped) and breakpoint actions
 # ---------------------------------------------------------------------------
+
 
 class StaleBreakpoint(RuntimeError):
     """A breakpoint action named a pause that is not (or no longer) current."""
@@ -2153,8 +3592,13 @@ def _debugState(ctx, view) -> dict:
     stored = _load(view, _DEBUG)
     if isinstance(stored, dict) and stored.get("applicationRunId") == runId:
         return dict(stored)
-    return {"applicationRunId": runId, "breakpoints": _settings(ctx)["breakpointsAtStart"], "held": False,
-            "pause": None, "pauseSequence": 0}
+    return {
+        "applicationRunId": runId,
+        "breakpoints": _settings(ctx)["breakpointsAtStart"],
+        "held": False,
+        "pause": None,
+        "pauseSequence": 0,
+    }
 
 
 def _setDebug(ctx, debug: dict) -> None:
@@ -2169,6 +3613,7 @@ def _pauseView(ctx, pause: dict) -> dict:
     view = {key: pause[key] for key in ("pauseId", "phase", "inferenceId", "workId")}
     if pause["phase"] == "output":
         view["rawOutput"] = record.get("rawOutput")
+        view["formatError"] = record.get("formatError")
     else:
         view["prompt"] = record.get("prompt")
     return view
@@ -2194,8 +3639,13 @@ def _clearPauseOf(ctx, inferenceId: str) -> None:
 def _pauseAt(ctx, debug: dict, inference: dict, phase: str) -> dict:
     """Pauses at a breakpoint phase; the step then reports idle."""
     sequence = debug["pauseSequence"] + 1
-    pause = {"pauseId": f"{debug['applicationRunId']}:p{sequence}", "phase": phase,
-             "inferenceId": inference["id"], "workId": inference.get("workId"), "continued": False}
+    pause = {
+        "pauseId": f"{debug['applicationRunId']}:p{sequence}",
+        "phase": phase,
+        "inferenceId": inference["id"],
+        "workId": inference.get("workId"),
+        "continued": False,
+    }
     _setDebug(ctx, {**debug, "pause": pause, "pauseSequence": sequence})
     where = "before inference" if phase == "prompt" else "after generation of"
     _diagnostic(f"paused {where} {inference['id']}")
@@ -2221,8 +3671,9 @@ def changeBreakpoint(ctx, payload):
             raise ValueError("enabled must be true or false.")
         _setDebug(ctx, {**debug, "breakpoints": enabled})
         _note("breakpoints", enabled=enabled)
-        _diagnostic(f"breakpoint mode {'on' if enabled else 'off'} "
-                    "(pause before each inference and after each response)")
+        _diagnostic(
+            f"breakpoint mode {'on' if enabled else 'off'} (pause before each inference and after each response)"
+        )
         return {"breakpoints": enabled}
     if action == "pause":
         _setDebug(ctx, {**debug, "held": True})
@@ -2240,7 +3691,7 @@ def changeBreakpoint(ctx, payload):
             return {"held": True, "pauseId": pause["pauseId"]}
         _pauseAt(ctx, debug, record, "prompt")
         return {"held": True, "pauseId": _debugState(ctx, ctx.memory)["pause"]["pauseId"]}
-    if action not in ("continue", "replace-prompt", "replace-output"):
+    if action not in ("continue", "replace-prompt", "replace-output", "retry"):
         raise ValueError(f"Unknown breakpoint action {action!r}.")
     pauseId = payload.get("pauseId")
     if pauseId is not None and (pause is None or pause["pauseId"] != pauseId):
@@ -2254,9 +3705,27 @@ def changeBreakpoint(ctx, payload):
         _note("held", held=False)
         _diagnostic(f"breakpoint on {pause['inferenceId']} is stale (the inference is no longer {state}); cleared")
         return {"continued": True, "stale": True}
+    if action == "retry":
+        if pause is None or pause["phase"] != "output":
+            raise StaleBreakpoint("No generated inference is paused for retry.")
+        address = _addressOf(pause["inferenceId"])
+        record = _load(ctx.memory, address)
+        if not record.get("formatError"):
+            raise ValueError("Retry generation is available only for an invalid response.")
+        attemptFields = ("generatedOutput", "rawOutput", "timing", "metrics", "nativeReasoning", "formatError",
+                         "startedAt", "generatedAt", "submittedPrompt", "submittedPromptSha256")
+        attempts = [*record.get("rejectedAttempts", []), {key: record[key] for key in attemptFields if key in record}]
+        cleared = {key: value for key, value in record.items() if key not in (*attemptFields, "formatErrorOutputSha256")}
+        transaction = ctx.memory.openTransaction()
+        transaction.set(address, {**cleared, "state": "prepared", "rejectedAttempts": attempts,
+                                  "interventions": [*record["interventions"], {"kind": "output-retry", "by": "developer", "at": _now(payload)}]})
+        transaction.commit()
+        _setDebug(ctx, {**debug, "held": False, "pause": None})
+        _note("breakpointCleared")
+        _note("held", held=False)
+        return {"retried": True, "inferenceId": record["id"]}
     if action == "continue":
-        _setDebug(ctx, {**debug, "held": False,
-                        "pause": None if pause is None else {**pause, "continued": True}})
+        _setDebug(ctx, {**debug, "held": False, "pause": None if pause is None else {**pause, "continued": True}})
         _note("held", held=False)
         return {"continued": True}
     if action == "replace-output":
@@ -2280,18 +3749,25 @@ def describeDebugger(ctx, payload):
     """Read-only: this run's debugger state, with the current pause as the host shows it."""
     debug = _debugState(ctx, ctx.memory)
     pause = debug["pause"]
-    return {"applicationRunId": debug["applicationRunId"], "breakpoints": debug["breakpoints"],
-            "held": debug["held"], "pause": None if pause is None else _pauseView(ctx, pause),
-            "continued": bool(pause and pause.get("continued"))}
+    return {
+        "applicationRunId": debug["applicationRunId"],
+        "breakpoints": debug["breakpoints"],
+        "held": debug["held"],
+        "pause": None if pause is None else _pauseView(ctx, pause),
+        "continued": bool(pause and pause.get("continued")),
+    }
 
 
 # ---------------------------------------------------------------------------
 # The declared step (aiBuddy.step@1)
 # ---------------------------------------------------------------------------
 
+
 def _findInference(view, state: str):
     """The latest inference of an open undertaking that is in state, or None."""
     for work in _openWork(view):
+        if work["kind"] == "initiate-conversation" and _compositionUntil(view, _now(None)):
+            continue
         last = _lastInference(view, work)
         if last is not None and last["state"] == state:
             return last
@@ -2305,6 +3781,13 @@ def nextDueAt(view, now: str) -> str | None:
     intentions included) and the expiry of unstarted ones.
     """
     times = []
+    composingUntil = _compositionUntil(view, now)
+    if composingUntil and _lifecycle(view)["state"] == "active":
+        times.append(composingUntil)
+    episode = _load(view, _PROACTIVE)
+    if episode and episode["state"] == "waiting" and _lifecycle(view)["state"] == "active" and not composingUntil:
+        if episode.get("nextAt") and _secondsBetween(now, episode["nextAt"]) > 0:
+            times.append(episode["nextAt"])
     for work in _openWork(view):
         if work["state"] == "suspended":
             continue
@@ -2321,20 +3804,38 @@ def _idle(ctx, now: str) -> dict:
 
 
 def _stepExecute(ctx, inference: dict, now: str) -> dict:
+    if _work(ctx.memory, inference["workId"])["kind"] == "initiate-conversation" and _compositionUntil(ctx.memory, now):
+        return _idle(ctx, now)
     result = executeInference(ctx, {"inferenceId": inference["id"], "now": now})
     link = _LINKS.get(ctx.identity.codeEntryInstanceId)
     partial = "" if link is None else link.partialText(inference["id"])
     record = _load(ctx.memory, _addressOf(inference["id"]))
-    _note("executed", inferenceId=inference["id"], workId=inference.get("workId"), result=result,
-          record=record, partial=partial)
+    _note(
+        "executed",
+        inferenceId=inference["id"],
+        workId=inference.get("workId"),
+        result=result,
+        record=record,
+        partial=partial,
+    )
     return {"next": "now"}
 
 
 def _stepProcess(ctx, inference: dict, now: str) -> dict:
+    if _work(ctx.memory, inference["workId"])["kind"] == "initiate-conversation" and _compositionUntil(ctx.memory, now):
+        return _idle(ctx, now)
     result = processInference(ctx, {"inferenceId": inference["id"], "now": now})
+    if result.get("formatInvalid"):
+        return {"next": "idle"}
     record = _load(ctx.memory, _addressOf(inference["id"]))
-    _note("processed", inferenceId=inference["id"], workId=inference.get("workId"), result=result,
-          record=record, outbox=pendingOutbox(ctx, None))
+    _note(
+        "processed",
+        inferenceId=inference["id"],
+        workId=inference.get("workId"),
+        result=result,
+        record=record,
+        outbox=pendingOutbox(ctx, None),
+    )
     return {"next": "now"}
 
 
@@ -2488,8 +3989,11 @@ class HostLink:
             token, self._pendingToken = self._pendingToken, None
             if token is None:
                 return
-            ok = (isinstance(committed, dict) and committed.get("applicationRunId") == self.applicationRunId
-                  and committed.get("token") == token)
+            ok = (
+                isinstance(committed, dict)
+                and committed.get("applicationRunId") == self.applicationRunId
+                and committed.get("token") == token
+            )
             self._publishLocked({"kind": "confirmation", "token": token, "committed": ok})
 
     # streaming ------------------------------------------------------------
@@ -2557,8 +4061,14 @@ def describeHostStart(ctx, payload):
     sequence at that moment: records up to it are already reflected here.
     """
     link = _LINKS.get(ctx.identity.codeEntryInstanceId)
-    return {"debugger": describeDebugger(ctx, None), "delivered": _load(ctx.memory, _OUTBOX_DELIVERED, 0),
-            "pending": pendingOutbox(ctx, None), "sequence": 0 if link is None else link.sequence}
+    return {
+        "debugger": describeDebugger(ctx, None),
+        "delivered": _load(ctx.memory, _OUTBOX_DELIVERED, 0),
+        "pending": pendingOutbox(ctx, None),
+        "userSequence": _load(ctx.memory, _USER_SEQUENCE, 0),
+        "composingUntil": _compositionUntil(ctx.memory, _now(None)),
+        "sequence": 0 if link is None else link.sequence,
+    }
 
 
 def confirmHost(ctx, payload):
@@ -2571,6 +4081,7 @@ def confirmHost(ctx, payload):
 # ---------------------------------------------------------------------------
 # Capabilities: developer inspection and intervention
 # ---------------------------------------------------------------------------
+
 
 def describeRecord(ctx, payload):
     """Read-only: returns one stored record by identifier."""
@@ -2588,9 +4099,15 @@ def describeLlm(ctx, payload):
     described = []
     for name in models:
         entry = llama["models"][name] if isinstance(llama["models"][name], dict) else {}
-        described.append({"name": name, "contextWindowTokens": entry.get("contextWindowTokens", llama.get("contextWindowTokens"))})
-    return {"mode": "managed", "models": described, "selected": _selectedModel(ctx, ctx.memory),
-            "default": _defaultModel(ctx, models)}
+        described.append(
+            {"name": name, "contextWindowTokens": entry.get("contextWindowTokens", llama.get("contextWindowTokens"))}
+        )
+    return {
+        "mode": "managed",
+        "models": described,
+        "selected": _selectedModel(ctx, ctx.memory),
+        "default": _defaultModel(ctx, models),
+    }
 
 
 def selectLlm(ctx, payload):
@@ -2627,16 +4144,32 @@ def describeStatus(ctx, payload):
         "experiences": _load(ctx.memory, _SEQUENCES["experience"][0], 0),
         "memories": _load(ctx.memory, _SEQUENCES["memory"][0], 0),
         "inferences": _load(ctx.memory, _SEQUENCES["inference"][0], 0),
-        "openWork": [{"id": work["id"], "kind": work["kind"], "state": work["state"],
-                      "purpose": work["purpose"], "steps": len(work["steps"])} for work in _openWork(ctx.memory)],
-        "situation": [{"id": item["id"], "important": item["important"], "text": item["text"]}
-                      for item in _collection(ctx.memory, "situation") if item["active"]],
+        "openWork": [
+            {
+                "id": work["id"],
+                "kind": work["kind"],
+                "state": work["state"],
+                "purpose": work["purpose"],
+                "steps": len(work["steps"]),
+            }
+            for work in _openWork(ctx.memory)
+        ],
+        "situation": [
+            {"id": item["id"], "important": item["important"], "text": item["text"]}
+            for item in _collection(ctx.memory, "situation")
+            if item["active"]
+        ],
         "outboxDelivered": _load(ctx.memory, _OUTBOX_DELIVERED, 0),
         "outboxTotal": _load(ctx.memory, _SEQUENCES["outbox"][0], 0),
+        "conversation": _load(ctx.memory, _PROACTIVE),
+        "composingUntil": _compositionUntil(ctx.memory, _now(None)),
         "lifecycle": {key: value for key, value in _lifecycle(ctx.memory).items() if key != "history"},
         "rules": len(_rules(ctx.memory)),
         "game": None if _currentGame(ctx.memory) is None else _gameSummary(_currentGame(ctx.memory)),
-        "llm": {"mode": "external" if _managedModels(ctx) is None else "managed", "model": _selectedModel(ctx, ctx.memory)},
+        "llm": {
+            "mode": "external" if _managedModels(ctx) is None else "managed",
+            "model": _selectedModel(ctx, ctx.memory),
+        },
     }
 
 
@@ -2650,9 +4183,15 @@ def describeGame(ctx, payload):
     if game is None:
         last = _load(ctx.memory, _SEQUENCES["game"][0], 0)
         return {"available": False, "lastGameId": _itemAddress("game", last)[0] if last else None}
-    return {"available": game["status"] == "in-progress", "id": game["id"], "status": game["status"],
-            "summary": _gameSummary(game), "board": renderBoard(game, showMines=bool(payload.get("showMines"))),
-            "moves": game["moves"][-10:], "workIds": game["workIds"]}
+    return {
+        "available": game["status"] == "in-progress",
+        "id": game["id"],
+        "status": game["status"],
+        "summary": _gameSummary(game),
+        "board": renderBoard(game, showMines=bool(payload.get("showMines"))),
+        "moves": game["moves"][-10:],
+        "workIds": game["workIds"],
+    }
 
 
 def startPassive(ctx, payload):
@@ -2662,8 +4201,9 @@ def startPassive(ctx, payload):
         raise ValueError(f"Passive activity must be one of {', '.join(_PASSIVE_INFERENCE)}.")
     now = _now(payload)
     transaction = ctx.memory.openTransaction()
-    workId, created = _establishActivity(transaction, payload["activity"], now=now,
-                                         origin={"by": "developer", "at": now})
+    workId, created = _establishActivity(
+        transaction, payload["activity"], now=now, origin={"by": "developer", "at": now}
+    )
     transaction.commit()
     return {"workId": workId, "created": created}
 
@@ -2682,8 +4222,14 @@ def startGame(ctx, payload):
             params[key] = payload[key]
     now = _now(payload)
     transaction = ctx.memory.openTransaction()
-    workId, created = _establishActivity(transaction, "minesweeper", now=now, origin={"by": "developer", "at": now},
-                                         important=bool(payload.get("important")), params=params)
+    workId, created = _establishActivity(
+        transaction,
+        "minesweeper",
+        now=now,
+        origin={"by": "developer", "at": now},
+        important=bool(payload.get("important")),
+        params=params,
+    )
     transaction.commit()
     return {"workId": workId, "created": created}
 
@@ -2699,6 +4245,12 @@ def changeLifecycle(ctx, payload):
     action = payload["action"]
     now = _now(payload)
     by = payload.get("by", "developer")
+    if by != "quiescence":
+        for pending in _openWork(ctx.memory):
+            if pending["kind"] == "initiate-conversation":
+                last = _lastInference(ctx.memory, pending)
+                if last:
+                    _clearPauseOf(ctx, last["id"])
     transaction = ctx.memory.openTransaction()
     current = _lifecycle(transaction)
     state = current["state"]
@@ -2706,18 +4258,21 @@ def changeLifecycle(ctx, payload):
         if state == "active":
             transaction.commit()
             return {"state": state, "changed": False}
-        updated = _setLifecycle(transaction, current, "active", now=now, by=by,
-                                reason=payload.get("reason") or "activated")
+        updated = _setLifecycle(
+            transaction, current, "active", now=now, by=by, reason=payload.get("reason") or "activated"
+        )
         if state == "inactive":
             notice = {"kind": "activation", "at": now, "inactiveSince": current.get("since")}
-            transaction.set(_LIFECYCLE, {**updated, "notices": [*updated.get("notices", []), notice],
-                                         "deactivatedBy": None})
+            transaction.set(
+                _LIFECYCLE, {**updated, "notices": [*updated.get("notices", []), notice], "deactivatedBy": None}
+            )
     elif action == "deactivate":
         if state == "inactive":
             transaction.commit()
             return {"state": state, "changed": False}
-        updated = _setLifecycle(transaction, current, "inactive", now=now, by=by,
-                                reason=payload.get("reason") or "deactivated")
+        updated = _setLifecycle(
+            transaction, current, "inactive", now=now, by=by, reason=payload.get("reason") or "deactivated"
+        )
         transaction.set(_LIFECYCLE, {**updated, "deactivatedBy": by, "stateBeforeDeactivation": state})
     elif action == "rest":
         if state != "active":
@@ -2729,6 +4284,8 @@ def changeLifecycle(ctx, payload):
         _setLifecycle(transaction, current, "active", now=now, by=by, reason=payload.get("reason") or "woken")
     else:
         raise ValueError(f"Unknown lifecycle action {action!r}.")
+    if by != "quiescence":
+        _resetConversation(transaction, now)
     transaction.commit()
     return {"state": _lifecycle(ctx.memory)["state"], "changed": True, "previous": state}
 
@@ -2746,9 +4303,15 @@ def addRule(ctx, payload):
     payload = _requirePayload(payload, "text")
     now = _now(payload)
     transaction = ctx.memory.openTransaction()
-    ruleId = _newRule(transaction, text=payload["text"], scope=payload.get("scope", "general"),
-                      editable=bool(payload.get("editable", False)), origin={"by": "developer", "at": now},
-                      now=now, order=payload.get("order"))
+    ruleId = _newRule(
+        transaction,
+        text=payload["text"],
+        scope=payload.get("scope", "general"),
+        editable=bool(payload.get("editable", False)),
+        origin={"by": "developer", "at": now},
+        now=now,
+        order=payload.get("order"),
+    )
     transaction.commit()
     return {"ruleId": ruleId}
 
@@ -2768,17 +4331,28 @@ def changeRule(ctx, payload):
         text = payload.get("text")
         if type(text) is not str or not text.strip():
             raise ValueError("Revising a rule needs text.")
-        updated = {**rule, "text": text.strip(), "revisions": [*rule["revisions"], {**revision, "previousText": rule["text"]}]}
+        updated = {
+            **rule,
+            "text": text.strip(),
+            "revisions": [*rule["revisions"], {**revision, "previousText": rule["text"]}],
+        }
     elif action == "retire":
         updated = {**rule, "active": False, "retiredAt": now, "revisions": [*rule["revisions"], revision]}
     elif action == "reorder":
         order = payload.get("order")
         if not isinstance(order, (int, float)):
             raise ValueError("Reordering a rule needs a numeric order.")
-        updated = {**rule, "order": order, "revisions": [*rule["revisions"], {**revision, "previousOrder": rule["order"]}]}
+        updated = {
+            **rule,
+            "order": order,
+            "revisions": [*rule["revisions"], {**revision, "previousOrder": rule["order"]}],
+        }
     elif action == "editable":
-        updated = {**rule, "editable": bool(payload.get("value")),
-                   "revisions": [*rule["revisions"], {**revision, "editable": bool(payload.get("value"))}]}
+        updated = {
+            **rule,
+            "editable": bool(payload.get("value")),
+            "revisions": [*rule["revisions"], {**revision, "editable": bool(payload.get("value"))}],
+        }
     else:
         raise ValueError(f"Unknown rule action {action!r}.")
     transaction.set(address, updated)
@@ -2820,10 +4394,16 @@ def injectMemory(ctx, payload):
     at = _now(payload)
     transaction = ctx.memory.openTransaction()
     memoryId, memoryAddress = _allocate(transaction, "memory")
-    transaction.set(memoryAddress, {
-        "id": memoryId, "kind": "deliberate", "text": text.strip(), "establishedAt": at,
-        "origin": {"by": "developer", "at": at},
-    })
+    transaction.set(
+        memoryAddress,
+        {
+            "id": memoryId,
+            "kind": "deliberate",
+            "text": text.strip(),
+            "establishedAt": at,
+            "origin": {"by": "developer", "at": at},
+        },
+    )
     transaction.commit()
     return {"memoryId": memoryId}
 
@@ -2843,7 +4423,9 @@ def describeProvenance(ctx, payload):
     return {
         "item": item,
         "producedBy": origin.get("by", "ai-buddy" if inference else "observation"),
-        "inference": None if inference is None else {
+        "inference": None
+        if inference is None
+        else {
             "id": inference["id"],
             "thinking": inference.get("interpretation", {}).get("thinking"),
             "developerInterventions": inference.get("interventions", []),
@@ -2870,13 +4452,18 @@ def addWork(ctx, payload):
             raise ValueError("A recheck requires a completed thing to do.")
         extra["recheckOf"] = original["id"]
     workId = _newWork(
-        transaction, kind=kind, now=now, origin={"by": "developer", "at": now},
+        transaction,
+        kind=kind,
+        now=now,
+        origin={"by": "developer", "at": now},
         purpose=purpose.strip() if isinstance(purpose, str) and purpose.strip() else None,
-        important=bool(payload.get("important")), optional=bool(payload.get("optional")),
+        important=bool(payload.get("important")),
+        optional=bool(payload.get("optional")),
         dependsOn=payload.get("dependsOn", []),
         notBefore=_shift(now, payload["notBeforeSeconds"]) if payload.get("notBeforeSeconds") else None,
         expiresAt=_shift(now, payload["expiresInSeconds"]) if payload.get("expiresInSeconds") else None,
-        extra=extra)
+        extra=extra,
+    )
     transaction.commit()
     return {"workId": workId}
 
@@ -2893,8 +4480,15 @@ def requestChoice(ctx, payload):
         candidate = _load(transaction, _addressOf(candidateId))
         if candidate is None or candidate["state"] in _TERMINAL:
             raise ValueError(f"Choice candidate {candidateId!r} is not an open thing to do.")
-    workId = _newWork(transaction, kind="choice", now=now, origin={"by": "developer", "at": now},
-                      purpose=payload.get("purpose"), important=True, extra={"candidateIds": list(candidateIds)})
+    workId = _newWork(
+        transaction,
+        kind="choice",
+        now=now,
+        origin={"by": "developer", "at": now},
+        purpose=payload.get("purpose"),
+        important=True,
+        extra={"candidateIds": list(candidateIds)},
+    )
     transaction.commit()
     return {"workId": workId}
 
@@ -2914,8 +4508,10 @@ def changeWork(ctx, payload):
         raise RuntimeError(f"{work['id']} has already ended ({work['state']}).")
     last = _lastInference(transaction, work)
     if last is not None and last["state"] == "prepared" and action in ("suspend", "abandon", "amend"):
-        transaction.set(_addressOf(last["id"]), {**last, "state": "superseded", "supersededBy": f"developer-{action}",
-                                                 "supersededAt": now})
+        transaction.set(
+            _addressOf(last["id"]),
+            {**last, "state": "superseded", "supersededBy": f"developer-{action}", "supersededAt": now},
+        )
     intervention = {"by": "developer", "action": action, "at": now}
     if action == "suspend":
         updated = {**work, "state": "suspended", "stateBeforeSuspend": work["state"]}
@@ -2924,8 +4520,13 @@ def changeWork(ctx, payload):
             raise RuntimeError(f"{work['id']} is not suspended.")
         updated = {**work, "state": work.get("stateBeforeSuspend") or "pending"}
     elif action == "abandon":
-        _closeWork(transaction, {**work, "interventions": [*work.get("interventions", []), intervention]},
-                   state="abandoned", reason="abandoned-by-developer", at=now)
+        _closeWork(
+            transaction,
+            {**work, "interventions": [*work.get("interventions", []), intervention]},
+            state="abandoned",
+            reason="abandoned-by-developer",
+            at=now,
+        )
         transaction.commit()
         return {"workId": work["id"], "state": "abandoned"}
     elif action == "amend":
@@ -2940,7 +4541,9 @@ def changeWork(ctx, payload):
         updated = {**work, "interrupt": True}
     else:
         raise ValueError(f"Unknown work action {action!r}.")
-    transaction.set(_addressOf(work["id"]), {**updated, "interventions": [*work.get("interventions", []), intervention]})
+    transaction.set(
+        _addressOf(work["id"]), {**updated, "interventions": [*work.get("interventions", []), intervention]}
+    )
     transaction.commit()
     return {"workId": work["id"], "state": updated["state"]}
 
@@ -2955,8 +4558,17 @@ def changeSituation(ctx, payload):
         if type(text) is not str or not text.strip():
             raise ValueError("State information requires text.")
         itemId, address = _allocate(transaction, "situation")
-        transaction.set(address, {"id": itemId, "text": text.strip(), "important": bool(payload.get("important")),
-                                  "active": True, "establishedAt": now, "by": "developer"})
+        transaction.set(
+            address,
+            {
+                "id": itemId,
+                "text": text.strip(),
+                "important": bool(payload.get("important")),
+                "active": True,
+                "establishedAt": now,
+                "by": "developer",
+            },
+        )
         result = {"situationId": itemId}
     elif payload["action"] == "remove":
         address = _addressOf(payload.get("situationId", ""))
@@ -2976,6 +4588,7 @@ def changeSituation(ctx, payload):
 CAPABILITIES = {
     STEP_CAPABILITY: stepApplication,
     "aiBuddy.input.receive@1": receiveInput,
+    "aiBuddy.input.composition@1": receiveComposition,
     "aiBuddy.cycle.recordInterrupted@1": recordInterrupted,
     "aiBuddy.debug.breakpoint@1": changeBreakpoint,
     "aiBuddy.debug.debugger.describe@1": describeDebugger,
@@ -3012,6 +4625,7 @@ CAPABILITIES = {
 # ---------------------------------------------------------------------------
 # Lifecycle hooks
 # ---------------------------------------------------------------------------
+
 
 def _validatePersonality(value) -> dict:
     """Requires the minimal authoritative personality shape."""
@@ -3086,6 +4700,7 @@ def _guarded(handler, capabilityId: str, link: HostLink):
     its batch when it ends, and a step that committed state also commits its
     token as evidence (module notes).
     """
+
     def invoke(ctx, payload):
         guarded = _GuardedContext(ctx)
         clockToken = _INVOCATION.set(guarded)
@@ -3137,6 +4752,7 @@ def _guarded(handler, capabilityId: str, link: HostLink):
 
 def _withClock(hook):
     """Runs a lifecycle hook with its Context's clock current."""
+
     def run(ctx, state):
         token = _INVOCATION.set(ctx)
         try:
@@ -3151,7 +4767,9 @@ def _withClock(hook):
 
 def onLoad(ctx):
     """Registers AI Buddy capabilities, each guarded; returns this run's HostLink as state."""
+    bundle = _loadPromptBundle(ctx)
     link = HostLink(ctx.identity.applicationRunId)
+    link.promptBundle = bundle
     _LINKS[ctx.identity.codeEntryInstanceId] = link
     for capabilityId, handler in CAPABILITIES.items():
         ctx.capabilities.register(capabilityId, _guarded(handler, capabilityId, link))
@@ -3173,6 +4791,10 @@ def onApplicationRun(ctx, state):
     frontend.host.channel@1 seals the served browser sources, so it is called
     here, once, inside the run hook, and never through inspection.
     """
+    if not _settings(ctx)["proactive"]["enabled"] and _load(ctx.memory, _PROACTIVE) is not None:
+        transaction = ctx.memory.openTransaction()
+        _resetConversation(transaction, _now({}))
+        transaction.commit()
     model = ctx.config.get("aiBuddy", {}).get("modelAtStart")
     if model is not None:
         # The executor activates after this hook. A resumed prepared inference
@@ -3194,7 +4816,9 @@ def onApplicationRun(ctx, state):
 @_withClock
 def onApplicationCreate(ctx, state):
     """Establishes a fresh AI Buddy: authoritative personality, empty personal memory."""
-    personality = _validatePersonality(ctx.io.readJson(ctx.packRoot / "personality.json"))
+    personality = _validatePersonality(
+        _json5Object(ctx.io.readText(ctx.packRoot / "personality.json5"), "personality.json5")
+    )
     transaction = ctx.memory.openTransaction()
     transaction.set(_META, {"schema": STATE_SCHEMA, "createdAt": _now({}), "migrations": []})
     transaction.set(_LIFECYCLE, _lifecycle(transaction))
@@ -3253,6 +4877,8 @@ def _recordRestart(ctx) -> None:
     transaction = ctx.memory.openTransaction()
     lifecycle = _lifecycle(transaction)
     notice = {"kind": "restart", "lastSeenAt": lifecycle.get("lastSeenAt")}
-    transaction.set(_LIFECYCLE, {**lifecycle, "notices": [*lifecycle.get("notices", []), notice],
-                                 "restarts": lifecycle.get("restarts", 0) + 1})
+    transaction.set(
+        _LIFECYCLE,
+        {**lifecycle, "notices": [*lifecycle.get("notices", []), notice], "restarts": lifecycle.get("restarts", 0) + 1},
+    )
     transaction.commit()

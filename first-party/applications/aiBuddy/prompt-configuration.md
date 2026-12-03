@@ -1,0 +1,155 @@
+# AI Buddy prompt configuration
+
+Proactive conversation uses the active template's required situation source.
+Its `conversation.context`, `conversation.guidance`, `conversation.previous`
+and `conversation.closing` phrases describe the current ordinal/limit, previous
+unanswered turns and final closing. The engine allows only say, remember, recall,
+continue and rest for this activity, regardless of template overrides. Speech
+ends a turn; internal continuations before speech remain bounded by the existing
+memory continuation limit. Timing/limit defaults live in `pack/conversation.json5`
+and accept runtime `aiBuddy.proactive` overrides. All JSON5 property names and
+strings stay double-quoted. Restart after changing configuration.
+
+Prompt order and wording live in `pack/prompt-template.json5` and
+`pack/prompt-parts.json5`. Both use `"format": "aibuddy.prompt-template@2"`.
+Property names and strings are double-quoted; JSON5 comments and trailing commas
+are supported. The three template roots are `"active"`, `"memory-processing"`
+and `"salient-subjects"`. Root arrays are joined with blank lines; arrays inside
+a part are joined with newlines. Empty sections are omitted.
+
+The template's `"templates"` object supplies ordered compositions. The parts
+file's `"parts"` object defines named sections and command descriptions; its
+`"phrases"` object contains wording used while describing material, undertakings,
+previous steps, game state and lifecycle notices. Code supplies current facts,
+data and eligible actions. Initial rules remain in `rules.json`; saved and
+runtime-created rules remain Application state.
+
+For example, this is a complete **override file**:
+
+```json5
+{
+  "format": "aibuddy.prompt-template@2",
+  "parts": {
+    "introduction": [
+      "You are {name}. Consider the current situation below.",
+    ],
+    "memories": {
+      "items": "memories",
+      "heading": "Your relevant recollections:",
+      "format": "- {text}",
+      "empty": "No relevant recollections are included.",
+    },
+  },
+}
+```
+
+Launch with `run.bat --prompt-overrides <file>`. `--prompt-template` and
+`--prompt-parts` select replacement base files. All relative paths are resolved
+against `pack/`, including values supplied through `--settings` as
+`promptTemplate`, `promptParts` and `promptOverrides`. Explicit CLI options win
+over those settings. An override may contain `"parts"`, `"phrases"` and/or
+`"templates"`; each named value replaces its entire definition, without deep
+merging. Definitions can be literal strings, arrays or nodes:
+
+| Node | Meaning |
+|---|---|
+| `{"ref": "memories"}` | Render a named part |
+| `{"data": "situation"}` | Include an Application-formatted context block |
+| `{"items": "memories", "format": "- {text}", "heading": "Memories:", "empty": "None."}` | Format a list or its empty branch |
+| `{"if": "hasPersonalMemories", "then": "...", "else": "..."}` | Branch using an Application fact |
+| `{"action": "say", "text": "<say>text</say> - speak to the user."}` | Offer an eligible action |
+
+An action can also name an array of tags for a combined description. Its `text`
+must be a string or an array of strings. Tags retain their existing meanings;
+adding an unknown action name is an error. Mentioning a tag in literal prose
+does not grant executable permission. Removing an action entry removes its
+permission for newly prepared inferences, including developer-replaced outputs.
+Passive roots cannot offer speech or other active-only actions.
+
+Scalar placeholders: `name`, `summary`, `style`, `now`, `movesPerStep`,
+`ruleScope`, `maxCandidates`. Item formats support `text`, `number`, `protection`;
+numbered rule formats must retain all three. Helper phrases retain their declared
+`p0`, `p1`, etc. placeholders. Use `{{` and `}}` for literal braces. Inserted
+messages and memories are never interpreted again as templates.
+
+Data sources: `thinkingProtocol`, `latestExperiences`, `personality`, `lifecycle`, `activity`, `importantState`,
+`relevantState`, `recent`, `memories`, `rules`, `situation`, `previousSteps`,
+`timePressure`, `material`, `associated`, `openPurposes`. Render `rules` with
+`items`, and `situation` with `data`; their numbered mappings are preserved.
+The Application controls order within these semantic lists. Facts:
+`hasPersonalMemories`, `retrievalEnabled`, `isActivity`, `isChoice`, `canRecall`,
+`hasSteps`, `hasRules`, `hasStyle`, `canStartActivity`.
+
+Configuration is loaded and validated before the run starts. Restart to apply
+edits; each running Buddy retains its own snapshot. `personality.json5` seeds
+new instances; changing it does not replace an existing saved personality.
+Prepared prompts and generated responses resume with their original text and
+permissions. Older records without rendering evidence retain their legacy
+interpretation behavior.
+
+Templates must include `thinkingProtocol`, `latestExperiences`, the undertaking's `situation` (or passive `material`) and
+at least one eligible action; choices must offer `choose`. Rule-editing actions
+need a displayed numbered rule list, and game moves need the relevant board.
+Omitted lifecycle notices remain pending. Only displayed memories count as
+shown. Structural prerequisites are checked independently of template section
+order; prose correctness remains the author's responsibility.
+
+Unknown names, duplicate JSON5 keys, cyclic references, invalid placeholders and
+mixed node properties are errors. Expansion is limited to 32 levels, 10,000
+visited nodes and 1,000,000 characters, with errors rather than silent truncation.
+These are composition limits, not a model token-budget guarantee. Record details
+show the composition, effective configuration digest and rendered sections; the
+stored exact prompt remains the evidence of what was sent. The digest does not
+preserve the historical configuration files themselves.
+
+## Explicit thinking and latest experience
+
+New inferences declare `aibuddy.result.tags@7` before generation. Output must
+start, after optional whitespace, with exactly one nonempty, non-nested
+`<thinking>...</thinking>` block. Only closed commands may follow it; preambles,
+plain trailing prose, unknown/unclosed actions and repeated thinking blocks are
+format errors. Commands mentioned inside thinking or inside another command's
+text are inert data. Thinking alone is a valid decision to do nothing. Native
+`<think>` output cannot replace the required block.
+
+The protocol wording lives in `phrases.thinking.protocol`; the parts named
+`thinkingProtocol` and `latestExperiences` include the required typed context.
+They can be moved in the template but cannot be omitted for new inferences.
+The latest snapshot uses recording order and `recentLimit` (default 4), records
+its cutoff and previous cutoff, and reports what changed since the previous
+preparation of this undertaking. Current input and prior own communication are
+referenced where their text is already included elsewhere, with full-text
+fallback if that source is omitted. With `recentLimit=0` the exclusion is explicit;
+it does not claim that no experiences exist. Mid-inference input enters a later
+snapshot through the existing interruption policy.
+
+Invalid output stays generated and pauses before any actions, memory writes,
+passive cursor advance or work completion. The browser breakpoint shows the
+error and a Retry generation button. Replace response, then Continue to validate
+an edit; Continue without an edit revalidates and pauses again. `/retry` or the
+button makes a new model call with the original prompt/permissions and retains
+the rejected output/timing/metrics in `rejectedAttempts`. There is no automatic
+retry or live context rebuild. Interrupted thoughts remain explicitly incomplete.
+
+Older prepared/generated records without `resultContract` keep the legacy
+`aibuddy.result.tags@6` parser, including `aibuddy.prompt-render@1` evidence.
+New rendering evidence is `aibuddy.prompt-render@2`. Base template/parts files
+must be version 2. Version 1 **partial override files** are still accepted over
+the new defaults, but replacing a root must retain the new required sources.
+These are record/configuration format versions, not platform release versions.
+
+`--native-reasoning off` (default) asks llama.cpp for `reasoningEffort=none` and
+`chatTemplateKwargs.enable_thinking=false`. Existing conflicting request options
+or a selected model with `serverReasoning=on` are reported as conflicts.
+`--native-reasoning preserve` (or `nativeReasoning` in `--settings`) explicitly
+retains provider settings. Your private catalog is never edited. Actual support
+depends on the model/template/server; an off request is not proof of no internal
+reasoning. Observable unexpected native output is diagnosed and remains separate
+from application thinking. Existing generation metrics keep their boundaries;
+they do not become time-to-action measurements.
+
+Default accumulated-time pressure at 3 and 30 seconds now encourages consideration
+and focus rather than immediate conclusion. The 120-second conclusion reminder,
+output token limit and bounded continuation policy remain. Pressure wording is
+editable through `phrases.thinking.pressure.*`; explicit `timePressure` settings
+retain their supplied text. Length alone is not a measure of thinking quality.

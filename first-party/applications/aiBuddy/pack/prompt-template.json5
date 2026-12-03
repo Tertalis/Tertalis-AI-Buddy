@@ -1,0 +1,105 @@
+// AI Buddy prompt configuration. Changes take effect after restart.
+{
+  "format": "aibuddy.prompt-template@2",
+  "templates": {
+    "active": [
+      {
+        "ref": "thinkingProtocol"
+      },
+      {
+        "ref": "introduction"
+      },
+      {
+        "ref": "personality"
+      },
+      {
+        "ref": "currentTime"
+      },
+      {
+        "ref": "lifecycle"
+      },
+      {
+        "ref": "activity"
+      },
+      {
+        "ref": "importantState"
+      },
+      {
+        "ref": "relevantState"
+      },
+      {
+        "ref": "latestExperiences"
+      },
+      {
+        "ref": "memories"
+      },
+      {
+        "ref": "rules"
+      },
+      {
+        "ref": "situation"
+      },
+      {
+        "ref": "previousSteps"
+      },
+      {
+        "ref": "timePressure"
+      },
+      {
+        "ref": "instructionsAndActions"
+      }
+    ],
+    "memory-processing": [
+      {
+        "ref": "thinkingProtocol"
+      },
+      {
+        "ref": "passive.introduction"
+      },
+      {
+        "ref": "personality"
+      },
+      {
+        "ref": "currentTime"
+      },
+      {
+        "ref": "latestExperiences"
+      },
+      {
+        "ref": "reflection.material"
+      },
+      {
+        "ref": "reflection.associated"
+      },
+      {
+        "ref": "reflection.instructionsAndActions"
+      }
+    ],
+    "salient-subjects": [
+      {
+        "ref": "thinkingProtocol"
+      },
+      {
+        "ref": "passive.introduction"
+      },
+      {
+        "ref": "personality"
+      },
+      {
+        "ref": "currentTime"
+      },
+      {
+        "ref": "latestExperiences"
+      },
+      {
+        "ref": "salience.material"
+      },
+      {
+        "ref": "salience.openPurposes"
+      },
+      {
+        "ref": "salience.instructionsAndActions"
+      }
+    ]
+  }
+}

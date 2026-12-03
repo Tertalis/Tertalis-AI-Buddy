@@ -1,6 +1,52 @@
 AI BUDDY - IMPLEMENTATION DESIGN
 Version 1.4 | 2026-11-29
 
+PROACTIVE CONVERSATION ADDENDUM - 2026-12-03
+Typing follow-up: aiBuddy.composition maps to a serialized input.composition Job.
+Run-scoped aibuddy/composition metadata stores independent per-browser 45-second
+leases, renewed by the UI every10seconds while a draft is nonempty. Only presence
+and a random page identifier are sent. Draft clearing grants initial quiet grace;
+lost leases expire and restored-run leases/deadlines are ignored/recomputed.
+The host gates unsent proactive delivery immediately before enqueueing presence,
+and the App gates proactive selection, execution/processing and delayed wakeups.
+Already-started generation may finish, but its output waits; an actual message
+supersedes it as before. Ordinary work proceeds and budget is not reset. No
+per-keystroke Jobs/LLM calls, heartbeat autosaves or new host timer loop.
+
+Application-owned initiate-conversation work is the last fallback, below all
+runnable ordinary/passive work, and requires active lifecycle. Future timers
+do not block it. conversation.json5 supplies enablement, grace, interval and
+turn cap; conversation.* prompt phrases describe the purpose/history/closing.
+The additive aibuddy/conversation value carries format aibuddy.conversation@1,
+episode user sequence, work reservation, delivery count, bounded turn history
+and deadlines. Missing state on older saves initializes lazily at first idle.
+aibuddy/conversation-user-sequence increments only for actual received input.
+The current state@5 envelope remains compatible; old inference contracts and
+prepared prompts are unchanged. Disabled policy discards an episode on restart.
+
+Speech completes one proactive turn, even with multiple say fragments. Ordinals
+are reserved with work; counts advance only when the contiguous outbox ack covers
+the turn. Existing transport is at least once across restarts; uncertain delivery
+holds subsequent turns. Silent bounded completion/provider failure exhausts the
+episode. Fifth delivery (or earlier requested rest) exhausts it; rest is applied
+when ordinary work does not need priority. Exhaustion survives background work,
+debugger resume and restart. User participation or explicit wake/activation resets
+it. Intervening work resets quiet grace without shortening delivery spacing.
+
+Input receipt supersedes proactive prepared/generated work and its pause. The
+host registers pending input before enqueueing it; under a reentrant submission/
+speech lock it suppresses unsent proactive chunks after that participation. A
+callback already delivering speech finishes before competing input submission;
+already delivered chunks cannot be retracted. Suppressed outbox entries advance
+the contiguous watermark, without counting an ended episode as delivered. Normal
+speech retains its prior behavior. The host startup snapshot includes the user
+sequence and marks obsolete pending proactive entries suppressed for recovery.
+Proactive communication experiences distinguish pending/delivered/suppressed
+delivery. The acknowledgement records which entries the host suppressed; prompts
+label unconfirmed/unsent speech instead of claiming the user heard it.
+New proactive effects cannot establish intentions, games or rules to bypass the
+cap. Leading-thinking validation and explicit error/retry behavior remain intact.
+
 Companion to the AI Buddy conceptual design, initial materialization
 requirements and handoff. This document records how the initial
 materialization scope (requirements Stages 1-6, checkpoints A-F) and the
@@ -12,7 +58,7 @@ gaps, workflow state and defects are tracked in the coordination records.
 
 01.01. AppPack (first-party/applications/aiBuddy/pack): one Python
        CodeEntry (codeEntry.py) holding all AI Buddy semantics, the
-       authoritative initial personality (personality.json) and initial
+       authoritative initial personality (personality.json5) and initial
        rules (rules.json). One Python module, because there is no Python
        library CodeEntry loader yet. The browser UI is a js-module-source@1
        main CodeEntry (ui/main.mjs) with library entries for its modules
@@ -115,6 +161,54 @@ gaps, workflow state and defects are tracked in the coordination records.
        recent ids, retrieval results with scores, stored count, rules
        shown, notices, scheduling decision, time pressure), so selected
        versus stored can be inspected.
+
+05.05. JSON5 composition (2026-12-02) supersedes the hardcoded builder
+       layout: prompt-template.json5 controls ordered active, reflection
+       and salience roots; prompt-parts.json5 supplies named sections and
+       helper phrases. The Application builds typed context and eligible
+       actions. The renderer returns text plus aibuddy.prompt-render@2:
+       effective configuration digest, sections, actual displayed material,
+       numbered rule/choice mappings and offered actions. See the format,
+       overrides and limits in prompt-configuration.md.
+05.06. Run-scoped snapshots load through managed text I/O before capability
+       registration/executor work; restart applies edits only to new prompts.
+       Saved personality remains authoritative. Prepared prompts and generated
+       responses retain their original evidence; legacy records without the
+       rendering contract retain legacy interpretation. Developer replacement
+       of text does not expand the saved offered-action set.
+05.07. New-format processing requires an offered action plus ordinary current
+       applicability checks. Numbered rules and choices use displayed mappings.
+       Omitted rule context removes numbered editing actions. Only rendered
+       notices are consumed, and recall-result material becomes previously
+       shown when a later prompt actually displays it. Passive templates
+       cannot grant active-only actions. Scheduling and tag meanings remain
+       Application-owned; no shared platform engine was added.
+05.08. Inference records also retain aibuddy.inference-metrics@1: monotonic
+       latency from LLM invocation to first nonempty content/reasoning event,
+       generation kind, and allowlisted provider token/timing evidence.
+       Throughput uses matched predicted_n/predicted_ms or reported
+       predicted_per_second. Missing/invalid evidence stays unavailable.
+       These boundaries differ from the existing provider total duration;
+       no subtraction, chunk-count estimate or private-reasoning copy is used.
+05.09. Explicit thinking (2026-12-03): newly prepared inferences store expected
+       aibuddy.result.tags@7. Exactly one nonempty leading thinking block must
+       close before a suffix of closed actions. Frame and whole suffix validate
+       before any effects; tags within thought or an action's text are data.
+       Invalid output remains generated with formatError and pauses at output;
+       Continue revalidates, replacement repairs, explicit retry archives rejected
+       output and reexecutes the frozen prompt. No automatic retry. Old expected-
+       contract-less records use tags@6 and accept render@1 evidence unchanged.
+05.10. Template format@2 requires thinkingProtocol/latestExperiences sources in
+       every root. Latest experience uses stable recording order, bounded content,
+       snapshot/prior cutoff, changes count and selected IDs. Other sections are
+       referenced to avoid duplicate content, with fallback if omitted. Events
+       arriving during generation belong to a later preparation. Pressure at
+       3/30 seconds encourages consideration/focus; upper bounds remain.
+05.11. Application nativeReasoning=off requests existing llama.cpp effort=none
+       and enable_thinking=false, rejects explicit conflicts and diagnoses
+       observed native output. preserve keeps explicitly requested provider
+       settings. No private model catalog mutation or assurance about unobserved
+       internal reasoning. Application thought is separately inspectable.
 
 06. MEMORY
 

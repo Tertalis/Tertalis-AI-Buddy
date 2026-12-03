@@ -42,6 +42,28 @@ def drain(harness):
         harness.bridge.pump()
 
 
+def test_browser_composition_holds_initiation_without_recording_a_message(makeHarness):
+    h = makeHarness([], frontend=True, settings={"proactive": {"enabled": True}})
+    drain(h)
+    typing = invoke(h, "aiBuddy.composition", {"clientId": "browser", "active": True})
+    drain(h)
+    assert outcome(h, typing)["value"]["composingUntil"]
+    h.advance(30)
+    drain(h)
+    assert not h.providerPrompts() and not track(h, "aibuddy.conversation")
+    assert track(h, "aibuddy.status")["buddy"]["experiences"] == 0
+    cleared = invoke(h, "aiBuddy.composition", {"clientId": "browser", "active": False})
+    drain(h)
+    assert outcome(h, cleared)["role"] == "result"
+
+
+def test_browser_composition_rejects_invalid_presence(makeHarness):
+    h = makeHarness([], frontend=True)
+    bad = invoke(h, "aiBuddy.composition", {"clientId": "browser", "active": "yes"})
+    assert outcome(h, bad)["role"] == "flowError"
+    assert not h.read("aiBuddy.debug.status@1")["composingUntil"]
+
+
 def test_messages_from_the_browser_reach_ai_buddy_and_the_conversation_track(makeHarness):
     h = makeHarness(["<say>Hello from Buddy</say>"], frontend=True)
     said = invoke(h, "aiBuddy.say", {"text": "Hi there"})
@@ -82,7 +104,7 @@ def test_breakpoints_from_the_browser_carry_pause_ids_and_reject_stale_actions(m
     assert outcome(h, stale)["code"] == "conflict"
     assert track(h, "aibuddy.breakpoint")["pauseId"] == output["pauseId"], "a stale action changes nothing"
 
-    replaced = invoke(h, "aiBuddy.replaceOutput", {"text": "<say>replaced</say>"}, {"pause": output["pauseId"]})
+    replaced = invoke(h, "aiBuddy.replaceOutput", {"text": "<thinking>Choose a greeting.</thinking><say>replaced</say>"}, {"pause": output["pauseId"]})
     drain(h)
     assert outcome(h, replaced)["value"] == {"replaced": "output"}
     invoke(h, "aiBuddy.continue", {}, {"pause": output["pauseId"]})
@@ -178,7 +200,7 @@ def test_without_a_browser_the_buddy_behaves_the_same(makeHarness, frontend):
     assert h.spoken == ["same"]
 
 
-def test_inference_history_is_bounded_summaries_and_details_load_on_demand(makeHarness):
+def test_inference_history_is_bounded_summaries_and_details_load_on_demand(makeHarness, scriptResponse):
     h = makeHarness(["<say>original</say>"], frontend=True)
     tracks = {item["name"]: item for item in h.channel.describeTracks()}
     assert tracks["aibuddy.inferences"] == {"name": "aibuddy.inferences", "style": "log", "maxItems": 200}
@@ -190,7 +212,7 @@ def test_inference_history_is_bounded_summaries_and_details_load_on_demand(makeH
     invoke(h, "aiBuddy.continue", {}, {"pause": pause["pauseId"]})
     drain(h)
     output = track(h, "aibuddy.breakpoint")
-    invoke(h, "aiBuddy.replaceOutput", {"text": "<say>replaced</say>"}, {"pause": output["pauseId"]})
+    invoke(h, "aiBuddy.replaceOutput", {"text": "<thinking>Choose a greeting.</thinking><say>replaced</say>"}, {"pause": output["pauseId"]})
     invoke(h, "aiBuddy.continue", {}, {"pause": output["pauseId"]})
     drain(h)
     (summary,) = track(h, "aibuddy.inferences")
@@ -202,7 +224,8 @@ def test_inference_history_is_bounded_summaries_and_details_load_on_demand(makeH
     drain(h)
     record = outcome(h, details)["value"]
     assert record["submittedPrompt"] == "EDITED PROMPT" and record["builtPrompt"] != "EDITED PROMPT"
-    assert record["generatedOutput"] == "<say>original</say>" and record["rawOutput"] == "<say>replaced</say>"
+    assert record["generatedOutput"] == scriptResponse("<say>original</say>")
+    assert record["rawOutput"] == "<thinking>Choose a greeting.</thinking><say>replaced</say>"
 
 
 def test_inference_history_keeps_only_the_most_recent(makeHarness, monkeypatch):
