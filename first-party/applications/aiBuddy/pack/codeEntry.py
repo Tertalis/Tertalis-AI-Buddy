@@ -1994,15 +1994,13 @@ def interpretResult(rawText: str, *, contract: str = RESULT_CONTRACT) -> dict:
     framed = rawText.lstrip()
     if not framed.startswith("<thinking>"):
         raise ThinkingFormatError("Response must start with <thinking> before any command or other text.")
-    closing = framed.find("</thinking>", len("<thinking>"))
+    closing = framed.rfind("</thinking>", len("<thinking>"))
     if closing < 0:
         raise ThinkingFormatError("The leading <thinking> block is not closed.")
     thought = framed[len("<thinking>"):closing].strip()
     suffix = framed[closing + len("</thinking>"):]
     if not thought:
         raise ThinkingFormatError("The leading thinking block must not be empty.")
-    if re.search(r"</?thinking\b", thought + suffix, re.IGNORECASE):
-        raise ThinkingFormatError("Exactly one non-nested leading thinking block is allowed.")
     result = _interpretActions("", contract)
     remaining = suffix.strip()
     nativeArtifacts = False
@@ -3631,6 +3629,9 @@ def _clearPauseOf(ctx, inferenceId: str) -> None:
     debug = _debugState(ctx, ctx.memory)
     pause = debug["pause"]
     if pause is not None and pause["inferenceId"] == inferenceId:
+        record = _load(ctx.memory, _addressOf(inferenceId))
+        if pause["phase"] == "output" and record.get("formatError"):
+            return  # Supersession invalidates effects, but the error still needs acknowledgement.
         _setDebug(ctx, {**debug, "pause": None})
         _note("breakpointCleared")
         _diagnostic(f"breakpoint on {inferenceId} cleared: the inference was superseded or interrupted")
@@ -3681,6 +3682,8 @@ def changeBreakpoint(ctx, payload):
         _diagnostic("paused")
         return {"held": True}
     if action == "hold":
+        if pause is not None and pause["phase"] == "output":
+            return {"held": False}
         payload = _requirePayload(payload, "inferenceId")
         record = _load(ctx.memory, _addressOf(payload["inferenceId"]))
         if not (isinstance(record, dict) and record.get("state") == "prepared"):
@@ -3698,7 +3701,7 @@ def changeBreakpoint(ctx, payload):
         raise StaleBreakpoint("That breakpoint is no longer current.")
     if pause is not None and not _pauseValid(ctx, pause):
         state = "generated" if pause["phase"] == "output" else "prepared"
-        if action != "continue":
+        if action != "continue" and not (action == "retry" and pause["phase"] == "output"):
             raise StaleBreakpoint("The paused inference changed; continue to clear the breakpoint.")
         _setDebug(ctx, {**debug, "pause": None, "held": False})
         _note("breakpointCleared")
@@ -3710,8 +3713,6 @@ def changeBreakpoint(ctx, payload):
             raise StaleBreakpoint("No generated inference is paused for retry.")
         address = _addressOf(pause["inferenceId"])
         record = _load(ctx.memory, address)
-        if not record.get("formatError"):
-            raise ValueError("Retry generation is available only for an invalid response.")
         attemptFields = ("generatedOutput", "rawOutput", "timing", "metrics", "nativeReasoning", "formatError",
                          "startedAt", "generatedAt", "submittedPrompt", "submittedPromptSha256")
         attempts = [*record.get("rejectedAttempts", []), {key: record[key] for key in attemptFields if key in record}]
@@ -3725,6 +3726,12 @@ def changeBreakpoint(ctx, payload):
         _note("held", held=False)
         return {"retried": True, "inferenceId": record["id"]}
     if action == "continue":
+        if "editedOutput" in payload:
+            if pauseId is None or pause is None or pause["phase"] != "output":
+                raise StaleBreakpoint("Select the current output breakpoint to continue with edits.")
+            record = _load(ctx.memory, _addressOf(pause["inferenceId"]))
+            if payload["editedOutput"] != record["rawOutput"]:
+                replaceOutput(ctx, {"inferenceId": record["id"], "rawOutput": payload["editedOutput"]})
         _setDebug(ctx, {**debug, "held": False, "pause": None if pause is None else {**pause, "continued": True}})
         _note("held", held=False)
         return {"continued": True}
@@ -3865,6 +3872,11 @@ def stepApplication(ctx, payload):
         if pause["phase"] == "output":
             return _stepProcess(ctx, record, now)
         return _stepExecute(ctx, record, now)
+    # Reopen saved format errors before scheduling, even during draft composition.
+    for work in _openWork(ctx.memory):
+        record = _lastInference(ctx.memory, work)
+        if record and record["state"] == "generated" and record.get("formatError"):
+            return _pauseAt(ctx, debug, record, "output")
     generated = _findInference(ctx.memory, "generated")
     if generated is not None:
         if debug["breakpoints"]:

@@ -9,6 +9,21 @@ LIFECYCLE = "aiBuddy.debug.lifecycle.change@1"
 PROACTIVE = {"proactive": {"enabled": True}}
 
 
+def test_invalid_proactive_output_holds_through_input_and_timer_wakes(makeHarness):
+    h = makeHarness([{"verbatim": True, "text": "invalid"}, "<say>answer</say>"], settings=PROACTIVE)
+    h.settle()
+    tick(h, 15)
+    pause = h.driver.pausedSnapshot
+    assert pause["formatError"]
+    h.run("I am here")
+    tick(h, 300)
+    assert h.driver.pausedSnapshot["pauseId"] == pause["pauseId"]
+    assert len(h.providerPrompts()) == 1 and not h.spoken
+    h.driver.continueExecution(pauseId=pause["pauseId"])
+    h.settle()
+    assert h.spoken == ["answer"]
+
+
 def episode(h):
     return h.read(STATUS)["conversation"]
 

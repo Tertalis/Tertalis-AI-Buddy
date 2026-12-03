@@ -31,7 +31,8 @@ textarea, select, input { font: inherit; color: inherit; background: transparent
 select, select option, select optgroup { color-scheme: light; color: #1f2937; background: #fff; }
 textarea.code, pre { font: 12px/1.4 ui-monospace, monospace; }
 pre { white-space: pre-wrap; margin: 0; max-height: 320px; overflow: auto; }
-.breakpoint textarea { width: 100%; box-sizing: border-box; min-height: 220px; }
+.breakpoint { background: color-mix(in srgb, var(--bad) 22%, var(--bg)); border-color: var(--bad); }
+.breakpoint textarea { width: 100%; box-sizing: border-box; min-height: 220px; background: var(--bg); }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
 .note { color: var(--muted); font-size: 12px; } .error { color: var(--bad); font-size: 12px; }
 table { border-collapse: collapse; width: 100%; } td, th { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }

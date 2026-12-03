@@ -10,9 +10,7 @@ import pytest
 @pytest.mark.parametrize("raw", [
     "<say>early</say>", "preface<thinking>think</thinking><say>late</say>",
     "<thinking></thinking>", "<thinking>   </thinking>", "<thinking>unfinished<say>unsafe</say>",
-    "<thinking>one<thinking>nested</thinking></thinking>",
-    "<thinking>one</thinking><thinking>two</thinking>",
-    "<thinking>one</thinking><say>hi</say></thinking>",
+    "<thinking>one</thinking><say>literal </thinking> in speech</say>",
     "<think>native</think><thinking>application</thinking>",
     "<THINKING>wrong delimiters</THINKING>", "<thinking/> <say>no</say>",
     "<thinking>valid thought</thinking><say>early</say><remember>unclosed",
@@ -34,6 +32,13 @@ def test_commands_discussed_in_thought_are_inert(engine):
     assert result["contract"] == engine.RESULT_CONTRACT
     literal = engine.interpretResult("<thinking>Explain the notation.</thinking><say>Example: <remember>literal</remember></say>")
     assert literal["communications"] == ["Example: <remember>literal</remember>"] and literal["remember"] == []
+
+
+def test_last_thinking_close_keeps_embedded_tags_and_commands_inert(engine):
+    thought = "Consider <thinking>example</thinking><say>inert</say> and <thinking> by itself."
+    result = engine.interpretResult(f"<thinking>{thought}</thinking><say>Delivered</say>")
+    assert result["thinking"] == thought
+    assert result["communications"] == ["Delivered"]
 
 
 def test_thought_only_and_native_artifacts_are_not_actions(engine):
@@ -70,8 +75,9 @@ def test_invalid_output_is_stable_paused_and_repairable_without_side_effects(mak
     h.driver.continueExecution()
     h.settle()
     assert len(h.providerPrompts()) == 1 and h.spoken == []
-    h.driver.replaceOutput("<thinking>The user greeted me; a greeting is appropriate.</thinking><say>Hello</say>")
-    h.continueRun()
+    h.driver.continueExecution(pauseId=h.driver.pausedSnapshot["pauseId"],
+                               editedOutput="<thinking>Reply to the greeting.</thinking><say>Hello</say>")
+    h.settle()
     assert h.spoken == ["Hello"]
     assert h.finished[0]["formatError"] is None
     assert h.finished[0]["generatedOutput"] == invalid

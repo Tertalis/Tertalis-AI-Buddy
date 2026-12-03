@@ -274,6 +274,8 @@ class FrontendBridge:
                 raise _Refused("invalid-arguments", "Composition needs clientId (1-80 characters) and boolean active.")
             return loop.setComposition(clientId, active)
         if target == "aiBuddy.continue":
+            if "editedOutput" in arguments:
+                return loop.continueExecution(pauseId=pauseId, editedOutput=self._text(arguments, "editedOutput", allowEmpty=True))
             return loop.continueExecution(pauseId=pauseId)
         if target == "aiBuddy.retry":
             return loop.retryOutput(pauseId=pauseId)

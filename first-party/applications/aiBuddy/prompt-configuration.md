@@ -105,10 +105,10 @@ preserve the historical configuration files themselves.
 ## Explicit thinking and latest experience
 
 New inferences declare `aibuddy.result.tags@7` before generation. Output must
-start, after optional whitespace, with exactly one nonempty, non-nested
-`<thinking>...</thinking>` block. Only closed commands may follow it; preambles,
-plain trailing prose, unknown/unclosed actions and repeated thinking blocks are
-format errors. Commands mentioned inside thinking or inside another command's
+start, after optional whitespace, with `<thinking>`. The final literal
+`</thinking>` ends the nonempty thought. Use `&lt;/thinking&gt;` if you need to
+mention the closing tag in action text. Preambles, plain trailing prose, and
+unknown or unclosed actions are format errors. Commands mentioned inside thinking or inside another command's
 text are inert data. Thinking alone is a valid decision to do nothing. Native
 `<think>` output cannot replace the required block.
 

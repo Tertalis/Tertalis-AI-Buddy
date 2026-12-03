@@ -18,10 +18,12 @@ export function breakpoint(session) {
     if (model) act(session, note, model.replaceTarget, {text: text.value}, {expect: {pause: model.pauseId}}).catch(() => {});
   });
   continueButton.addEventListener('click', () => {
-    if (model) act(session, note, 'aiBuddy.continue', {}, {expect: {pause: model.pauseId}}).catch(() => {});
+    if (!model) return;
+    const args = model.output && text.value !== model.text ? {editedOutput: text.value} : {};
+    act(session, note, 'aiBuddy.continue', args, {expect: {pause: model.pauseId}}).catch(() => {});
   });
   retryButton.addEventListener('click', () => {
-    if (model?.formatError) act(session, note, 'aiBuddy.retry', {}, {expect: {pause: model.pauseId}}).catch(() => {});
+    if (model?.output) act(session, note, 'aiBuddy.retry', {}, {expect: {pause: model.pauseId}}).catch(() => {});
   });
   session.tracks.watch(TRACKS.breakpoint, track => {
     model = breakpointModel(track?.value ?? null);
@@ -30,9 +32,10 @@ export function breakpoint(session) {
     title.textContent = 'Breakpoint - ' + model.title;
     detail.textContent = `${model.inferenceId}${model.workId ? ' for ' + model.workId : ''} (pause ${model.pauseId})`;
     replaceButton.textContent = model.replaceLabel;
-    retryButton.classList.toggle('hidden', !model.formatError);
+    replaceButton.classList.toggle('hidden', model.output);
+    retryButton.classList.toggle('hidden', !model.output);
     note.textContent = model.formatError ?? '';
-    if (shownPause !== model.pauseId || document.activeElement !== text) text.value = model.text;
+    if (shownPause !== model.pauseId || !model.output) text.value = model.text;
     shownPause = model.pauseId;
   });
   return section;

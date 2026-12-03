@@ -104,11 +104,11 @@ def test_breakpoints_from_the_browser_carry_pause_ids_and_reject_stale_actions(m
     assert outcome(h, stale)["code"] == "conflict"
     assert track(h, "aibuddy.breakpoint")["pauseId"] == output["pauseId"], "a stale action changes nothing"
 
-    replaced = invoke(h, "aiBuddy.replaceOutput", {"text": "<thinking>Choose a greeting.</thinking><say>replaced</say>"}, {"pause": output["pauseId"]})
+    resumed = invoke(h, "aiBuddy.continue",
+                     {"editedOutput": "<thinking>Choose a greeting.</thinking><say>replaced</say>"},
+                     {"pause": output["pauseId"]})
     drain(h)
-    assert outcome(h, replaced)["value"] == {"replaced": "output"}
-    invoke(h, "aiBuddy.continue", {}, {"pause": output["pauseId"]})
-    drain(h)
+    assert outcome(h, resumed)["value"] == {"continued": True}
     assert track(h, "aibuddy.breakpoint") is None
     assert track(h, "aibuddy.conversation")[-1]["text"] == "replaced"
 

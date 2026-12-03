@@ -219,9 +219,12 @@ class BuddyLoop:
         """Developer edit of the raw output of the inference paused after generation."""
         return self._breakpoint({"action": "replace-output", "text": rawOutput, "pauseId": pauseId})
 
-    def continueExecution(self, *, pauseId: str | None = None) -> Future:
+    def continueExecution(self, *, pauseId: str | None = None, editedOutput: str | None = None) -> Future:
         """Continues from a breakpoint, a developer pause or a step fault."""
-        future = self._breakpoint({"action": "continue", "pauseId": pauseId})
+        payload = {"action": "continue", "pauseId": pauseId}
+        if editedOutput is not None:
+            payload["editedOutput"] = editedOutput
+        future = self._breakpoint(payload)
         if self.executor.phase == "faulted" and not self.quiescent:
             self.executor.resume()
         return future
