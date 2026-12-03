@@ -9,6 +9,35 @@ LIFECYCLE = "aiBuddy.debug.lifecycle.change@1"
 PROACTIVE = {"proactive": {"enabled": True}}
 
 
+@pytest.mark.parametrize("acknowledge", ["continueExecution", "retryOutput"])
+def test_superseded_format_error_requires_acknowledgement_after_restart(makeHarness, acknowledge):
+    h = makeHarness([{"verbatim": True, "text": "invalid"}], settings=PROACTIVE)
+    h.settle()
+    tick(h, 15)
+    oldPause = h.driver.pausedSnapshot
+    h.run("I am here")
+    applicationId = h.runtime.applicationRun.application.applicationId
+    h.runtime.saveApplication()
+    h.close()
+
+    h = makeHarness(["<say>answer</say>"], applicationId=applicationId, settings=PROACTIVE)
+    h.settle()
+    pause = h.driver.pausedSnapshot
+    assert pause["formatError"] and pause["pauseId"] != oldPause["pauseId"]
+    assert pause["inferenceId"] == oldPause["inferenceId"]
+    before = len(h.providerPrompts())
+    assert before == 1 and not h.spoken
+    getattr(h.driver, acknowledge)(pauseId=pause["pauseId"]).result(timeout=5)
+    h.settle()
+    assert h.spoken == ["answer"] and len(h.providerPrompts()) == before + 1
+    h.runtime.saveApplication()
+    h.close()
+
+    h = makeHarness([], applicationId=applicationId, settings=PROACTIVE)
+    h.settle()
+    assert not h.driver.pausedSnapshot and len(h.providerPrompts()) == before + 1
+
+
 def test_invalid_proactive_output_holds_through_input_and_timer_wakes(makeHarness):
     h = makeHarness([{"verbatim": True, "text": "invalid"}, "<say>answer</say>"], settings=PROACTIVE)
     h.settle()

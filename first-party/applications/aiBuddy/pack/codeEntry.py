@@ -111,6 +111,7 @@ _SEQUENCES = {
 _WORK_OPEN = "aibuddy/work/open"
 _OUTBOX_DELIVERED = "aibuddy/outbox/delivered"
 _DEBUG = "aibuddy/debug"
+_PENDING_ERROR_ACK = "aibuddy/pending-error-ack"
 _HOST_COMMITTED = "aibuddy/host/committed"
 _PROACTIVE = "aibuddy/conversation"
 _USER_SEQUENCE = "aibuddy/conversation-user-sequence"
@@ -409,6 +410,8 @@ def _resetConversation(transaction, now):
             continue
         last = _lastInference(transaction, work)
         if last and last["state"] in ("prepared", "generated"):
+            if last["state"] == "generated" and last.get("formatError"):
+                transaction.set(_PENDING_ERROR_ACK, last["id"])
             transaction.set(_addressOf(last["id"]), {**last, "state": "superseded", "supersededAt": now})
         _closeWork(transaction, work, state="abandoned", reason="conversation-superseded", at=now)
     transaction.set(_PROACTIVE, None)
@@ -3703,6 +3706,7 @@ def changeBreakpoint(ctx, payload):
         state = "generated" if pause["phase"] == "output" else "prepared"
         if action != "continue" and not (action == "retry" and pause["phase"] == "output"):
             raise StaleBreakpoint("The paused inference changed; continue to clear the breakpoint.")
+        _acknowledgeSupersededError(ctx, pause)
         _setDebug(ctx, {**debug, "pause": None, "held": False})
         _note("breakpointCleared")
         _note("held", held=False)
@@ -3846,6 +3850,13 @@ def _stepProcess(ctx, inference: dict, now: str) -> dict:
     return {"next": "now"}
 
 
+def _acknowledgeSupersededError(ctx, pause):
+    if _load(ctx.memory, _PENDING_ERROR_ACK) == pause["inferenceId"]:
+        transaction = ctx.memory.openTransaction()
+        transaction.set(_PENDING_ERROR_ACK, None)
+        transaction.commit()
+
+
 def stepApplication(ctx, payload):
     """The declared step: one phase per call, then a directive for the executor.
 
@@ -3866,12 +3877,16 @@ def stepApplication(ctx, payload):
         _setDebug(ctx, {**debug, "pause": None})
         _note("breakpointCleared")
         if not _pauseValid(ctx, pause):
+            _acknowledgeSupersededError(ctx, pause)
             _diagnostic(f"breakpoint on {pause['inferenceId']} is stale; cleared, continuing")
             return {"next": "now"}
         record = _load(ctx.memory, _addressOf(pause["inferenceId"]))
         if pause["phase"] == "output":
             return _stepProcess(ctx, record, now)
         return _stepExecute(ctx, record, now)
+    pendingError = _load(ctx.memory, _PENDING_ERROR_ACK)
+    if pendingError is not None:
+        return _pauseAt(ctx, debug, _load(ctx.memory, _addressOf(pendingError)), "output")
     # Reopen saved format errors before scheduling, even during draft composition.
     for work in _openWork(ctx.memory):
         record = _lastInference(ctx.memory, work)

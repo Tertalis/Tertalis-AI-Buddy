@@ -11,11 +11,11 @@ const PACK = new URL('../../../../first-party/applications/aiBuddy/pack/', impor
 test('draft presence signals immediately, renews without text, clears after send and restores on failure', async () => {
   const saved = Object.fromEntries(['document', 'Node', 'window', 'setInterval', 'clearInterval'].map(key => [key, globalThis[key]]));
   const elements = new Map(), timers = new Map(), calls = [], page = new Map();
-  let stateListener, timerId = 0, failSend = false;
+  let stateListener, timerId = 0, failSend = false, rejectPending;
   class Element {
     constructor() { this.value = ''; this.listeners = new Map(); this.children = []; this.scrollHeight = this.scrollTop = this.clientHeight = 0; }
     addEventListener(name, callback) { this.listeners.set(name, callback); }
-    setAttribute(name, value) { if (name === 'id') elements.set(value, this); }
+    setAttribute(name, value) { elements.set(value, this); }
     append(child) { this.children.push(child); }
     replaceChildren() { this.children = []; }
   }
@@ -30,7 +30,13 @@ test('draft presence signals immediately, renews without text, clears after send
     const session = {
       tracks: {watch: (_name, callback) => callback(null)},
       onState: callback => { stateListener = callback; callback('connected'); },
-      invoke: async (target, args) => { calls.push([target, args]); if (target === 'aiBuddy.say' && failSend) throw Error('failed'); },
+      invoke: (target, args) => {
+        calls.push([target, args]);
+        if (target === 'aiBuddy.say' && args.text === 'pending A') {
+          return new Promise((_resolve, reject) => { rejectPending = reject; });
+        }
+        return target === 'aiBuddy.say' && failSend ? Promise.reject(Error('failed')) : Promise.resolve();
+      },
     };
     conversation(session);
     const input = elements.get('say-text');
@@ -53,6 +59,16 @@ test('draft presence signals immediately, renews without text, clears after send
     page.get('pagehide')(); assert.equal(calls.at(-1)[1].active, false); assert.equal(timers.size, 0);
     page.get('pageshow')(); assert.equal(calls.at(-1)[1].active, true);
     input.value = ''; input.listeners.get('input')(); assert.equal(calls.at(-1)[1].active, false);
+    input.value = 'pending A'; input.listeners.get('input')();
+    input.listeners.get('keydown')({key: 'Enter', shiftKey: false, preventDefault() {}});
+    input.value = 'newer B'; input.listeners.get('input')();
+    rejectPending(Error('failed A'));
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(input.value, 'newer B');
+    assert.equal(elements.get('Unsent message').value, 'pending A');
+    assert.equal(timers.size, 1);
+    for (const renew of timers.values()) renew();
+    assert.equal(calls.at(-1)[1].active, true);
   } finally { Object.assign(globalThis, saved); }
 });
 
