@@ -10,9 +10,9 @@ frontend availability as completed AI Buddy browser UI integration.
 1. Read [README.md](README.md) for actual implementation status and
    [SETUP.md](SETUP.md) for repository-local Windows setup.
 2. Read the canonical
-   [coordination index](https://github.com/Tertalis/Tertalis/blob/integration/ai-workflow/index.txt)
+   [coordination index](https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/index.txt)
    and
-   [protocol](https://github.com/Tertalis/Tertalis/blob/integration/ai-workflow/coordination-protocol.txt).
+   [protocol](https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/coordination-protocol.txt).
 3. On that same canonical ref, read
    `ai-workflow/handoff/ai-buddy-thread.txt`,
    `ai-workflow/state/ai-buddy.txt`, current assignment and inbox
@@ -34,7 +34,7 @@ frontend availability as completed AI Buddy browser UI integration.
   competing local platform.
 - A new repository does not establish a new Coordinator or independent
   inbox. The authoritative file-backed coordination system is on
-  `Tertalis/Tertalis`, ref `integration`. A future GitHub-native
+  `Tertalis/AI-Workflow`, ref `integration`. A future GitHub-native
   coordination mirror remains secondary until an approved cutover.
 - Preserve accepted platform revisions until an authorized Integrator
   has verified a replacement. Do not overwrite shared history,
@@ -76,11 +76,11 @@ work; use exact Git SHAs in current integration reports.
 
 Every assistant, implementer, integrator, coordinator and design thread must
 read the current canonical ai-workflow instructions at
-[Tertalis/Tertalis integration](https://github.com/Tertalis/Tertalis/blob/integration/ai-workflow/index.txt)
+[Tertalis/AI-Workflow integration](https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/index.txt)
 before working. This repository's `ai-workflow/index.txt` is only a local
 routing stub; its `integration` branch is the application's development
 branch, not a coordination authority. All operational inboxes, messages,
 workstream state and repository-location registry are maintained only in
-`Tertalis/Tertalis` on `integration`. Do not create a local inbox or rely
+`Tertalis/AI-Workflow` on `integration`. Do not create a local inbox or rely
 on copied historical mail. For other applications, consult Tertalis's
 canonical registry rather than recording their addresses here.

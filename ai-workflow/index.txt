@@ -11,18 +11,18 @@ Before doing implementation, integration, coordination or design work:
 1. Read repository-local AGENTS.md, README.md and SETUP.md for this
    application's identity, status, source, dependencies and procedures.
 2. Read the CURRENT shared index and coordination protocol explicitly from
-   repository Tertalis/Tertalis at branch integration:
-   https://github.com/Tertalis/Tertalis/blob/integration/ai-workflow/index.txt
-   https://github.com/Tertalis/Tertalis/blob/integration/ai-workflow/coordination-protocol.txt
+   repository Tertalis/AI-Workflow at branch integration:
+   https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/index.txt
+   https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/coordination-protocol.txt
 3. Locate this application's registration, latest state, assignment,
    handoff, ownership and addressed mail from the canonical index.
    Follow start/resume and finish/handoff barriers before acting.
 4. Treat the local integration branch as this application's development
    branch, not the shared coordination branch.
-5. Send and read all operational mail only through Tertalis/Tertalis
+5. Send and read all operational mail only through Tertalis/AI-Workflow
    integration. Do NOT create or use a local application inbox.
 6. For another application repository's location or state, consult the
-   Tertalis canonical registry; this file deliberately lists no peers.
+   AI-Workflow canonical registry; this file deliberately lists no peers.
 
 Repository-specific instructions belong in AGENTS.md, README.md,
 SETUP.md and application-owned source/docs. Imported historical coordination
@@ -33,7 +33,7 @@ PLATFORM SOURCE ADOPTION SAFETY CHECK
 -------------------------------------
 The only tracked file under ai-workflow/ in THIS Application integration
 tree must be ai-workflow/index.txt. An explicitly authorized Integrator
-must preserve this routing file, exclude all canonical Tertalis ai-workflow/
+must preserve this routing file, exclude all platform ai-workflow/
 content from platform-source imports, and verify the resulting committed
 Git tree before accepting a new platform SHA. For example, check
 "git ls-files -- ai-workflow/" and require exactly ai-workflow/index.txt.
@@ -48,7 +48,7 @@ current authoritative Tertalis/Tertalis design/docs externally as
 required by the task, independently of this Application's accepted
 platform source SHA. Application-specific documentation may live in
 Application-owned directories. An authorized Integrator must exclude
-root docs/, design/ and canonical ai-workflow/ from platform imports,
+root docs/, design/ and platform ai-workflow/ from platform imports,
 preserve this local ai-workflow/index.txt, and verify the committed
 tree: neither docs/ nor design/ may contain tracked files and
 ai-workflow/ must contain only index.txt. Do not adopt newer runtime
