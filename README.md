@@ -88,14 +88,16 @@ uncoordinated model/resource authority.
 
 ## Shared AI development coordination
 
-This repository participates in Tertalis's single cooperative
-cross-repository coordination system. The canonical file-based inbox
-and state currently reside on the `integration` branch of
-[Tertalis/Tertalis](https://github.com/Tertalis/Tertalis/tree/integration).
-Only the local `ai-workflow/index.txt` routing stub is tracked here;
-operational coordination remains in the platform repository. Consult
-the canonical AI Buddy handoff and workstream state there before taking
-ownership of any work.
+This repository participates in the shared Tertalis development coordination
+system. The sole canonical protocol, inbox and workstream state reside in
+[Tertalis/AI-Workflow@integration](https://github.com/Tertalis/AI-Workflow/tree/integration/ai-workflow).
+Local `ai-workflow/` files are routing stubs, not operational records.
+Consult the canonical AI Buddy handoff, workstream state, index and protocol
+before claiming ownership or making coordinated changes.
+
+The clone command above checks out the default `main` snapshot. For ordinary
+authorized development, clone with `--branch integration` instead.
+Modification of `main` requires explicit user authorization.
 
 Read [AGENTS.md](AGENTS.md) for AI development orientation and protocol.
 Platform and application revisions are adopted through explicit,
