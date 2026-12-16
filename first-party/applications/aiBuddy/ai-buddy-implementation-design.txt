@@ -1,5 +1,5 @@
 AI BUDDY - IMPLEMENTATION DESIGN
-Version 1.4 | 2026-11-29
+Version 1.5 | 2026-12-11
 
 PROACTIVE CONVERSATION ADDENDUM - 2026-12-03
 Typing follow-up: aiBuddy.composition maps to a serialized input.composition Job.
@@ -109,7 +109,8 @@ gaps, workflow state and defects are tracked in the coordination records.
 03.02. Breakpoint mode pauses at two committed boundaries: before execute
        (prompt can be shown and replaced) and before process (response can
        be shown and replaced). Replacements are recorded interventions; the
-       built prompt and the model's own output are kept.
+       built prompt and the model's own output are kept. Continue carries
+       an edited prompt or response (no separate replace step in the UI).
 03.03. A prepared or generated inference is offered again unchanged after a
        pause or restart; a generated one is processed without asking the
        model again.
@@ -129,6 +130,23 @@ gaps, workflow state and defects are tracked in the coordination records.
 03.06. Speech is delivered only from the committed outbox, after the
        producing Job commits, and acknowledged afterwards. Speech delivered
        just before a crash may be delivered again after restore.
+03.07. Follow-up (2026-12-11): at an output pause the developer may talk to
+       the model about its response. Pause phase "follow-up" shows the
+       conversation; Continue with a message sends one
+       tertalis.llm.messages@1 query (Tertalis structured messages, as the
+       llama.cpp driver accepts): prompt as submitted, the model's own
+       generatedOutput, earlier follow-up turns, the message. The reply is
+       stored in inference.followUp (with intervention "follow-up") and the
+       output pause returns; nothing in a reply is acted on unless
+       use-reply makes it the raw output (output-replaced). Follow-up turns
+       never enter later prompts. An empty message returns to the response.
+       Retry moves followUp into the rejected attempt. An interrupted
+       follow-up stays at its breakpoint with the message kept (hold).
+03.08. Accept anyway: only for an output that fails the format check.
+       Intervention "accepted-unchecked", inference.acceptedUnchecked; the
+       response is read with the lenient reader (closed known actions
+       anywhere, the rest thinking) and warning
+       accepted-without-format-check.
 
 04. OUTPUT CONTRACT (aibuddy.result.tags@6, provisional)
 
@@ -317,6 +335,10 @@ gaps, workflow state and defects are tracked in the coordination records.
        (default 3) or maxSteps (default 100). Activity prompts show the
        board, the last 8 moves and the last stepsInPrompt (default 3) steps;
        the game record holds the full history.
+09.04. Since 2026-12-11 new games are played by rules by default (section
+       21); this section describes "free" play, which remains available
+       (aiBuddy.minesweeper.play "free", /game ... free) and applies to
+       every game saved before then.
 
 10. LIFECYCLE
 
@@ -358,6 +380,9 @@ gaps, workflow state and defects are tracked in the coordination records.
        showing the losing move, the final board with every mine (allowed
        once the game is over), recent moves and rules; a rule learned there
        records the investigated game.
+11.05. Minesweeper rules for rule-based play also carry a parsed
+       definition (section 21); the rule text is then its canonical written
+       form. Rule play shows only those rules.
 
 12. PASSIVE PROCESSING
 
@@ -414,7 +439,9 @@ gaps, workflow state and defects are tracked in the coordination records.
 14.04. periodic: [{name, everySeconds, important?, establishes?}];
        none by default.
 14.05. activity: maxSteps 100, maxIdleSteps 3, movesPerStep 3,
-       stepsInPrompt 3, investigateLosses on. minesweeper: 9x9, 10 mines.
+       stepsInPrompt 3, investigateLosses on, appliesPerStep 1.
+       minesweeper: 9x9, 10 mines, play "rules" (or "free"),
+       newGameAfterReview true. ruleBreakpointsAtStart true.
 14.06. passive: batchSize 20, maxCandidates 3, candidateLifetimeSeconds
        86400.
 14.07. Loop: interrupt policy finish | cancel; breakpoint mode.
@@ -458,8 +485,10 @@ Platform design: Tertalis design/working/browser-frontend-checkpoint-01.txt.
        finished summary), aibuddy.inferences (summaries of the last 200
        finished inferences), aibuddy.conversation and aibuddy.diagnostics
        (logs).
-17.04. Invocations: aiBuddy.say, breakpoints, continue, replacePrompt,
-       replaceOutput, pause, interrupt (Stop), quiesce, unquiesce, save;
+17.04. Invocations: aiBuddy.say, breakpoints, continue (editedPrompt,
+       editedOutput or followUp), followUp, useReply, accept, retry,
+       replacePrompt, replaceOutput, pause, interrupt (Stop), quiesce,
+       unquiesce, save;
        aiBuddy.read and aiBuddy.intervene limited to explicit allow-lists
        of aiBuddy.debug./game capabilities (never cycle, input or outbox
        capabilities).
@@ -554,7 +583,8 @@ Platform design: Tertalis design/working/application-execution-implementation-pl
        like other state, but a new run ignores and replaces it: breakpoints
        as aiBuddy.breakpointsAtStart says (the launcher's --break), nothing
        held or paused. Pause ids contain the run id. Breakpoint actions
-       (mode, pause, continue, replace-prompt, replace-output, hold) are
+       (mode, rule-mode, pause, continue, replace-prompt, replace-output,
+       retry, follow-up, use-reply, accept, hold) are
        aiBuddy.debug.breakpoint@1 Jobs with the pauseId conflict rule.
 20.04. HostLink: an in-memory, run-scoped object of the loaded CodeEntry
        (never saved), read once through aiBuddy.host.link@1. Every
@@ -626,3 +656,68 @@ Platform design: Tertalis design/working/application-execution-implementation-pl
        and only then cancels, all under one lock so concurrent messages
        stay FIFO. If the inference completed first, the record is a no-op
        and the message follows the completed answer.
+
+21. RULE-BASED MINESWEEPER (2026-12-11)
+
+21.01. Moves are made by applying rules. A game records play "rules" or
+       "free" when it is created (aiBuddy.minesweeper.play, default
+       "rules"; startGame may name it). Games saved earlier have no field
+       and stay free. In a rules game nothing else moves: input processing
+       is not offered <reveal>/<flag>, and the rules shown are the active
+       minesweeper rules that have a definition.
+21.02. Definition format (parseRuleDefinition): one "key: value" per line,
+       keys name, why, action (reveal | flag), symmetry (all | none,
+       default all) and pattern, whose following lines are the rows of a
+       grid of at most 7x7 cells: # hidden, F flagged, . zero, 1-8 that
+       number, n any number, o any revealed cell, - outside the board,
+       ? anything, R target to reveal, M target to flag (one target kind,
+       one or more targets; the action is implied by it). Base rules may
+       use "when: every cell is hidden" (condition all-hidden) instead of
+       a pattern; the engine then reveals a pseudo-random hidden cell
+       (seeded by the game). A parse error is a reason the model can act on.
+21.03. Base rules: pack rules.json entries with "definition" and a stable
+       "baseId" (opening, corner one, edge 1-1-1), protected. They are
+       seeded when a rules game is first prepared, once per instance: an
+       existing rule with that baseId, even retired, is never recreated.
+       Plain text entries are still seeded at creation only.
+21.04. A rules undertaking alternates phases (work.rulePhase). play:
+       actions <apply>N: row,column</apply> (N as numbered in that prompt;
+       at most appliesPerStep, default 1) and <norule>why</norule>; no
+       rule editing. write-rule (after <norule>): <rule> and, for editable
+       rules, <revise>N: whole definition</revise> and <retire>; then back
+       to play. Progress for maxIdleSteps: a legal move in play, an applied
+       establish/revise in write-rule; <norule> itself is neither.
+       Play prompts carry only what helps choose a rule: no origin of the
+       game ("you decided earlier...") and no "(protected)" markers; rule
+       writing and the review show which rules are protected.
+21.05. No help: the engine does not check that the applied rule's pattern
+       is on the board; the move the rule names is made at the cell the
+       model gave. ruleTargets() computes, for developer evidence only,
+       whether it was (move.ruleMatched). That value is never rendered in
+       a prompt; /board! and the browser game panel show it.
+21.06. A loss in a rules game stores game.lostBy: the cell, operation, rule
+       id/name/text as applied, the board before the move and the thinking
+       of that step. The investigation (rulePlay phase "review") shows the
+       board before the move, the same board with every mine and the
+       fatal cell, the rule text and that thinking, with the definition
+       format. It may write, revise or retire rules. When it completes and
+       aiBuddy.minesweeper.newGameAfterReview is true, a new rules game
+       undertaking is established with the lost game's size (origin
+       afterReview, previousGameId; Important if the lost one was).
+21.07. Rule work: inference inputs.ruleWork is true for write-rule and
+       review inferences (purpose "write-rule" for the former). The
+       run-scoped debugger has ruleBreakpoints (default
+       aiBuddy.ruleBreakpointsAtStart true; action rule-mode; host
+       setBreakOnRuleWork; terminal /break rules on|off and --no-rule-break;
+       browser "Rule breaks" toggle). The step pauses before and after a
+       rule-work inference exactly as breakpoint mode does, with pause
+       reason "rule"; Continue, edit and Retry are unchanged.
+21.08. Prompt configuration: actions apply, norule; parts action.apply,
+       action.norule, action.patternRule, action.patternRuleEdits; facts
+       minesweeperRules, playsByRules, writesPatternRules; scalar
+       appliesPerStep; rulePlay.* and two stepLines phrases.
+       Instructions stay in prompt-parts.json5: RuleDefinitionError(code)
+       takes its message from phrase ruleDefinition.<code>, refused
+       applications use applyRefused.* phrases. Definition keywords and
+       symbols are parser syntax, not wording. Rules themselves (base rules
+       in rules.json, model-written rules in state) are content.

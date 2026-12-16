@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/panels/header.mjs ; version: 2
+// file: first-party/applications/aiBuddy/pack/ui/panels/header.mjs ; version: 3
 import {h, replace} from '../dom.mjs';
 import {TRACKS, connectionLabel, lifecycleText, loopBadges, modelChoices} from '../model.mjs';
 import {act} from './common.mjs';
@@ -29,6 +29,7 @@ export function header(session) {
     finally { loading = false; model.disabled = false; refreshModels(); }
   });
   const breakToggle = h('button', {id: 'toggle-breakpoints', onclick: () => act(session, note, 'aiBuddy.breakpoints', {enabled: !flags?.breakpoints}).catch(() => {})}, 'Breakpoints');
+  const ruleToggle = h('button', {id: 'toggle-rule-breakpoints', title: 'Pause before and after each inference that writes or reviews Minesweeper rules', onclick: () => act(session, note, 'aiBuddy.ruleBreakpoints', {enabled: !flags?.ruleBreakpoints}).catch(() => {})}, 'Rule breaks');
   const pause = h('button', {id: 'pause', onclick: () => act(session, note, flags?.paused ? 'aiBuddy.continue' : 'aiBuddy.pause').catch(() => {})}, 'Pause');
   const stop = h('button', {id: 'stop', title: 'Cancel the running inference', onclick: () => {
     // Known limitation: with the managed server a mid-answer cancel can leave it unusable until restart.
@@ -42,6 +43,7 @@ export function header(session) {
     flags = track?.value ?? null;
     replace(badges, ...loopBadges(flags).map(([label, tone]) => h('span', {class: 'badge ' + tone}, label)));
     breakToggle.textContent = flags?.breakpoints ? 'Breakpoints: on' : 'Breakpoints: off';
+    ruleToggle.textContent = flags?.ruleBreakpoints ? 'Rule breaks: on' : 'Rule breaks: off';
     pause.textContent = flags?.paused ? 'Resume' : 'Pause';
     quiesce.textContent = flags?.quiescent ? 'Unquiesce' : 'Quiesce';
     stop.disabled = !flags?.busy;
@@ -58,5 +60,5 @@ export function header(session) {
     connection.textContent = connectionLabel(state);
     connection.className = 'badge ' + (state === 'connected' ? 'live' : ['unauthorized', 'forbidden', 'unavailable', 'closed'].includes(state) ? 'bad' : 'warn');
   });
-  return h('header', {}, title, badges, lifecycle, connection, h('span', {class: 'spacer'}), note, model, breakToggle, pause, stop, quiesce, save);
+  return h('header', {}, title, badges, lifecycle, connection, h('span', {class: 'spacer'}), note, model, breakToggle, ruleToggle, pause, stop, quiesce, save);
 }

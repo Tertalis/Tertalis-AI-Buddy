@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 14
+# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 15
 """Host adapter for an executor-driven AI Buddy run (application-execution step 6).
 
 The platform ApplicationExecutor runs AI Buddy: its declared step
@@ -79,6 +79,7 @@ class _DebugView:
     def __init__(self, loop: "BuddyLoop") -> None:
         self._loop = loop
         self.breakBeforeInference = False
+        self.breakOnRuleWork = False
         self.held = False
         self.pausedInference: dict | None = None
 
@@ -212,6 +213,11 @@ class BuddyLoop:
         the model answered, before anything is acted on (phase "output")."""
         return self._breakpoint({"action": "mode", "enabled": bool(enabled)})
 
+    def setBreakOnRuleWork(self, enabled: bool) -> Future:
+        """Rule breakpoints: pause before and after each inference that writes or
+        reviews Minesweeper rules, even while breakpoint mode is off."""
+        return self._breakpoint({"action": "rule-mode", "enabled": bool(enabled)})
+
     def replacePrompt(self, prompt: str, *, pauseId: str | None = None) -> Future:
         """Developer edit of the prompt of the inference paused at the breakpoint."""
         return self._breakpoint({"action": "replace-prompt", "text": prompt, "pauseId": pauseId})
@@ -220,15 +226,39 @@ class BuddyLoop:
         """Developer edit of the raw output of the inference paused after generation."""
         return self._breakpoint({"action": "replace-output", "text": rawOutput, "pauseId": pauseId})
 
-    def continueExecution(self, *, pauseId: str | None = None, editedOutput: str | None = None) -> Future:
-        """Continues from a breakpoint, a developer pause or a step fault."""
+    def continueExecution(self, *, pauseId: str | None = None, editedOutput: str | None = None,
+                          editedPrompt: str | None = None, followUp: str | None = None) -> Future:
+        """Continues from a breakpoint, a developer pause or a step fault.
+
+        editedPrompt (prompt pause) replaces the prompt before it is sent;
+        editedOutput (output pause) replaces the response before it is acted
+        on; followUp (follow-up pause) is the message sent to the model, and
+        an empty one returns to the response."""
         payload = {"action": "continue", "pauseId": pauseId}
         if editedOutput is not None:
             payload["editedOutput"] = editedOutput
+        if editedPrompt is not None:
+            payload["editedPrompt"] = editedPrompt
+        if followUp is not None:
+            payload["followUp"] = followUp
         future = self._breakpoint(payload)
         if self.executor.phase == "faulted" and not self.quiescent:
             self.executor.resume()
         return future
+
+    def followUp(self, message: str | None = None, *, pauseId: str | None = None) -> Future:
+        """At a response breakpoint: talk to the model about its response (e.g. ask why).
+        Without a message, opens the follow-up breakpoint; with one, sends it at once.
+        The reply is shown, never acted on unless used (useReply)."""
+        return self._breakpoint({"action": "follow-up", "message": message, "pauseId": pauseId})
+
+    def useReply(self, index: int | None = None, *, pauseId: str | None = None) -> Future:
+        """Makes a follow-up reply (default: the last) the response to act on."""
+        return self._breakpoint({"action": "use-reply", "index": index, "pauseId": pauseId})
+
+    def acceptAnyway(self, *, pauseId: str | None = None, editedOutput: str | None = None) -> Future:
+        """Processes an invalid response without the format check (lenient reading)."""
+        return self._breakpoint({"action": "accept", "pauseId": pauseId, "editedOutput": editedOutput})
 
     def retryOutput(self, *, pauseId: str | None = None) -> Future:
         """Explicitly retry invalid generation with the same frozen prompt/contract."""
@@ -509,6 +539,7 @@ class BuddyLoop:
         self._startSequence = start["sequence"]
         debugger = start["debugger"]
         self.debug.breakBeforeInference = debugger["breakpoints"]
+        self.debug.breakOnRuleWork = debugger.get("ruleBreakpoints", False)
         self.debug.held = debugger["held"]
         if debugger["pause"] is not None and not debugger["continued"]:
             self.debug.pausedInference = dict(debugger["pause"])
@@ -594,6 +625,8 @@ class BuddyLoop:
                 self.events.breakpointCleared()
         elif kind == "breakpoints":
             self.debug.breakBeforeInference = event["enabled"]
+        elif kind == "ruleBreakpoints":
+            self.debug.breakOnRuleWork = event["enabled"]
         elif kind == "held":
             self.debug.held = event["held"]
         else:
@@ -774,7 +807,10 @@ class BuddyLoop:
                 self.events.diagnostic(f"record interrupted inference ended {state}: {error}")
             return
         if kind == "hold":
-            if succeeded and handle.result["held"]:
+            if succeeded and handle.result.get("followUp"):
+                self.events.diagnostic(f"follow-up about {context['inferenceId']} interrupted; your message is kept "
+                                       "at the follow-up breakpoint")
+            elif succeeded and handle.result["held"]:
                 self.events.diagnostic(
                     f"inference {context['inferenceId']} interrupted; it remains prepared "
                     f"({len(self.lastPartialOutput)} characters of partial output not retained in state)")

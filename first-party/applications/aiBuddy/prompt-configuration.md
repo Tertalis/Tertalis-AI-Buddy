@@ -67,7 +67,7 @@ permission for newly prepared inferences, including developer-replaced outputs.
 Passive roots cannot offer speech or other active-only actions.
 
 Scalar placeholders: `name`, `summary`, `style`, `now`, `movesPerStep`,
-`ruleScope`, `maxCandidates`. Item formats support `text`, `number`, `protection`;
+`appliesPerStep`, `ruleScope`, `maxCandidates`. Item formats support `text`, `number`, `protection`;
 numbered rule formats must retain all three. Helper phrases retain their declared
 `p0`, `p1`, etc. placeholders. Use `{{` and `}}` for literal braces. Inserted
 messages and memories are never interpreted again as templates.
@@ -78,7 +78,19 @@ Data sources: `thinkingProtocol`, `latestExperiences`, `personality`, `lifecycle
 `items`, and `situation` with `data`; their numbered mappings are preserved.
 The Application controls order within these semantic lists. Facts:
 `hasPersonalMemories`, `retrievalEnabled`, `isActivity`, `isChoice`, `canRecall`,
-`hasSteps`, `hasRules`, `hasStyle`, `canStartActivity`.
+`hasSteps`, `hasRules`, `hasStyle`, `canStartActivity`, `minesweeperRules` (any
+rule-based Minesweeper step), `playsByRules` (a play step) and `writesPatternRules`
+(rule writing or the review of a lost rules game).
+
+Rule-based Minesweeper adds the actions `apply` and `norule` (parts `action.apply`,
+`action.norule`), and the pattern-format `rule`/`revise`/`retire` wording in
+`action.patternRule` and `action.patternRuleEdits`. `apply` needs the numbered rules
+and the situation. Its situation wording is in the `rulePlay.*` phrases. The
+reasons shown to the model when a written rule cannot be used are the
+`ruleDefinition.*` phrases, and the reasons a rule application is refused are the
+`applyRefused.*` phrases. The rule format's keywords (`name:`, `why:`, `action:`,
+`symmetry:`, `pattern:`, the pattern symbols) are syntax read by the parser and are
+not phrases.
 
 Configuration is loaded and validated before the run starts. Restart to apply
 edits; each running Buddy retains its own snapshot. `personality.json5` seeds

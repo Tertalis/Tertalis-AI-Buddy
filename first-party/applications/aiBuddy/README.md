@@ -68,6 +68,13 @@ The Situation panel and status inspection include the episode state/count.
   before anything in the answer is acted on (the response is printed; `/edit`
   it if you like). `/continue` goes on from either pause. `/raw` shows the
   last inference record with raw output and timing.
+- At a response pause, `/ask <text>` (browser: Follow up) sends a follow-up
+  message to the model with the whole conversation so far: the prompt as
+  sent, its response and earlier follow-ups. Use it to ask why it did
+  something. The reply is shown, never acted on, and never part of later
+  prompts; `/use` (Use this reply) makes it the response to act on instead.
+  For an invalid response, `/accept` (Accept anyway) acts on it without the
+  format check: closed known actions anywhere are used, the rest is thinking.
 - Treats only text inside `<say>...</say>` as speech (provisional contract).
   Declining to speak is valid.
 - Saves after changes and restores on the next start, including an inference
@@ -97,11 +104,31 @@ The Situation panel and status inspection include the episode state/count.
 
 - Minesweeper (Checkpoint D): a deterministic game whose state lives in AI
   Buddy's state, independent of inference. It is an optional activity that
-  uses spare time and always yields to input and other work. Moves
-  (`<reveal>`, `<flag>`, `<unflag>`) exist only while a game is in progress;
-  a related message can act on the game. Start with `/game`, view with
-  `/board`; AI Buddy can start one with `<activity>minesweeper</activity>`
-  and stop with `<stop>`.
+  uses spare time and always yields to input and other work. Start with
+  `/game`, view with `/board`; AI Buddy can start one with
+  `<activity>minesweeper</activity>` and stop with `<stop>`.
+- Rule-based play (default for new games): every move applies one of AI
+  Buddy's Minesweeper rules. Each step, the model sees its numbered rules
+  (small pattern grids) and the board, and either writes
+  `<apply>N: row,column</apply>` or `<norule>why</norule>`. Nothing checks
+  that the rule's pattern really is there; the move is simply made.
+  `<norule>` leads to a rule-writing step, in which the model writes a new
+  rule in the pattern format (or revises/retires one of its own). Three
+  protected base rules come from `pack/rules.json`: opening (every cell
+  hidden: reveal a random cell), corner one, and edge 1-1-1. A loss is
+  reviewed with the board as it was just before the fatal move, the
+  board with every mine, the rule applied and the thinking behind it.
+  A new game then starts (`aiBuddy.minesweeper.newGameAfterReview`).
+  Rule breakpoints (on by default; `/break rules on|off`,
+  `--no-rule-break`, the browser "Rule breaks" toggle) pause before and
+  after every rule-writing or review inference, like breakpoint mode;
+  the terminal prints the prompt and the response. `/board!` and the
+  browser game panel show, for the developer only, whether each applied
+  rule's pattern really fitted. Free play with `<reveal>`, `<flag>` and
+  `<unflag>` remains available (`/game ... free` or
+  `--settings '{"minesweeper": {"play": "free"}}'`) and applies to
+  games saved before rule-based play; a related message can act on a
+  free game. Details: implementation design section 21.
 - Lifecycle: active; resting (`<rest>` or `/rest`: optional work waits, other
   work wakes it); explicitly inactive (`/deactivate`: input is recorded but
   not processed, only passive periodic checks run, nothing wakes it except
@@ -117,7 +144,8 @@ The Situation panel and status inspection include the episode state/count.
   protected rules are rejected and recorded. Losing a game establishes an
   investigation that shows the final board with all mines. Developer: `/rules`,
   `/rule`, `/rule+`, `/revise-rule`, `/retire-rule`, `/order-rule`, `/protect`,
-  `/unprotect`.
+  `/unprotect`. In the minesweeper scope, developer rule text with a
+  `pattern:` (or `when:`) line is parsed as a rule definition.
 
 - Passive processing (Checkpoint F): memory processing (reflections on
   memories not yet reviewed, and scheduled reactions) and salient-subject
@@ -131,7 +159,8 @@ The Situation panel and status inspection include the episode state/count.
 - Browser UI (Checkpoint G): `run.bat` prints a `Browser UI:` link (add
   `--open` to open it). Open it in any local browser, in one or more tabs:
   conversation with an input box, live inference output with Stop, the
-  breakpoint editor (replace prompt or response, Continue), things to do,
+  breakpoint editor (Continue sends an edited prompt or response; Follow up,
+  Use this reply, Accept anyway, Retry generation), things to do,
   situation, Minesweeper board, diagnostics, the last 200 inferences, and
   developer tools for every read and intervention the terminal offers.
   Clicking an inference (or any record id in diagnostics) shows what was sent

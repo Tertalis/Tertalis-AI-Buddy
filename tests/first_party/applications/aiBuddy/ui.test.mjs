@@ -1,4 +1,4 @@
-// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 3
+// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 4
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {conversation} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/conversation.mjs';
@@ -83,9 +83,19 @@ test('loop badges and labels', () => {
 test('breakpoint model maps phases to the right action', () => {
   assert.equal(breakpointModel(null), null);
   const prompt = breakpointModel({pauseId: 'p1', phase: 'prompt', inferenceId: 'i1', text: 'P'});
-  assert.equal(prompt.replaceTarget, 'aiBuddy.replacePrompt'); assert.equal(prompt.text, 'P');
+  assert.equal(prompt.prompt, true); assert.equal(prompt.text, 'P'); assert.equal(prompt.canAccept, false);
+  assert.equal('replaceTarget' in prompt, false, 'Continue sends an edited prompt; there is no Replace button');
   const output = breakpointModel({pauseId: 'p2', phase: 'output', inferenceId: 'i1', text: null});
-  assert.equal(output.replaceTarget, 'aiBuddy.replaceOutput'); assert.equal(output.text, '');
+  assert.equal(output.output, true); assert.equal(output.text, ''); assert.equal(output.hasReply, false);
+  const invalid = breakpointModel({pauseId: 'p3', phase: 'output', inferenceId: 'i1', text: 'x', formatError: 'bad'});
+  assert.equal(invalid.canAccept, true); assert.equal(invalid.title, 'Invalid response - no actions applied');
+  const replied = breakpointModel({pauseId: 'p4', phase: 'output', inferenceId: 'i1', text: 'R',
+    followUp: [{role: 'user', content: 'Why?'}, {role: 'assistant', content: 'Because.'}]});
+  assert.equal(replied.hasReply, true); assert.equal(replied.conversation, '--- You ---\nWhy?\n--- Model ---\nBecause.');
+  const asking = breakpointModel({pauseId: 'p5', phase: 'follow-up', inferenceId: 'i1', text: '',
+    conversation: [{role: 'user', content: 'PROMPT'}, {role: 'assistant', content: 'R'}]});
+  assert.equal(asking.followUp, true); assert.equal(asking.title, 'Follow up - message to the model about its response');
+  assert.equal(asking.conversation, '--- Prompt ---\n(6 characters, as sent)\n--- Model ---\nR');
 });
 test('inference summary and payload parsing', () => {
   assert.deepEqual(inferenceSummary({id: 'i1', state: 'completed', durationNs: 1.5e9, workId: 'w1', purpose: 'task', promptEdited: true, outputEdited: false, at: 'T'}),
@@ -172,4 +182,20 @@ test('the model selector appears only for the managed server', () => {
   assert.equal(modelChoices({mode: 'external', models: []}), null);
   assert.deepEqual(modelChoices({mode: 'managed', selected: 'B', models: [{name: 'A', contextWindowTokens: 4096}, {name: 'B'}]}),
     {selected: 'B', options: [{name: 'A', label: 'A (4096 tokens)'}, {name: 'B', label: 'B'}]});
+});
+
+test('rule-based play: rule pauses are labelled and moves name their rule', async () => {
+  const {breakpointModel, gameMoveLines, loopBadges} = await import('../../../../first-party/applications/aiBuddy/pack/ui/model.mjs');
+  const rule = breakpointModel({pauseId: 'p1', phase: 'prompt', inferenceId: 'i000003', reason: 'rule', text: 'prompt'});
+  assert.equal(rule.rule, true);
+  assert.equal(rule.title, 'Rule work: About to run inference');
+  assert.equal(breakpointModel({pauseId: 'p2', phase: 'output', inferenceId: 'i1', text: 'x'}).title, 'Response received, not yet acted on');
+  assert.deepEqual(gameMoveLines({moves: [
+    {op: 'reveal', row: 3, column: 4, ruleName: 'opening', ruleMatched: true, outcome: 'revealed 9 cells'},
+    {op: 'flag', row: 1, column: 1, ruleName: 'corner one', ruleMatched: false, outcome: 'flagged'},
+    {op: 'reveal', row: 2, column: 2, outcome: 'revealed 1 cell'},
+  ]}), ["reveal 3,4 by rule 'opening' [pattern fits]: revealed 9 cells",
+        "flag 1,1 by rule 'corner one' [pattern does NOT fit]: flagged", 'reveal 2,2: revealed 1 cell']);
+  assert.deepEqual(gameMoveLines(null), []);
+  assert.deepEqual(loopBadges({ruleBreakpoints: true}), [['idle', 'muted'], ['rule breakpoints on', 'muted']]);
 });

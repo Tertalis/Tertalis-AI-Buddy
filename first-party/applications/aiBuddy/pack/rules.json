@@ -4,6 +4,48 @@
       "text": "In Minesweeper a hidden cell is unknown, not a mine. Treat a hidden cell as a mine only when the revealed numbers around it prove it, and flag only such cells.",
       "scope": "minesweeper",
       "editable": false
+    },
+    {
+      "baseId": "minesweeper.opening",
+      "scope": "minesweeper",
+      "editable": false,
+      "definition": [
+        "name: opening",
+        "why: nothing is known yet, and the first revealed cell is always safe",
+        "when: every cell is hidden",
+        "action: reveal"
+      ]
+    },
+    {
+      "baseId": "minesweeper.corner-one",
+      "scope": "minesweeper",
+      "editable": false,
+      "definition": [
+        "name: corner one",
+        "why: the centre 1 has only one hidden neighbour, so that cell is its mine",
+        "action: flag",
+        "symmetry: all",
+        "pattern:",
+        "...",
+        ".11",
+        ".1M"
+      ]
+    },
+    {
+      "baseId": "minesweeper.edge-one-one-one",
+      "scope": "minesweeper",
+      "editable": false,
+      "definition": [
+        "name: edge 1-1-1",
+        "why: at the board edge the first 1 has its mine in one of the two hidden cells beside it; the second 1 touches that same mine, so the third hidden cell is safe",
+        "action: reveal",
+        "symmetry: all",
+        "pattern:",
+        "---",
+        "#1.",
+        "#1.",
+        "R1."
+      ]
     }
   ]
 }

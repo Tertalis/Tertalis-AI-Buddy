@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointD.py ; version: 5
+# file: tests/first_party/applications/aiBuddy/test_checkpointD.py ; version: 6
 """Checkpoint D runtime contracts: independent activity and execution state.
 
 Game boards are computed with the AppPack's own deterministic engine, so
@@ -58,7 +58,7 @@ def test_moves_after_the_game_ends_are_ignored(makeHarness, engine):
     assert opened["status"] == "won", "fixture assumption: the opening reveal wins this board"
     mine = next(iter(mines))
     harness = makeHarness([f"<reveal>1,1</reveal><reveal>{mine[0]},{mine[1]}</reveal>"])
-    harness.developer(START, {"width": 3, "height": 3, "mines": 1, "seed": 7})
+    harness.developer(START, {"play": "free", "width": 3, "height": 3, "mines": 1, "seed": 7})
     assert _game(harness)["status"] == "won"
     assert len(_game(harness)["moves"]) == 1
     assert "moves-after-game-end-ignored" in _inference(harness, 1)["interpretation"]["warnings"]
@@ -69,7 +69,7 @@ def test_game_is_started_on_selection_and_can_be_won(makeHarness, engine):
     safe = [(r, c) for r in range(1, 4) for c in range(1, 4) if (r, c) not in mines]
     moves = "".join(f"<reveal>{r},{c}</reveal>" for r, c in safe)
     harness = makeHarness([f"Playing. {moves}"], settings={"activity": {"movesPerStep": 10}})
-    started = harness.developer(START, {"width": 3, "height": 3, "mines": 1, "seed": 7})
+    started = harness.developer(START, {"play": "free", "width": 3, "height": 3, "mines": 1, "seed": 7})
 
     assert started == {"workId": "w000001", "created": True}
     prompt = harness.providerPrompts()[0]
@@ -87,7 +87,7 @@ def test_revealing_a_mine_loses_the_game(makeHarness, engine):
     seed, opened = _playableSeed(engine, 5, 5, 5)
     mine = tuple(opened["mines"][0])
     harness = makeHarness([f"<reveal>1,1</reveal><reveal>{mine[0]},{mine[1]}</reveal>"])
-    harness.developer(START, {"width": 5, "height": 5, "mines": 5, "seed": seed})
+    harness.developer(START, {"play": "free", "width": 5, "height": 5, "mines": 5, "seed": seed})
     game = _game(harness)
     assert game["status"] == "lost"
     assert game["visible"][mine[0] - 1][mine[1] - 1] == "*"
@@ -101,7 +101,7 @@ def test_illegal_moves_are_outcomes_and_idle_steps_end_the_activity(makeHarness,
         "<unflag>1,1</unflag>",
         "I am not sure what to do.",
     ], settings={"activity": {"maxIdleSteps": 2}})
-    harness.developer(START, {"width": 5, "height": 5, "mines": 5, "seed": seed})
+    harness.developer(START, {"play": "free", "width": 5, "height": 5, "mines": 5, "seed": seed})
 
     outcomes = [move["outcome"] for move in _game(harness)["moves"]]
     assert outcomes[0].startswith("revealed")
@@ -125,7 +125,7 @@ def test_activity_yields_to_input_and_related_input_can_act_on_the_game(makeHarn
         "<stop>later</stop>",
     ], settings={"activity": {"maxIdleSteps": 5}})
     harness.stepInferences(1)  # one game step, then the input arrives
-    harness.driver.developerJob(START, {"width": 5, "height": 5, "mines": 3, "seed": seed})
+    harness.driver.developerJob(START, {"play": "free", "width": 5, "height": 5, "mines": 3, "seed": seed})
     harness.settle()
     assert len(harness.providerPrompts()) == 1
 
@@ -156,7 +156,7 @@ def test_game_and_suspended_undertaking_survive_restart(makeHarness, engine):
     first = makeHarness(["<reveal>1,1</reveal>"], settings={"activity": {"maxIdleSteps": 5}})
     applicationId = first.runtime.applicationRun.application.applicationId
     first.stepInferences(1)
-    first.driver.developerJob(START, {"width": 5, "height": 5, "mines": 3, "seed": seed})
+    first.driver.developerJob(START, {"play": "free", "width": 5, "height": 5, "mines": 3, "seed": seed})
     first.settle()
     first.developer("aiBuddy.debug.work.change@1", {"workId": "w000001", "action": "suspend"})
     board = first.read(GAME)["board"]
@@ -206,7 +206,7 @@ def test_resting_lets_optional_work_wait_but_ends_for_queued_work(makeHarness):
     harness.run("anything to do?")
     assert harness.read("aiBuddy.debug.status@1")["lifecycle"]["state"] == "resting"
 
-    harness.developer(START, {})
+    harness.developer(START, {"play": "free"})
     assert len(harness.providerPrompts()) == 1
     assert harness.state.load("aibuddy/games/sequence") == 0
     schedule = harness.read("aiBuddy.debug.schedule@1", {"now": harness.clock()})
@@ -266,7 +266,7 @@ def test_game_moves_in_a_paused_response_are_applied_only_after_continue(makeHar
     harness = makeHarness(["Corner first. <reveal>1,1</reveal>", "<stop>enough</stop>"],
                           settings={"activity": {"maxIdleSteps": 5}})
     harness.driver.setBreakBeforeInference(True)
-    harness.driver.developerJob(START, {"width": 5, "height": 5, "mines": 3, "seed": seed})
+    harness.driver.developerJob(START, {"play": "free", "width": 5, "height": 5, "mines": 3, "seed": seed})
     harness.settle()
     assert len(harness.pauses) == 1
 

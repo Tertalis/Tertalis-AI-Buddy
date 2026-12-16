@@ -1,5 +1,5 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 16
-"""AI Buddy AppPack CodeEntry (materialization Checkpoints A to H).
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 17
+"""AI Buddy AppPack CodeEntry (materialization Checkpoints A to H, rule-based Minesweeper).
 
 All AI Buddy state lives in the Application's committed Value System root
 under ``aibuddy/``, so it is saved and restored by the platform SaveBundle
@@ -17,8 +17,10 @@ State layout (schema aibuddy.state@5):
     aibuddy/work/<wNNNNNN>             one thing to do and its working information
     aibuddy/inferences/<iNNNNNN>       diagnostic inference record
     aibuddy/outbox/<oNNNNNN>           one deliberate outgoing communication
-    aibuddy/games/<gNNNNNN>            one Minesweeper game, independent of inference
-    aibuddy/rules/<rNNNNNN>            one rule: an ordered, scoped instruction
+    aibuddy/games/<gNNNNNN>            one Minesweeper game, independent of inference;
+                                       play "rules" or "free", lostBy (board before a fatal rule move)
+    aibuddy/rules/<rNNNNNN>            one rule: an ordered, scoped instruction; a Minesweeper
+                                       rule for rule-based play also has its parsed definition
     aibuddy/passive/cursor             how far passive memory processing has reviewed
     aibuddy/outbox/delivered           highest delivered outbox number
     aibuddy/debug                      debugger state of one ApplicationRun (run-scoped)
@@ -84,6 +86,7 @@ from datetime import datetime, timedelta, timezone
 from backend.application.executionScope import currentExecutionScope
 from backend.llm.executionSessions import FreshContext
 from backend.llm.llmTypes import LlmQuery
+from backend.llm.structuredMessages import LlmMessage, LlmMessages
 from backend.orchestration.cancellation import ExecutionCancelled
 from backend.values import MISSING
 
@@ -127,10 +130,13 @@ _DEFAULT_TIME_PRESSURE = [
 ]
 _STATE_LIMIT = 3
 _ACTIVITY_DEFAULTS = {"maxSteps": 100, "maxIdleSteps": 3, "movesPerStep": 3, "stepsInPrompt": 3,
-                      "investigateLosses": 1}
+                      "investigateLosses": 1, "appliesPerStep": 1}
 _RULE_SCOPES = ("general", "minesweeper", "user-input", "task")
 _PASSIVE_DEFAULTS = {"batchSize": 20, "maxCandidates": 3, "candidateLifetimeSeconds": 86400}
 _MINESWEEPER_DEFAULTS = {"width": 9, "height": 9, "mines": 10}
+# How new games are played: "rules" (each move applies a rule) or "free" (direct moves).
+_MINESWEEPER_PLAY = ("rules", "free")
+_MINESWEEPER_OPTIONS = {"play": "rules", "newGameAfterReview": True}
 _LIFECYCLE_HISTORY_LIMIT = 50
 
 # Activities: how an undertaking is processed and which category it belongs to.
@@ -157,7 +163,8 @@ _TIER_NAMES = ("interrupt directive", "user input", "important", "normal", "opti
 
 _THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.DOTALL | re.IGNORECASE)
 _ACTION_TAGS = ("say", "recall", "remember", "continue", "intend", "choose", "stop", "rest", "activity",
-                "rule", "revise", "reorder", "retire", "disregard", "react", "candidate")
+                "rule", "revise", "reorder", "retire", "disregard", "react", "candidate", "apply", "norule")
+_EMPTY_ACTIONS = ("continue", "stop", "rest", "norule")  # actions that may be written without content
 _GAME_OPS = re.compile(r"<(reveal|flag|unflag)>(.*?)</\1>", re.DOTALL | re.IGNORECASE)
 
 
@@ -360,9 +367,15 @@ def _settings(ctx) -> dict:
         if key not in _ACTIVITY_DEFAULTS or type(value) is not int or value < (0 if key == "investigateLosses" else 1):
             raise ValueError(f"Invalid aiBuddy.activity setting {key!r}.")
         activity[key] = value
-    minesweeper = dict(_MINESWEEPER_DEFAULTS)
+    minesweeper = {**_MINESWEEPER_DEFAULTS, **_MINESWEEPER_OPTIONS}
     for key, value in raw.get("minesweeper", {}).items():
-        if key not in _MINESWEEPER_DEFAULTS or type(value) is not int or value < 1:
+        if key == "play":
+            valid = value in _MINESWEEPER_PLAY
+        elif key == "newGameAfterReview":
+            valid = type(value) is bool
+        else:
+            valid = key in _MINESWEEPER_DEFAULTS and type(value) is int and value >= 1
+        if not valid:
             raise ValueError(f"Invalid aiBuddy.minesweeper setting {key!r}.")
         minesweeper[key] = value
     passive = dict(_PASSIVE_DEFAULTS)
@@ -376,12 +389,16 @@ def _settings(ctx) -> dict:
     breakpointsAtStart = raw.get("breakpointsAtStart", False)
     if type(breakpointsAtStart) is not bool:
         raise ValueError("aiBuddy.breakpointsAtStart must be true or false.")
+    ruleBreakpointsAtStart = raw.get("ruleBreakpointsAtStart", True)
+    if type(ruleBreakpointsAtStart) is not bool:
+        raise ValueError("aiBuddy.ruleBreakpointsAtStart must be true or false.")
     return {"providerName": providerName, "model": model, "providerOptions": providerOptions,
             "nativeReasoning": nativeReasoning,
             "memory": memory, "timePressure": sorted(pressure, key=lambda item: item["afterSeconds"]),
             "timePressureCategories": list(pressureCategories), "periodic": periodic,
             "intentionLifetimeSeconds": lifetime, "activity": activity, "minesweeper": minesweeper,
             "passive": passive, "breakpointsAtStart": breakpointsAtStart,
+            "ruleBreakpointsAtStart": ruleBreakpointsAtStart,
             "proactive": _proactiveSettings(ctx, raw)}
 
 
@@ -698,13 +715,20 @@ def placeMines(width: int, height: int, mines: int, seed: int, row: int, column:
     return sorted([r, c] for r, c in chosen)
 
 
-def newGame(*, gameId: str, width: int, height: int, mines: int, seed: int, now: str, workId: str | None) -> dict:
-    """Returns a new game record with every cell hidden."""
+def newGame(*, gameId: str, width: int, height: int, mines: int, seed: int, now: str, workId: str | None,
+            play: str = "free") -> dict:
+    """Returns a new game record with every cell hidden.
+
+    play is "rules" (every move applies one of AI Buddy's rules) or "free".
+    """
     if mines >= width * height:
         raise ValueError("A Minesweeper game needs fewer mines than cells.")
+    if play not in _MINESWEEPER_PLAY:
+        raise ValueError(f"Unknown Minesweeper play {play!r}.")
     return {"id": gameId, "width": width, "height": height, "mineCount": mines, "seed": seed,
             "mines": None, "visible": ["#" * width for _ in range(height)], "status": "in-progress",
-            "moves": [], "startedAt": now, "endedAt": None, "workIds": [workId] if workId else []}
+            "moves": [], "startedAt": now, "endedAt": None, "workIds": [workId] if workId else [],
+            "play": play}
 
 
 def _count(game: dict, row: int, column: int, mines: set) -> int:
@@ -819,6 +843,233 @@ def _gameSummary(game: dict) -> str:
     )
 
 
+def _gamePlay(game: dict | None) -> str | None:
+    """How a game is played: "rules" (every move applies a rule) or "free" (direct moves).
+
+    Games saved before rule-based play have no "play" field and stay free.
+    """
+    return None if game is None else game.get("play", "free")
+
+
+# ---------------------------------------------------------------------------
+# Minesweeper rule definitions (written pattern rules; matching is diagnostic only)
+#
+# During rule-based play the model itself decides which rule applies and
+# where. The engine parses and stores definitions and executes the move a
+# rule names; it never searches the board for the model. The matcher below
+# only records, for the developer, whether the named rule's pattern really
+# was on the board at that cell. That evidence is never put into a prompt.
+# ---------------------------------------------------------------------------
+
+_PATTERN_SYMBOLS = frozenset("#F.12345678n?-oRM")
+_PATTERN_MAX_SIZE = 7
+_RULE_NAME_LIMIT = 60
+_RULE_WHY_LIMIT = 400
+_RULE_CONDITIONS = {"all-hidden": "every cell is hidden"}
+_RULE_KEYS = ("name", "why", "when", "action", "symmetry", "pattern")
+
+
+class RuleDefinitionError(ValueError):
+    """A written Minesweeper rule cannot be used; the message says why.
+
+    The message is the prompt phrase "ruleDefinition.<code>" (the model reads
+    it in the next prompt), so its wording lives in prompt-parts.json5.
+    """
+
+    def __init__(self, code: str, **values):
+        self.code = code
+        self.values = values
+        super().__init__(_phrase(f"ruleDefinition.{code}", **values))
+
+
+def parseRuleDefinition(text: str, *, allowConditions: bool = False) -> dict:
+    """Parses a written Minesweeper rule.
+
+    Format (one "key: value" per line; the pattern rows follow "pattern:"):
+        name: corner one
+        why: the centre 1 has only one hidden neighbour
+        action: flag
+        symmetry: all
+        pattern:
+          ...
+          .11
+          .1M
+
+    Returns {"name", "why", "action", "symmetry", "grid"}, or, for developer
+    rules only (allowConditions), {"name", "why", "action", "condition"}.
+    Raises RuleDefinitionError with a reason a model can act on.
+    """
+    if type(text) is not str or not text.strip():
+        raise RuleDefinitionError("empty")
+    fields: dict[str, str] = {}
+    grid: list[str] = []
+    inPattern = False
+    for raw in text.strip().splitlines():
+        line = raw.strip()
+        if not line or set(line) <= {"`"}:
+            continue
+        match = re.match(r"([A-Za-z]+)\s*:\s*(.*)\Z", line)
+        if match and match.group(1).lower() in _RULE_KEYS:
+            key, value = match.group(1).lower(), match.group(2).strip()
+            if key in fields:
+                raise RuleDefinitionError("given_twice_p0", p0=key)
+            fields[key] = value
+            inPattern = key == "pattern"
+            if inPattern and value:
+                grid.append(re.sub(r"\s+", "", value))
+            continue
+        if match:
+            raise RuleDefinitionError("unknown_field_p0", p0=match.group(1))
+        if not inPattern:
+            raise RuleDefinitionError("cannot_read_p0", p0=line)
+        grid.append(re.sub(r"\s+", "", line))
+
+    name = fields.get("name", "")
+    if not name:
+        raise RuleDefinitionError("needs_name")
+    if len(name) > _RULE_NAME_LIMIT:
+        raise RuleDefinitionError("name_too_long_p0", p0=_RULE_NAME_LIMIT)
+    why = fields.get("why", "")
+    if len(why) > _RULE_WHY_LIMIT:
+        raise RuleDefinitionError("why_too_long_p0", p0=_RULE_WHY_LIMIT)
+    actionWords = fields.get("action", "").lower().split()
+    action = actionWords[0] if actionWords else None
+    if action not in (None, "reveal", "flag"):
+        raise RuleDefinitionError("bad_action")
+
+    if "when" in fields:
+        if not allowConditions:
+            raise RuleDefinitionError("conditions_reserved")
+        if "pattern" in fields or grid:
+            raise RuleDefinitionError("condition_and_pattern")
+        condition = fields["when"].lower()
+        condition = next((key for key, words in _RULE_CONDITIONS.items() if condition in (key, words)), None)
+        if condition is None:
+            raise RuleDefinitionError("unknown_condition_p0", p0=", ".join(_RULE_CONDITIONS))
+        if action not in (None, "reveal"):
+            raise RuleDefinitionError("condition_reveal_only")
+        return {"name": name, "why": why, "action": "reveal", "condition": condition}
+
+    if not grid:
+        raise RuleDefinitionError("needs_pattern")
+    if len(grid) > _PATTERN_MAX_SIZE or any(not 1 <= len(row) <= _PATTERN_MAX_SIZE for row in grid):
+        raise RuleDefinitionError("pattern_size_p0", p0=_PATTERN_MAX_SIZE)
+    if len({len(row) for row in grid}) != 1:
+        raise RuleDefinitionError("uneven_rows")
+    unknown = sorted({symbol for row in grid for symbol in row} - _PATTERN_SYMBOLS)
+    if unknown:
+        raise RuleDefinitionError("unknown_symbols_p0", p0=" ".join(unknown))
+    targets = {symbol for row in grid for symbol in row if symbol in "RM"}
+    if not targets:
+        raise RuleDefinitionError("needs_target")
+    if len(targets) > 1:
+        raise RuleDefinitionError("one_target_kind")
+    implied = "reveal" if targets == {"R"} else "flag"
+    if action is not None and action != implied:
+        raise RuleDefinitionError("action_mismatch_p0_p1", p0=action, p1=targets.pop())
+    symmetry = fields.get("symmetry", "all").lower() or "all"
+    symmetry = {"yes": "all", "any": "all", "no": "none", "exact": "none"}.get(symmetry, symmetry)
+    if symmetry not in ("all", "none"):
+        raise RuleDefinitionError("bad_symmetry")
+    return {"name": name, "why": why, "action": implied, "symmetry": symmetry, "grid": grid}
+
+
+def ruleDefinitionText(definition: dict) -> str:
+    """The canonical written form of a definition (what parseRuleDefinition reads back)."""
+    lines = [f"name: {definition['name']}"]
+    if definition.get("why"):
+        lines.append(f"why: {definition['why']}")
+    if definition.get("condition"):
+        lines += [f"when: {_RULE_CONDITIONS[definition['condition']]}", f"action: {definition['action']}"]
+        return "\n".join(lines)
+    lines += [f"action: {definition['action']}", f"symmetry: {definition['symmetry']}", "pattern:"]
+    return "\n".join(lines + list(definition["grid"]))
+
+
+def _ruleTitle(rule: dict) -> str:
+    definition = rule.get("definition")
+    return definition["name"] if definition else rule["id"]
+
+
+def _rotate(grid: list[str]) -> list[str]:
+    """Rotates a pattern a quarter turn clockwise."""
+    height = len(grid)
+    return ["".join(grid[height - 1 - r][c] for r in range(height)) for c in range(len(grid[0]))]
+
+
+def patternVariants(definition: dict) -> list[list[str]]:
+    """The distinct orientations a pattern rule matches in."""
+    grid = list(definition["grid"])
+    if definition.get("symmetry") == "none":
+        return [grid]
+    variants = []
+    for start in (grid, [row[::-1] for row in grid]):
+        current = start
+        for _turn in range(4):
+            if current not in variants:
+                variants.append(current)
+            current = _rotate(current)
+    return variants
+
+
+def _symbolMatches(symbol: str, value: str | None) -> bool:
+    """value is a visible board cell, or None outside the board."""
+    if symbol == "?":
+        return True
+    if value is None:
+        return symbol == "-"
+    if symbol == "-":
+        return False
+    if symbol in "#RM":
+        return value == "#"
+    if symbol == "n":
+        return value in "12345678"
+    if symbol == "o":
+        return value == "." or value in "12345678"
+    return value == symbol
+
+
+def ruleTargets(definition: dict, visible: list[str]) -> set[tuple[int, int]]:
+    """Cells (1-based) where the rule's target lies wherever its pattern is on the board.
+
+    Developer diagnostics only: never offered to the model.
+    """
+    height, width = len(visible), len(visible[0]) if visible else 0
+    if definition.get("condition") == "all-hidden":
+        if all(set(line) <= {"#"} for line in visible):
+            return {(r, c) for r in range(1, height + 1) for c in range(1, width + 1)}
+        return set()
+    targets = set()
+    for grid in patternVariants(definition):
+        rows, columns = len(grid), len(grid[0])
+        for top in range(2 - rows, height + 1):
+            for left in range(2 - columns, width + 1):
+                found = []
+                for dr, line in enumerate(grid):
+                    for dc, symbol in enumerate(line):
+                        r, c = top + dr, left + dc
+                        value = visible[r - 1][c - 1] if 1 <= r <= height and 1 <= c <= width else None
+                        if not _symbolMatches(symbol, value):
+                            break
+                        if symbol in "RM":
+                            found.append((r, c))
+                    else:
+                        continue
+                    break
+                else:
+                    targets.update(found)
+    return targets
+
+
+def _randomHiddenCell(game: dict) -> tuple[int, int] | None:
+    """A deterministic pseudo-random hidden cell (for a rule whose cell is chosen at random)."""
+    hidden = [(r, c) for r in range(1, game["height"] + 1) for c in range(1, game["width"] + 1)
+              if game["visible"][r - 1][c - 1] == "#"]
+    if not hidden:
+        return None
+    return random.Random(f"{game['seed']}:random:{len(game['moves'])}").choice(hidden)
+
+
 # ---------------------------------------------------------------------------
 # Rules (ordered, scoped instructions; protected unless editable)
 # ---------------------------------------------------------------------------
@@ -846,32 +1097,49 @@ def _ruleScopeFor(work: dict) -> str:
 
 
 def _newRule(
-    transaction, *, text: str, scope: str, editable: bool, origin: dict, now: str, order: float | None = None
+    transaction, *, text: str, scope: str, editable: bool, origin: dict, now: str, order: float | None = None,
+    definition: dict | None = None,
 ) -> str:
-    """Establishes one rule; without an order it goes after the rules of its scope."""
+    """Establishes one rule; without an order it goes after the rules of its scope.
+
+    A Minesweeper rule for rule-based play carries its parsed definition; its
+    text is then the canonical written form of that definition.
+    """
     if scope not in _RULE_SCOPES:
         raise ValueError(f"Unknown rule scope {scope!r}; expected one of {', '.join(_RULE_SCOPES)}.")
+    if definition is not None:
+        text = ruleDefinitionText(definition)
     if type(text) is not str or not text.strip():
         raise ValueError("A rule needs text.")
     if order is None:
         orders = [rule["order"] for rule in _rules(transaction) if rule["scope"] == scope]
         order = (max(orders) if orders else 0) + 10
     ruleId, address = _allocate(transaction, "rule")
-    transaction.set(
-        address,
-        {
-            "id": ruleId,
-            "text": text.strip(),
-            "scope": scope,
-            "order": order,
-            "editable": editable,
-            "active": True,
-            "createdAt": now,
-            "origin": origin,
-            "revisions": [],
-        },
-    )
+    record = {
+        "id": ruleId,
+        "text": text.strip(),
+        "scope": scope,
+        "order": order,
+        "editable": editable,
+        "active": True,
+        "createdAt": now,
+        "origin": origin,
+        "revisions": [],
+    }
+    if definition is not None:
+        record["definition"] = definition
+    transaction.set(address, record)
     return ruleId
+
+
+def _looksLikeDefinition(text) -> bool:
+    """Developer text in the minesweeper scope is a definition when it has a pattern or condition line."""
+    return type(text) is str and re.search(r"(?im)^\s*(pattern|when)\s*:", text) is not None
+
+
+def _playRules(view) -> list[dict]:
+    """Active Minesweeper rules that rule-based play can apply (those with a definition), in order."""
+    return [rule for rule in _rules(view) if rule["scope"] == "minesweeper" and rule.get("definition")]
 
 
 def _orderBetween(displayed: list[dict], moving: dict, position: int) -> float:
@@ -899,16 +1167,52 @@ def _numbered(text: str) -> tuple[int, str] | None:
     return (int(match.group(1)), match.group(2).strip()) if match else None
 
 
-def _seedRules(ctx, transaction, now: str) -> list[str]:
-    """Establishes the AppPack's initial developer rules (protected unless marked editable)."""
+def _seedRules(ctx, transaction, now: str, *, base: bool = False) -> list[str]:
+    """Establishes the AppPack's initial developer rules (protected unless marked editable).
+
+    Plain text entries are seeded when an instance is created (or migrated to
+    rules). An entry with "definition" (lines of a written Minesweeper rule)
+    is a base rule for rule-based play with a stable "baseId"; base=True seeds
+    those that are missing, when a rules game is first prepared. A base rule
+    is seeded once per instance: an existing rule with its baseId, retired or
+    not, is never recreated.
+    """
     path = ctx.packRoot / "rules.json"
     if not path.exists():
         return []
     entries = ctx.io.readJson(path).get("rules")
     if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
         raise ValueError('pack rules.json must be {"rules": [{"text": ..., "scope": ..., "editable": ...}, ...]}.')
+    existing = {rule["origin"].get("baseId") for rule in _rules(transaction, includeRetired=True)}
     created = []
     for entry in entries:
+        baseId = entry.get("baseId")
+        if ("definition" in entry) != base:
+            continue
+        if base:
+            if type(baseId) is not str or not baseId:
+                raise ValueError("pack rules.json: a rule with a definition needs a baseId.")
+            if baseId in existing:
+                continue
+            lines = entry["definition"]
+            text = "\n".join(lines) if isinstance(lines, list) else lines
+            try:
+                definition = parseRuleDefinition(text, allowConditions=True)
+            except RuleDefinitionError as error:
+                raise ValueError(f"pack rules.json: base rule {baseId!r}: {error}.") from error
+            created.append(
+                _newRule(
+                    transaction,
+                    text="",
+                    scope=entry.get("scope", "minesweeper"),
+                    editable=bool(entry.get("editable", False)),
+                    origin={"by": "developer", "source": "pack rules.json", "baseId": baseId},
+                    now=now,
+                    definition=definition,
+                )
+            )
+            existing.add(baseId)
+            continue
         created.append(
             _newRule(
                 transaction,
@@ -1103,10 +1407,95 @@ def _originPhrase(work: dict) -> str:
     return _phrase("originPhrase.this_was_established_for_you")
 
 
+def _playRuleRow(rule: dict, number: int, showProtection: bool) -> dict:
+    """One numbered rule of rule-based play: its name, then its definition, indented.
+
+    Protection is shown only where rules can be changed (rule writing, loss
+    review); in a play step it does not help choose a rule.
+    """
+    definition = rule["definition"]
+    protection = "" if rule["editable"] or not showProtection else _phrase("rules.protected")
+    body = ruleDefinitionText(definition).splitlines()[1:]
+    if definition.get("condition"):
+        body.append(_phrase("rulePlay.random_cell_p0", p0=number))
+    return {"number": number, "text": "\n".join([definition["name"] + protection, *("   " + line for line in body)]),
+            "protection": ""}
+
+
+def _ruleMoveLines(moves: list[dict]) -> list[str]:
+    """Recent moves of a rules game, naming the rule each move applied."""
+    lines = []
+    for move in moves:
+        who = "you" if move["by"] == "ai-buddy" else move["by"]
+        if move.get("ruleName"):
+            lines.append(_phrase("rulePlay.move_p0_p1_p2_p3_p4_p5", p0=move["op"], p1=move["row"], p2=move["column"],
+                                 p3=move["ruleName"], p4=who, p5=move["outcome"]))
+        else:
+            lines.append(_phrase("situationLines.p0_p1_p2_p3_p4", p0=move["op"], p1=move["row"], p2=move["column"],
+                                 p3=who, p4=move["outcome"]))
+    return lines
+
+
+def _rulePlaySituation(work: dict, related: dict) -> list[str]:
+    """Situation of rule-based play: a play step, a rule-writing step or the review of a loss."""
+    rulePlay = related["rulePlay"]
+    if rulePlay["phase"] == "review":
+        game = related["investigatedGame"]
+        lost = game.get("lostBy")
+        if lost and lost.get("ruleName"):
+            lines = [_phrase("rulePlay.lost_p0_p1_p2_p3_p4", p0=game["id"], p1=lost["ruleName"], p2=lost["row"],
+                             p3=lost["column"], p4=lost["op"])]
+        elif lost:
+            lines = [_phrase("rulePlay.lost_without_rule_p0_p1_p2", p0=game["id"], p1=lost["row"], p2=lost["column"])]
+        else:
+            lines = [_phrase("situationLines.you_lost_minesweeper_game_p0", p0=game["id"]) + "."]
+        if lost:
+            before = {**game, "visible": lost["visibleBefore"]}
+            lines += [_phrase("rulePlay.board_before_loss"), *renderBoard(before)]
+            marked = [list(line) for line in lost["visibleBefore"]]
+            marked[lost["row"] - 1][lost["column"] - 1] = "*"
+            lines += [_phrase("rulePlay.board_with_mines"),
+                      *renderBoard({**before, "visible": ["".join(line) for line in marked]}, showMines=True)]
+            if lost.get("ruleText"):
+                lines += [_phrase("rulePlay.rule_applied"), *("   " + line for line in lost["ruleText"].splitlines())]
+            if lost.get("thinking"):
+                lines.append(_phrase("rulePlay.thinking_then_p0", p0=lost["thinking"]))
+        else:
+            lines += [_phrase("situationLines.investigate_the_reasoning_or_rule_that_led_to_it_the_ga"),
+                      *renderBoard(game, showMines=True)]
+        lines += [_phrase("rulePlay.review"), _phrase("rulePlay.legend"), _phrase("rulePlay.format")]
+        if rulePlay.get("newGameAfterReview"):
+            lines.append(_phrase("rulePlay.new_game_after_review"))
+        return lines
+
+    game = related["game"]
+    lines = [
+        _phrase("rulePlay.playing"),  # who started the game does not help choose a rule
+        _gameSummary(game) + ".",
+        _phrase("situationLines.rules_revealing_a_cell_uncovers_it_a_number_shows_how_m"),
+    ]
+    if rulePlay["phase"] == "write-rule":
+        lines += [_phrase("rulePlay.no_rule_fits_p0", p0=rulePlay.get("noRuleReason") or _phrase("rulePlay.no_reason")),
+                  _phrase("rulePlay.write_rule"), _phrase("rulePlay.format")]
+    else:
+        lines.append(_phrase("rulePlay.how_to_play"))
+    lines += [_phrase("rulePlay.legend"),
+              _phrase("situationLines.board_hidden_f_flagged_no_neighbouring_mines_digits_cou"), *renderBoard(game)]
+    moves = game["moves"][-8:]
+    if moves:
+        lines.append(_phrase("situationLines.most_recent_moves_oldest_first"))
+        lines.extend(_ruleMoveLines(moves))
+    if work["purpose"]:
+        lines.append(_phrase("situationLines.note_p0", p0=work["purpose"]))
+    return lines
+
+
 def _situationLines(work: dict, byId: dict, related: dict) -> list[str]:
     """Describes what this undertaking is about."""
     kind = work["kind"]
     lines = [_phrase("situationLines.situation")]
+    if related.get("rulePlay") is not None:
+        return lines + _rulePlaySituation(work, related)
     if kind == "process-user-input":
         messages = [byId[identifier] for identifier in work["inputExperienceIds"]]
         lateIds = {item["experienceId"] for item in work["amendments"] if item.get("afterStart")}
@@ -1277,12 +1666,19 @@ def _stepLines(steps: list[dict], byId: dict, limit: int | None = None) -> list[
         for intended in step.get("intended", []):
             lines.append(_phrase("stepLines.you_set_yourself_something_to_do_later_p0", p0=intended["purpose"]))
         for move in step.get("gameMoves", []):
+            if move.get("ruleName") or move.get("op") == "apply":
+                where = _phrase("stepLines.p0_p1", p0=move["row"], p1=move["column"]) if move.get("row") else "-"
+                lines.append(_phrase("stepLines.you_applied_rule_p0_at_p1_p2_p3", p0=move.get("ruleName") or
+                                     move.get("cell", "?"), p1=where, p2=move["op"], p3=move["outcome"]))
+                continue
             where = (
                 _phrase("stepLines.p0_p1", p0=move["row"], p1=move["column"])
                 if move.get("row")
                 else repr(move.get("cell"))
             )
             lines.append(_phrase("stepLines.you_played_p0_p1_p2", p0=move["op"], p1=where, p2=move["outcome"]))
+        if step.get("noRule") is not None:
+            lines.append(_phrase("stepLines.no_rule_fits_p0", p0=step["noRule"] or _phrase("rulePlay.no_reason")))
         if step.get("rested"):
             lines.append(_phrase("stepLines.you_chose_to_rest"))
         for change in step.get("ruleChanges", []):
@@ -1435,6 +1831,22 @@ _PHRASE_FIELDS.update({
     "conversation.context": ["p0", "p1"], "conversation.guidance": [],
     "conversation.previous": ["p0"], "conversation.closing": [],
     "conversation.undelivered": ["p0", "p1", "p2"],
+    "rulePlay.playing": [], "rulePlay.how_to_play": [], "rulePlay.legend": [], "rulePlay.format": [],
+    "rulePlay.random_cell_p0": ["p0"], "rulePlay.move_p0_p1_p2_p3_p4_p5": ["p0", "p1", "p2", "p3", "p4", "p5"],
+    "rulePlay.no_rule_fits_p0": ["p0"], "rulePlay.write_rule": [],
+    "rulePlay.lost_p0_p1_p2_p3_p4": ["p0", "p1", "p2", "p3", "p4"],
+    "rulePlay.lost_without_rule_p0_p1_p2": ["p0", "p1", "p2"],
+    "rulePlay.board_before_loss": [], "rulePlay.board_with_mines": [], "rulePlay.rule_applied": [],
+    "rulePlay.thinking_then_p0": ["p0"], "rulePlay.review": [], "rulePlay.new_game_after_review": [],
+    "stepLines.you_applied_rule_p0_at_p1_p2_p3": ["p0", "p1", "p2", "p3"], "stepLines.no_rule_fits_p0": ["p0"],
+    "rulePlay.no_reason": [],
+    "applyRefused.no_such_rule_p0": ["p0"], "applyRefused.rule_unavailable_p0": ["p0"],
+    "applyRefused.no_hidden_cell": [], "applyRefused.needs_cell_p0": ["p0"],
+    **{f"ruleDefinition.{code}": re.findall(r"(?<=_)p\d", code) for code in (
+        "empty", "given_twice_p0", "unknown_field_p0", "cannot_read_p0", "needs_name", "name_too_long_p0",
+        "why_too_long_p0", "bad_action", "conditions_reserved", "condition_and_pattern", "unknown_condition_p0",
+        "condition_reveal_only", "needs_pattern", "pattern_size_p0", "uneven_rows", "unknown_symbols_p0",
+        "needs_target", "one_target_kind", "action_mismatch_p0_p1", "bad_symmetry")},
 })
 _PROMPT_SOURCES = frozenset(
     (
@@ -1456,7 +1868,8 @@ _PROMPT_SOURCES = frozenset(
         "latestExperiences",
     )
 )
-_PROMPT_SCALARS = frozenset(("name", "summary", "now", "movesPerStep", "ruleScope", "maxCandidates", "style"))
+_PROMPT_SCALARS = frozenset(("name", "summary", "now", "movesPerStep", "appliesPerStep", "ruleScope", "maxCandidates",
+                             "style"))
 _PROMPT_FACTS = frozenset(
     (
         "hasPersonalMemories",
@@ -1468,6 +1881,9 @@ _PROMPT_FACTS = frozenset(
         "hasRules",
         "hasStyle",
         "canStartActivity",
+        "minesweeperRules",
+        "playsByRules",
+        "writesPatternRules",
     )
 )
 _ROW_FIELDS = frozenset(("text", "number", "protection"))
@@ -1645,6 +2061,10 @@ class _PromptBundle:
                         prerequisites.add(
                             "situation" if context["facts"]["isActivity"] or "choose" in actions else "activity"
                         )
+                    if actions & {"apply"}:
+                        prerequisites.add("rules")
+                    if actions & {"apply", "norule"}:
+                        prerequisites.add("situation")
                     if not prerequisites <= available:
                         return ""
                     text = visit(node["text"], depth + 1)
@@ -1817,10 +2237,13 @@ def _activeContext(
     ruleScope,
     retrievalEnabled=True,
     latestExperiences=None,
+    appliesPerStep=1,
 ):
     game = related.get("game")
+    rulePlay = related.get("rulePlay")
     isActivity = work["kind"] == "minesweeper"
-    gameAvailable = game is not None and work["kind"] in ("minesweeper", "process-user-input")
+    gameAvailable = (game is not None and _gamePlay(game) == "free"
+                     and work["kind"] in ("minesweeper", "process-user-input"))
     eligible = {"say", "remember", "intend", "rule"}
     if work["kind"] == "choice":
         eligible.add("choose")
@@ -1838,6 +2261,17 @@ def _activeContext(
         eligible.update(("recall", "continue"))
     if work["kind"] == "initiate-conversation":
         eligible.intersection_update({"say", "remember", "recall", "continue", "rest"})
+    if rulePlay is not None:
+        # Rule-based play: play steps only apply rules; rules change only in rule work.
+        eligible.difference_update(("rule", "disregard", "revise", "reorder", "retire", "reveal", "flag", "unflag"))
+        if rulePlay["phase"] == "play":
+            eligible.update(("apply", "norule") if rules else ("norule",))
+        else:
+            eligible.add("rule")
+            if rules:
+                eligible.update(("revise", "retire"))
+        if rulePlay.get("newGameAfterReview"):
+            eligible.discard("activity")  # the next game starts by itself
     sources = {name: _source() for name in _PROMPT_SOURCES}
     sources["thinkingProtocol"] = _source([_phrase("thinking.protocol")])
     sources["latestExperiences"] = (latestExperiences or {"source": _source([_phrase("thinking.latest.unsupplied")])})["source"]
@@ -1865,6 +2299,7 @@ def _activeContext(
         sources[name] = _source([describeMaterial(item) for item in items], [item["id"] for item in items])
     sources["rules"] = _source(
         [
+            _playRuleRow(rule, number, rulePlay["phase"] != "play") if rulePlay is not None else
             {
                 "number": number,
                 "text": rule["text"],
@@ -1897,6 +2332,7 @@ def _activeContext(
             "summary": personality["summary"],
             "now": now,
             "movesPerStep": movesPerStep,
+            "appliesPerStep": appliesPerStep,
             "ruleScope": ruleScope,
             "maxCandidates": 0,
             "style": personality.get("communicationStyle", ""),
@@ -1911,6 +2347,9 @@ def _activeContext(
             "hasRules": bool(rules),
             "hasStyle": bool(personality.get("communicationStyle")),
             "canStartActivity": canStartActivity,
+            "minesweeperRules": rulePlay is not None,
+            "playsByRules": rulePlay is not None and rulePlay["phase"] == "play",
+            "writesPatternRules": rulePlay is not None and rulePlay["phase"] != "play",
         },
         "eligible": sorted(eligible),
         "sources": sources,
@@ -1939,6 +2378,7 @@ def buildPrompt(
     ruleScope: str = "general",
     retrievalEnabled=True,
     latestExperiences=None,
+    appliesPerStep: int = 1,
 ):
     """Build text and evidence using the current run's ordered active template."""
     context = _activeContext(**locals())
@@ -1973,6 +2413,7 @@ def buildPassivePrompt(
                 "summary": personality["summary"],
                 "now": now,
                 "movesPerStep": 0,
+                "appliesPerStep": 0,
                 "ruleScope": "general",
                 "maxCandidates": settings["passive"]["maxCandidates"],
                 "style": personality.get("communicationStyle", ""),
@@ -2033,7 +2474,7 @@ def interpretResult(rawText: str, *, contract: str = RESULT_CONTRACT) -> dict:
         # A command's content is data: never search it for another executable tag.
         if tag in ("reveal", "flag", "unflag"):
             result["gameMoves"].append({"op": tag, "cell": value})
-        elif value or tag in ("continue", "stop", "rest"):
+        elif value or tag in _EMPTY_ACTIONS:
             result[{"say": "communications", "recall": "recalls"}.get(tag, tag)].append(value)
         actionParts.append(remaining[:end])
         remaining = remaining[end:].lstrip()
@@ -2065,7 +2506,7 @@ def _interpretActions(rawText: str, contract: str) -> dict:
     for tag in _ACTION_TAGS:
         pattern = re.compile(rf"<{tag}>(.*?)</{tag}>|<{tag}\s*/>", re.DOTALL | re.IGNORECASE)
         found = [(match.group(1) or "").strip() for match in pattern.finditer(remainder)]
-        actions[tag] = found if tag in ("continue", "stop", "rest") else [text for text in found if text]
+        actions[tag] = found if tag in _EMPTY_ACTIONS else [text for text in found if text]
         remainder = pattern.sub("", remainder)
         if re.search(rf"<{tag}>", remainder, re.IGNORECASE):
             warnings.append(f"unclosed-{tag}-ignored")
@@ -2087,6 +2528,8 @@ def _interpretActions(rawText: str, contract: str) -> dict:
         "disregard": actions["disregard"],
         "react": actions["react"],
         "candidate": actions["candidate"],
+        "apply": actions["apply"],
+        "norule": actions["norule"],
         "gameMoves": gameMoves,
         "thinking": remainder.strip(),
         "warnings": warnings,
@@ -2476,7 +2919,7 @@ def prepareCycle(ctx, payload):
                 **{
                     key: value
                     for key, value in work.get("gameParams", {}).items()
-                    if key in ("width", "height", "mines")
+                    if key in ("width", "height", "mines", "play")
                 },
             }
             gameId, gameAddress = _allocate(transaction, "game")
@@ -2491,6 +2934,7 @@ def prepareCycle(ctx, payload):
                 seed=seed,
                 now=now,
                 workId=work["id"],
+                play=params["play"],
             )
             transaction.set(gameAddress, game)
         elif work["id"] not in game["workIds"]:
@@ -2519,6 +2963,17 @@ def prepareCycle(ctx, payload):
         queryParts = ["minesweeper game lost"]
     if game is not None:
         related["game"] = game
+    # Rule-based play: a play step applies a rule, a rule-writing step writes one,
+    # and the review of a lost game revises them. Writing and review are "rule work".
+    rulePlay = None
+    if work["kind"] == "minesweeper" and _gamePlay(game) == "rules":
+        rulePlay = {"phase": work.get("rulePhase", "play"), "noRuleReason": work.get("noRuleReason")}
+    elif work["kind"] == "investigation" and _gamePlay(related["investigatedGame"]) == "rules":
+        rulePlay = {"phase": "review", "newGameAfterReview": settings["minesweeper"]["newGameAfterReview"]}
+    if rulePlay is not None:
+        _seedRules(ctx, transaction, now, base=True)
+        related["rulePlay"] = rulePlay
+    ruleWork = rulePlay is not None and rulePlay["phase"] in ("write-rule", "review")
     if work["purpose"]:
         queryParts.append(work["purpose"])
     query = " ".join(queryParts)
@@ -2544,10 +2999,16 @@ def prepareCycle(ctx, payload):
     canStartActivity = work["kind"] != "minesweeper" and not any(
         item["kind"] == "minesweeper" for item in _openWork(transaction)
     )
-    gameMovesAvailable = game is not None and work["kind"] in ("minesweeper", "process-user-input")
-    scopes = _ruleScopes(work, gameMovesAvailable)
-    rules = [rule for rule in _rules(transaction) if rule["scope"] in scopes]
-    ruleScope = _ruleScopeFor(work)
+    gameMovesAvailable = (game is not None and _gamePlay(game) == "free"
+                          and work["kind"] in ("minesweeper", "process-user-input"))
+    if rulePlay is not None:
+        scopes = ["minesweeper"]
+        rules = _playRules(transaction)
+        ruleScope = "minesweeper"
+    else:
+        scopes = _ruleScopes(work, gameMovesAvailable)
+        rules = [rule for rule in _rules(transaction) if rule["scope"] in scopes]
+        ruleScope = _ruleScopeFor(work)
     prompt, rendering = buildPrompt(
         personality=personality,
         now=now,
@@ -2563,6 +3024,7 @@ def prepareCycle(ctx, payload):
         timeLines=timeLines,
         notices=notices,
         movesPerStep=settings["activity"]["movesPerStep"],
+        appliesPerStep=settings["activity"]["appliesPerStep"],
         stepsInPrompt=settings["activity"]["stepsInPrompt"],
         canStartActivity=canStartActivity,
         rules=rules,
@@ -2590,7 +3052,8 @@ def prepareCycle(ctx, payload):
         {
             "id": inferenceId,
             "workId": work["id"],
-            "purpose": work["kind"] if not work["steps"] else "continuation",
+            "purpose": ("write-rule" if rulePlay is not None and rulePlay["phase"] == "write-rule"
+                        else work["kind"] if not work["steps"] else "continuation"),
             "continuation": len(work["steps"]),
             "state": "prepared",
             "preparedAt": now,
@@ -2619,6 +3082,8 @@ def prepareCycle(ctx, payload):
                 "ruleIds": [rule["id"] for rule in rules],
                 "ruleScopes": scopes,
                 "ruleScope": ruleScope,
+                "rulePlay": rulePlay,
+                "ruleWork": ruleWork,
             },
             "interventions": [],
         },
@@ -2947,6 +3412,52 @@ def _inferenceMetrics(metadata, firstGenerationNs, firstGenerationKind) -> dict:
     }
 
 
+def _applyRule(transaction, game: dict, text: str, shownRuleIds: list, *, now: str, inferenceId: str,
+               thinking: str) -> tuple[dict, dict]:
+    """Applies "N: row,column" (rule N as numbered in the prompt) to the game.
+
+    The move the rule names is made where the model said, without checking
+    that the rule's pattern is there; whether it was is recorded only as
+    developer evidence (ruleMatched). A loss records the board as it was
+    before the move, for the review. Returns (game, step move entry).
+    """
+    parsed = _numbered(text)
+
+    def refused(reason, rule=None):
+        entry = {"op": rule["definition"]["action"] if rule and rule.get("definition") else "apply", "cell": text,
+                 "row": None, "column": None, "outcome": f"illegal: {reason}"}
+        if rule is not None:
+            entry.update(ruleId=rule["id"], ruleName=_ruleTitle(rule), rule=parsed[0])
+        return game, entry
+
+    if parsed is None or not 1 <= parsed[0] <= len(shownRuleIds):
+        named = text.split(":")[0].strip()
+        return refused(_phrase("applyRefused.no_such_rule_p0", p0=named))
+    rule = _load(transaction, _addressOf(shownRuleIds[parsed[0] - 1]))
+    if rule is None or not rule["active"] or not rule.get("definition"):
+        return refused(_phrase("applyRefused.rule_unavailable_p0", p0=parsed[0]))
+    definition = rule["definition"]
+    if definition.get("condition"):
+        cell = _randomHiddenCell(game)
+        if cell is None:
+            return refused(_phrase("applyRefused.no_hidden_cell"), rule)
+    else:
+        cell = _parseCell(parsed[1])
+        if cell is None:
+            return refused(_phrase("applyRefused.needs_cell_p0", p0=parsed[0]), rule)
+    matched = cell in ruleTargets(definition, game["visible"])
+    before = list(game["visible"])
+    game, outcome = applyMove(game, definition["action"], cell[0], cell[1], now=now, by="ai-buddy")
+    game["moves"][-1].update(inferenceId=inferenceId, ruleId=rule["id"], ruleName=definition["name"],
+                             ruleMatched=matched)
+    if game["status"] == "lost" and outcome.startswith("hit a mine"):
+        game["lostBy"] = {"row": cell[0], "column": cell[1], "op": definition["action"], "ruleId": rule["id"],
+                          "ruleName": definition["name"], "ruleText": rule["text"], "visibleBefore": before,
+                          "thinking": thinking, "inferenceId": inferenceId}
+    return game, {"op": definition["action"], "cell": text, "row": cell[0], "column": cell[1], "outcome": outcome,
+                  "rule": parsed[0], "ruleId": rule["id"], "ruleName": definition["name"], "ruleMatched": matched}
+
+
 def processInference(ctx, payload):
     """Processes the raw output of a generated inference: the actions in it.
 
@@ -2965,7 +3476,12 @@ def processInference(ctx, payload):
     rawText = inference["rawOutput"]
     durationNs = inference["timing"].get("durationNs", 0)
     try:
-        interpretation = interpretResult(rawText, contract=inference.get("resultContract", LEGACY_RESULT_CONTRACT))
+        if inference.get("acceptedUnchecked"):
+            # The developer accepted an invalid response: closed known actions anywhere are acted on.
+            interpretation = _interpretActions(rawText, inference.get("resultContract", LEGACY_RESULT_CONTRACT))
+            interpretation["warnings"].append("accepted-without-format-check")
+        else:
+            interpretation = interpretResult(rawText, contract=inference.get("resultContract", LEGACY_RESULT_CONTRACT))
     except ThinkingFormatError as error:
         digest = _sha256(rawText)
         if inference.get("formatErrorOutputSha256") != digest:
@@ -3142,6 +3658,34 @@ def processInference(ctx, payload):
                 )
             transaction.set(_addressOf(game["id"]), game)
 
+    rulePlay = inference["inputs"].get("rulePlay")
+    rulePhase = None if rulePlay is None else rulePlay["phase"]
+    writesDefinitions = bool(inference["inputs"].get("ruleWork"))
+    noRule = None
+    if rulePhase == "play":
+        shownRuleIds = (inference["inputs"].get("ruleIds", []) if rendering is None
+                        else rendering["shown"].get("rules", []))
+        playable = game is not None and game["id"] == inference["inputs"].get("gameId")
+        if interpretation["apply"] and not playable:
+            warnings.append("apply-game-not-available-ignored")
+        elif interpretation["apply"]:
+            for index, text in enumerate(interpretation["apply"]):
+                if index >= settings["activity"]["appliesPerStep"]:
+                    warnings.append("applies-beyond-limit-ignored")
+                    break
+                if game["status"] != "in-progress":
+                    warnings.append("moves-after-game-end-ignored")
+                    break
+                game, move = _applyRule(transaction, game, text, shownRuleIds, now=endedAt,
+                                        inferenceId=inference["id"], thinking=interpretation["thinking"])
+                gameMoves.append(move)
+            transaction.set(_addressOf(game["id"]), game)
+        if interpretation["norule"]:
+            if gameMoves:
+                warnings.append("norule-with-apply-ignored")
+            else:
+                noRule = interpretation["norule"][0]
+
     investigationId = None
     if (
         game is not None
@@ -3199,7 +3743,22 @@ def processInference(ctx, payload):
                 )
                 continue
             revision = {"at": endedAt, "by": "ai-buddy", "inferenceId": inference["id"], "action": action}
-            if action == "revise":
+            if action == "revise" and rest and (writesDefinitions or current.get("definition")):
+                try:
+                    definition = parseRuleDefinition(rest)
+                except RuleDefinitionError as error:
+                    warnings.append("rule-definition-invalid-ignored")
+                    ruleChanges.append({"action": action, "ruleId": current["id"], "applied": False,
+                                        "outcome": f"rule '{_ruleTitle(current)}' was not revised: {error}"})
+                    continue
+                updated = {
+                    **current,
+                    "definition": definition,
+                    "text": ruleDefinitionText(definition),
+                    "revisions": [*current["revisions"], {**revision, "previousText": current["text"]}],
+                }
+                outcome = f"rule '{_ruleTitle(current)}' revised; it is now '{definition['name']}'"
+            elif action == "revise":
                 if not rest:
                     warnings.append("rule-revision-empty-ignored")
                     continue
@@ -3240,6 +3799,15 @@ def processInference(ctx, payload):
         }
         if work.get("investigates"):
             origin["investigates"] = work["investigates"]
+        definition = None
+        if writesDefinitions:
+            try:
+                definition = parseRuleDefinition(text)
+            except RuleDefinitionError as error:
+                warnings.append("rule-definition-invalid-ignored")
+                ruleChanges.append({"action": "establish", "ruleId": None, "applied": False,
+                                    "outcome": f"rule not established: {error}"})
+                continue
         ruleId = _newRule(
             transaction,
             text=text,
@@ -3247,9 +3815,11 @@ def processInference(ctx, payload):
             editable=True,
             origin=origin,
             now=endedAt,
+            definition=definition,
         )
+        described = f"'{definition['name']}'" if definition else text
         ruleChanges.append(
-            {"action": "establish", "ruleId": ruleId, "applied": True, "outcome": f"new rule {ruleId}: {text}"}
+            {"action": "establish", "ruleId": ruleId, "applied": True, "outcome": f"new rule {ruleId}: {described}"}
         )
 
     lifecycleChange = None
@@ -3329,6 +3899,8 @@ def processInference(ctx, payload):
         "ruleChanges": ruleChanges,
         "disregarded": disregarded,
         "investigationId": investigationId,
+        **({"rulePhase": rulePhase} if rulePhase is not None else {}),
+        **({"noRule": noRule} if noRule is not None else {}),
     }
     updated = {
         **work,
@@ -3339,8 +3911,19 @@ def processInference(ctx, payload):
     gameStatus = None
     if work["kind"] == "minesweeper":
         activitySettings = settings["activity"]
-        progressed = any(not move["outcome"].startswith("illegal") for move in gameMoves)
-        idleSteps = 0 if progressed else work.get("idleSteps", 0) + 1
+        if rulePhase == "write-rule":
+            progressed = any(change["applied"] and change["action"] in ("establish", "revise")
+                             for change in ruleChanges)
+        else:
+            progressed = any(not move["outcome"].startswith("illegal") for move in gameMoves)
+        if noRule is not None:
+            idleSteps = work.get("idleSteps", 0)  # handing over to rule writing is neither progress nor idling
+        else:
+            idleSteps = 0 if progressed else work.get("idleSteps", 0) + 1
+        if rulePhase == "play" and noRule is not None:
+            updated.update(rulePhase="write-rule", noRuleReason=noRule)
+        elif rulePhase == "write-rule":
+            updated.update(rulePhase="play", noRuleReason=None)
         gameStatus = _load(transaction, _addressOf(work["gameId"]))["status"]
         if gameStatus in ("won", "lost"):
             reason = f"game-{gameStatus}"
@@ -3373,6 +3956,20 @@ def processInference(ctx, payload):
             _closeWork(transaction, updated, state="completed", reason=reason, at=endedAt)
             workState = "completed"
 
+    nextGameWorkId = None
+    if rulePhase == "review" and workState == "completed" and settings["minesweeper"]["newGameAfterReview"]:
+        lostGame = _load(transaction, _addressOf(work["investigates"]))
+        previousWork = _work(transaction, lostGame["workIds"][-1]) if lostGame["workIds"] else None
+        nextGameWorkId, _created = _establishActivity(
+            transaction,
+            "minesweeper",
+            now=endedAt,
+            origin={"by": "orchestration", "afterReview": work["id"], "previousGameId": lostGame["id"]},
+            important=bool(previousWork and previousWork["important"]),
+            params={"width": lostGame["width"], "height": lostGame["height"], "mines": lostGame["mineCount"],
+                    "play": "rules"},
+        )
+
     if proactive and workState == "completed":
         episode = _load(transaction, _PROACTIVE)
         if deliveries:
@@ -3403,6 +4000,8 @@ def processInference(ctx, payload):
             "disregarded": disregarded,
             "investigationId": investigationId,
             "outboxIds": deliveries,
+            **({"noRule": noRule} if noRule is not None else {}),
+            **({"nextGameWorkId": nextGameWorkId} if nextGameWorkId else {}),
         },
     )
     transaction.commit()
@@ -3423,6 +4022,8 @@ def processInference(ctx, payload):
         "ruleChanges": ruleChanges,
         "disregarded": disregarded,
         "investigationId": investigationId,
+        "noRule": noRule,
+        "nextGameWorkId": nextGameWorkId,
         "durationNs": durationNs,
     }
 
@@ -3446,6 +4047,8 @@ _PASSIVE_IGNORED = (
     "react",
     "candidate",
     "remember",
+    "apply",
+    "norule",
 )
 
 
@@ -3592,10 +4195,14 @@ def _debugState(ctx, view) -> dict:
     runId = ctx.identity.applicationRunId
     stored = _load(view, _DEBUG)
     if isinstance(stored, dict) and stored.get("applicationRunId") == runId:
-        return dict(stored)
+        stored = dict(stored)
+        stored.setdefault("ruleBreakpoints", _settings(ctx)["ruleBreakpointsAtStart"])
+        return stored
+    settings = _settings(ctx)
     return {
         "applicationRunId": runId,
-        "breakpoints": _settings(ctx)["breakpointsAtStart"],
+        "breakpoints": settings["breakpointsAtStart"],
+        "ruleBreakpoints": settings["ruleBreakpointsAtStart"],
         "held": False,
         "pause": None,
         "pauseSequence": 0,
@@ -3608,22 +4215,37 @@ def _setDebug(ctx, debug: dict) -> None:
     transaction.commit()
 
 
+def _followUpConversation(record: dict) -> list[dict]:
+    """The developer's side conversation about a generated response, as sent to the model:
+    the prompt as submitted, the model's own response, then the follow-up turns."""
+    return [
+        {"role": "user", "content": record.get("submittedPrompt") or record["prompt"]},
+        {"role": "assistant", "content": record.get("generatedOutput", record.get("rawOutput", ""))},
+        *({"role": turn["role"], "content": turn["content"]} for turn in record.get("followUp", [])),
+    ]
+
+
 def _pauseView(ctx, pause: dict) -> dict:
-    """A pause as the host shows it: with the paused prompt or raw output."""
+    """A pause as the host shows it: with the paused prompt, raw output or follow-up conversation."""
     record = _load(ctx.memory, _addressOf(pause["inferenceId"])) or {}
     view = {key: pause[key] for key in ("pauseId", "phase", "inferenceId", "workId")}
+    view["reason"] = pause.get("reason", "breakpoint")
     if pause["phase"] == "output":
         view["rawOutput"] = record.get("rawOutput")
         view["formatError"] = record.get("formatError")
+        view["followUp"] = list(record.get("followUp", []))
+    elif pause["phase"] == "follow-up":
+        view["conversation"] = _followUpConversation(record) if record else []
+        view["message"] = pause.get("message", "")
     else:
         view["prompt"] = record.get("prompt")
     return view
 
 
 def _pauseValid(ctx, pause: dict) -> bool:
-    """A prompt pause needs a prepared inference, an output pause a generated one."""
+    """A prompt pause needs a prepared inference; output and follow-up pauses a generated one."""
     record = _load(ctx.memory, _addressOf(pause["inferenceId"]))
-    expected = "generated" if pause["phase"] == "output" else "prepared"
+    expected = "prepared" if pause["phase"] == "prompt" else "generated"
     return isinstance(record, dict) and record.get("state") == expected
 
 
@@ -3640,7 +4262,21 @@ def _clearPauseOf(ctx, inferenceId: str) -> None:
         _diagnostic(f"breakpoint on {inferenceId} cleared: the inference was superseded or interrupted")
 
 
-def _pauseAt(ctx, debug: dict, inference: dict, phase: str) -> dict:
+def _isRuleWork(inference: dict) -> bool:
+    """An inference that writes or changes Minesweeper rules (rule writing, loss review)."""
+    return bool(inference.get("inputs", {}).get("ruleWork"))
+
+
+def _breaksAt(debug: dict, inference: dict) -> str | None:
+    """Why the breakpoint stops at this inference: "breakpoint", "rule", or None."""
+    if debug["breakpoints"]:
+        return "breakpoint"
+    if debug.get("ruleBreakpoints") and _isRuleWork(inference):
+        return "rule"
+    return None
+
+
+def _pauseAt(ctx, debug: dict, inference: dict, phase: str, reason: str = "breakpoint") -> dict:
     """Pauses at a breakpoint phase; the step then reports idle."""
     sequence = debug["pauseSequence"] + 1
     pause = {
@@ -3649,21 +4285,35 @@ def _pauseAt(ctx, debug: dict, inference: dict, phase: str) -> dict:
         "inferenceId": inference["id"],
         "workId": inference.get("workId"),
         "continued": False,
+        "reason": reason,
     }
     _setDebug(ctx, {**debug, "pause": pause, "pauseSequence": sequence})
-    where = "before inference" if phase == "prompt" else "after generation of"
-    _diagnostic(f"paused {where} {inference['id']}")
+    where = {"prompt": "before inference", "output": "after generation of",
+             "follow-up": "for a follow-up message about"}[phase]
+    what = " (rule work)" if reason == "rule" else ""
+    _diagnostic(f"paused {where} {inference['id']}{what}")
     _note("paused", pause=_pauseView(ctx, pause))
     return {"next": "idle"}
 
 
 def changeBreakpoint(ctx, payload):
-    """Debugger actions, run as Jobs: mode, pause, continue, replace-prompt, replace-output, hold.
+    """Debugger actions, run as Jobs: mode, pause, continue, replace-prompt, replace-output, hold,
+    follow-up, use-reply, accept.
 
     A pauseId names the pause the action was made against; if it is not the
     current pause the action fails with StaleBreakpoint and changes nothing.
     hold (used by the host to interrupt) pauses before a still prepared
     inference, so the step does not start it again by itself.
+
+    continue: at a prompt pause an "editedPrompt" replaces the prompt first; at
+    an output pause an "editedOutput" replaces the response; at a follow-up
+    pause "followUp" is the message to send (empty: back to the response).
+    follow-up (output pause): a side conversation with the model about its
+    response; with "message" it is sent at once. Its turns are kept in the
+    inference record and never shown in later prompts. use-reply puts a
+    follow-up reply (default the last) in place of the response to act on.
+    accept (invalid response only): processes the response without the
+    format check, with the lenient reader of the older format.
     """
     payload = _requirePayload(payload, "action")
     action = payload["action"]
@@ -3679,12 +4329,30 @@ def changeBreakpoint(ctx, payload):
             f"breakpoint mode {'on' if enabled else 'off'} (pause before each inference and after each response)"
         )
         return {"breakpoints": enabled}
+    if action == "rule-mode":
+        enabled = payload.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be true or false.")
+        _setDebug(ctx, {**debug, "ruleBreakpoints": enabled})
+        _note("ruleBreakpoints", enabled=enabled)
+        _diagnostic(
+            f"rule breakpoints {'on' if enabled else 'off'} (pause before and after each inference that writes"
+            " or reviews Minesweeper rules)"
+        )
+        return {"ruleBreakpoints": enabled}
     if action == "pause":
         _setDebug(ctx, {**debug, "held": True})
         _note("held", held=True)
         _diagnostic("paused")
         return {"held": True}
     if action == "hold":
+        if pause is not None and pause["phase"] == "follow-up":
+            # An interrupted follow-up: stay at the follow-up breakpoint, message kept, nothing sent again.
+            if pause.get("continued"):
+                stopped = {**pause, "continued": False}
+                _setDebug(ctx, {**debug, "pause": stopped})
+                _note("pauseChanged", pause=_pauseView(ctx, stopped))
+            return {"held": True, "pauseId": pause["pauseId"], "followUp": True}
         if pause is not None and pause["phase"] == "output":
             return {"held": False}
         payload = _requirePayload(payload, "inferenceId")
@@ -3697,14 +4365,14 @@ def changeBreakpoint(ctx, payload):
             return {"held": True, "pauseId": pause["pauseId"]}
         _pauseAt(ctx, debug, record, "prompt")
         return {"held": True, "pauseId": _debugState(ctx, ctx.memory)["pause"]["pauseId"]}
-    if action not in ("continue", "replace-prompt", "replace-output", "retry"):
+    if action not in ("continue", "replace-prompt", "replace-output", "retry", "follow-up", "use-reply", "accept"):
         raise ValueError(f"Unknown breakpoint action {action!r}.")
     pauseId = payload.get("pauseId")
     if pauseId is not None and (pause is None or pause["pauseId"] != pauseId):
         raise StaleBreakpoint("That breakpoint is no longer current.")
     if pause is not None and not _pauseValid(ctx, pause):
         state = "generated" if pause["phase"] == "output" else "prepared"
-        if action != "continue" and not (action == "retry" and pause["phase"] == "output"):
+        if action != "continue" and not (action == "retry" and pause["phase"] != "prompt"):
             raise StaleBreakpoint("The paused inference changed; continue to clear the breakpoint.")
         _acknowledgeSupersededError(ctx, pause)
         _setDebug(ctx, {**debug, "pause": None, "held": False})
@@ -3712,13 +4380,16 @@ def changeBreakpoint(ctx, payload):
         _note("held", held=False)
         _diagnostic(f"breakpoint on {pause['inferenceId']} is stale (the inference is no longer {state}); cleared")
         return {"continued": True, "stale": True}
+    if action in ("follow-up", "use-reply", "accept"):
+        return _followUpAction(ctx, debug, pause, action, payload)
     if action == "retry":
-        if pause is None or pause["phase"] != "output":
+        if pause is None or pause["phase"] not in ("output", "follow-up"):
             raise StaleBreakpoint("No generated inference is paused for retry.")
         address = _addressOf(pause["inferenceId"])
         record = _load(ctx.memory, address)
         attemptFields = ("generatedOutput", "rawOutput", "timing", "metrics", "nativeReasoning", "formatError",
-                         "startedAt", "generatedAt", "submittedPrompt", "submittedPromptSha256")
+                         "startedAt", "generatedAt", "submittedPrompt", "submittedPromptSha256", "followUp",
+                         "acceptedUnchecked")
         attempts = [*record.get("rejectedAttempts", []), {key: record[key] for key in attemptFields if key in record}]
         cleared = {key: value for key, value in record.items() if key not in (*attemptFields, "formatErrorOutputSha256")}
         transaction = ctx.memory.openTransaction()
@@ -3730,6 +4401,24 @@ def changeBreakpoint(ctx, payload):
         _note("held", held=False)
         return {"retried": True, "inferenceId": record["id"]}
     if action == "continue":
+        if pause is not None and pause["phase"] == "follow-up":
+            message = payload.get("followUp", "")
+            if type(message) is not str:
+                raise TypeError("followUp must be a string.")
+            if not message.strip():  # nothing to send: back to the response
+                _pauseAt(ctx, debug, _load(ctx.memory, _addressOf(pause["inferenceId"])), "output",
+                         pause.get("reason", "breakpoint"))
+                return {"continued": False, "back": True}
+            _setDebug(ctx, {**debug, "held": False, "pause": {**pause, "continued": True, "message": message}})
+            _note("held", held=False)
+            return {"continued": True, "followUp": True}
+        if "editedPrompt" in payload:
+            if pauseId is None or pause is None or pause["phase"] != "prompt":
+                raise StaleBreakpoint("Select the current prompt breakpoint to continue with an edited prompt.")
+            record = _load(ctx.memory, _addressOf(pause["inferenceId"]))
+            if payload["editedPrompt"] != record["prompt"]:
+                replacePrompt(ctx, {"inferenceId": record["id"], "prompt": payload["editedPrompt"]})
+                _diagnostic(f"prompt of {record['id']} replaced by developer")
         if "editedOutput" in payload:
             if pauseId is None or pause is None or pause["phase"] != "output":
                 raise StaleBreakpoint("Select the current output breakpoint to continue with edits.")
@@ -3756,6 +4445,108 @@ def changeBreakpoint(ctx, payload):
     return {"replaced": "prompt"}
 
 
+def _followUpAction(ctx, debug: dict, pause: dict | None, action: str, payload: dict) -> dict:
+    """follow-up, use-reply and accept: all act on the response paused after generation."""
+    if pause is None or pause["phase"] != "output":
+        raise StaleBreakpoint("No response is paused after generation.")
+    address = _addressOf(pause["inferenceId"])
+    record = _load(ctx.memory, address)
+    reason = pause.get("reason", "breakpoint")
+    if action == "follow-up":
+        message = payload.get("message")
+        if message is not None and (type(message) is not str or not message.strip()):
+            raise ValueError("A follow-up message needs text.")
+        _pauseAt(ctx, debug, record, "follow-up", reason)
+        if message is None:
+            return {"followUp": "opened"}
+        current = _debugState(ctx, ctx.memory)
+        _setDebug(ctx, {**current, "held": False, "pause": {**current["pause"], "continued": True, "message": message}})
+        _note("held", held=False)
+        return {"followUp": "sent"}
+    if action == "use-reply":
+        replies = [turn["content"] for turn in record.get("followUp", []) if turn["role"] == "assistant"]
+        if not replies:
+            raise ValueError("There is no follow-up reply to use.")
+        index = payload.get("index", len(replies) - 1)
+        if type(index) is not int or not 0 <= index < len(replies):
+            raise ValueError(f"index must be 0 to {len(replies) - 1}.")
+        replaceOutput(ctx, {"inferenceId": record["id"], "rawOutput": replies[index]})
+        _diagnostic(f"follow-up reply {index + 1} of {record['id']} is now the response to act on")
+        _note("pauseChanged", pause=_pauseView(ctx, pause))
+        return {"replaced": "output", "reply": index}
+    # accept
+    if "editedOutput" in payload and payload["editedOutput"] != record["rawOutput"]:
+        replaceOutput(ctx, {"inferenceId": record["id"], "rawOutput": payload["editedOutput"]})
+        record = _load(ctx.memory, address)
+    try:
+        interpretResult(record["rawOutput"], contract=record.get("resultContract", LEGACY_RESULT_CONTRACT))
+    except ThinkingFormatError:
+        pass
+    else:
+        raise ValueError("The response is valid; use Continue.")
+    transaction = ctx.memory.openTransaction()
+    transaction.set(address, {**record, "acceptedUnchecked": True, "interventions": [
+        *record["interventions"], {"kind": "accepted-unchecked", "by": "developer", "at": _now(payload),
+                                   "outputSha256": _sha256(record["rawOutput"])}]})
+    transaction.commit()
+    _diagnostic(f"response of {record['id']} accepted without the format check")
+    _setDebug(ctx, {**debug, "held": False, "pause": {**pause, "continued": True}})
+    _note("held", held=False)
+    return {"continued": True, "accepted": True}
+
+
+def _stepFollowUp(ctx, debug: dict, pause: dict, record: dict) -> dict:
+    """Sends the developer's follow-up message with the whole conversation so far, then
+    pauses at the response again. Nothing in the reply is acted on unless the developer
+    uses it; the turns stay in the inference record only."""
+    message = pause["message"]
+    # Back to a not-continued follow-up pause first: a cancelled call leaves it there, message kept.
+    _setDebug(ctx, {**debug, "pause": {**pause, "continued": False}})
+    settings = _settings(ctx)
+    model = record.get("model") or _selectedModel(ctx, ctx.memory)
+    managed = _managedModels(ctx) is not None
+    link = _LINKS.get(ctx.identity.codeEntryInstanceId)
+    conversation = [*_followUpConversation(record), {"role": "user", "content": message}]
+    query = LlmMessages(tuple(LlmMessage(turn["role"], turn["content"]) for turn in conversation)).toQuery()
+    askedAt = _now(None)
+
+    def observe(event):
+        if link is not None and event.eventType == "delta":
+            link.appendPartial(event.text)
+
+    if link is not None:
+        scope = currentExecutionScope()
+        link.beginInference(record["id"], None if scope is None else scope.jobId)
+    try:
+        if managed:
+            _ensureModel(ctx, settings["providerName"], model)
+        result = ctx.llm.run(
+            providerName=settings["providerName"],
+            model=model,
+            providerOptions=settings["providerOptions"],
+            query=query,
+            streamObserver=observe,
+            **({"context": FreshContext()} if managed else {}),
+        )
+    except ExecutionCancelled:
+        raise
+    except Exception as error:  # noqa: BLE001 - shown to the developer; the follow-up can be sent again.
+        _diagnostic(f"follow-up about {record['id']} failed: {type(error).__qualname__}: {error}")
+        return {"next": "idle"}
+    finally:
+        if link is not None:
+            link.endInference()
+    answeredAt = _now(None)
+    turns = [*record.get("followUp", []), {"role": "user", "content": message, "at": askedAt},
+             {"role": "assistant", "content": result.rawText, "at": answeredAt, "model": model}]
+    transaction = ctx.memory.openTransaction()
+    transaction.set(_addressOf(record["id"]), {**record, "followUp": turns, "interventions": [
+        *record["interventions"], {"kind": "follow-up", "by": "developer", "at": askedAt}]})
+    transaction.commit()
+    return _pauseAt(ctx, _debugState(ctx, ctx.memory), _load(ctx.memory, _addressOf(record["id"])), "output",
+                    pause.get("reason", "breakpoint"))
+
+
 def describeDebugger(ctx, payload):
     """Read-only: this run's debugger state, with the current pause as the host shows it."""
     debug = _debugState(ctx, ctx.memory)
@@ -3763,6 +4554,7 @@ def describeDebugger(ctx, payload):
     return {
         "applicationRunId": debug["applicationRunId"],
         "breakpoints": debug["breakpoints"],
+        "ruleBreakpoints": debug["ruleBreakpoints"],
         "held": debug["held"],
         "pause": None if pause is None else _pauseView(ctx, pause),
         "continued": bool(pause and pause.get("continued")),
@@ -3874,6 +4666,8 @@ def stepApplication(ctx, payload):
     if pause is not None:
         if not pause.get("continued"):
             return {"next": "idle"}
+        if pause["phase"] == "follow-up" and _pauseValid(ctx, pause):
+            return _stepFollowUp(ctx, debug, pause, _load(ctx.memory, _addressOf(pause["inferenceId"])))
         _setDebug(ctx, {**debug, "pause": None})
         _note("breakpointCleared")
         if not _pauseValid(ctx, pause):
@@ -3894,13 +4688,15 @@ def stepApplication(ctx, payload):
             return _pauseAt(ctx, debug, record, "output")
     generated = _findInference(ctx.memory, "generated")
     if generated is not None:
-        if debug["breakpoints"]:
-            return _pauseAt(ctx, debug, generated, "output")
+        reason = _breaksAt(debug, generated)
+        if reason:
+            return _pauseAt(ctx, debug, generated, "output", reason)
         return _stepProcess(ctx, generated, now)
     prepared = _findInference(ctx.memory, "prepared")
     if prepared is not None:
-        if debug["breakpoints"]:
-            return _pauseAt(ctx, debug, prepared, "prompt")
+        reason = _breaksAt(debug, prepared)
+        if reason:
+            return _pauseAt(ctx, debug, prepared, "prompt", reason)
         return _stepExecute(ctx, prepared, now)
     result = prepareCycle(ctx, {"now": now})
     _note("prepared", result=result)
@@ -4214,6 +5010,7 @@ def describeGame(ctx, payload):
         "available": game["status"] == "in-progress",
         "id": game["id"],
         "status": game["status"],
+        "play": _gamePlay(game),
         "summary": _gameSummary(game),
         "board": renderBoard(game, showMines=bool(payload.get("showMines"))),
         "moves": game["moves"][-10:],
@@ -4238,7 +5035,8 @@ def startPassive(ctx, payload):
 def startGame(ctx, payload):
     """Developer Queue directive for Minesweeper: establish (or reuse) the game undertaking.
 
-    Optional width, height, mines and seed apply when a new game is created.
+    Optional width, height, mines, seed and play ("rules" or "free") apply when a
+    new game is created; play defaults to aiBuddy.minesweeper.play.
     """
     payload = payload if isinstance(payload, dict) else {}
     params = {}
@@ -4247,6 +5045,10 @@ def startGame(ctx, payload):
             if type(payload[key]) is not int or payload[key] < (0 if key == "seed" else 1):
                 raise ValueError(f"Invalid Minesweeper {key}.")
             params[key] = payload[key]
+    if payload.get("play") is not None:
+        if payload["play"] not in _MINESWEEPER_PLAY:
+            raise ValueError(f"Minesweeper play must be one of {', '.join(_MINESWEEPER_PLAY)}.")
+        params["play"] = payload["play"]
     now = _now(payload)
     transaction = ctx.memory.openTransaction()
     workId, created = _establishActivity(
@@ -4325,19 +5127,35 @@ def describeRules(ctx, payload):
     return [rule for rule in rules if scope is None or rule["scope"] == scope]
 
 
+def _developerDefinition(scope, text) -> dict | None:
+    """A developer's minesweeper rule text with a pattern or condition line is a rule definition."""
+    if scope != "minesweeper" or not _looksLikeDefinition(text):
+        return None
+    try:
+        return parseRuleDefinition(text, allowConditions=True)
+    except RuleDefinitionError as error:
+        raise ValueError(f"Invalid Minesweeper rule definition: {error}.") from error
+
+
 def addRule(ctx, payload):
-    """Developer rule: protected unless "editable" is true."""
+    """Developer rule: protected unless "editable" is true.
+
+    Minesweeper text with a "pattern:" (or "when:") line is parsed as a rule
+    definition, which rule-based play can apply.
+    """
     payload = _requirePayload(payload, "text")
     now = _now(payload)
+    scope = payload.get("scope", "general")
     transaction = ctx.memory.openTransaction()
     ruleId = _newRule(
         transaction,
         text=payload["text"],
-        scope=payload.get("scope", "general"),
+        scope=scope,
         editable=bool(payload.get("editable", False)),
         origin={"by": "developer", "at": now},
         now=now,
         order=payload.get("order"),
+        definition=_developerDefinition(scope, payload["text"]),
     )
     transaction.commit()
     return {"ruleId": ruleId}
@@ -4358,11 +5176,16 @@ def changeRule(ctx, payload):
         text = payload.get("text")
         if type(text) is not str or not text.strip():
             raise ValueError("Revising a rule needs text.")
+        definition = _developerDefinition(rule["scope"], text)
+        if rule.get("definition") and definition is None:
+            raise ValueError("This rule has a definition; revise it with a definition (a pattern: or when: line).")
         updated = {
             **rule,
-            "text": text.strip(),
+            "text": ruleDefinitionText(definition) if definition else text.strip(),
             "revisions": [*rule["revisions"], {**revision, "previousText": rule["text"]}],
         }
+        if definition:
+            updated["definition"] = definition
     elif action == "retire":
         updated = {**rule, "active": False, "retiredAt": now, "revisions": [*rule["revisions"], revision]}
     elif action == "reorder":

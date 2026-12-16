@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointE.py ; version: 2
+# file: tests/first_party/applications/aiBuddy/test_checkpointE.py ; version: 3
 """Checkpoint E runtime contracts: rules and procedural learning.
 
 Scripted responses exercise rule establishment, revision, ordering,
@@ -34,7 +34,7 @@ def _playableSeed(engine, width, height, mines):
 
 def _startGame(harness, engine, **settings):
     seed, opened = _playableSeed(engine, 5, 5, 5)
-    harness.developer(START, {"width": 5, "height": 5, "mines": 5, "seed": seed})
+    harness.developer(START, {"play": "free", "width": 5, "height": 5, "mines": 5, "seed": seed})
     return opened
 
 
@@ -119,7 +119,7 @@ def test_a_loss_establishes_an_investigation_and_the_learned_rule_is_used_later(
         "I guessed. <rule>Reveal a cell only when the numbers prove it is safe.</rule>",
         "<stop>later</stop>",
     ])
-    harness.developer(START, {"width": 5, "height": 5, "mines": 5, "seed": seed})
+    harness.developer(START, {"play": "free", "width": 5, "height": 5, "mines": 5, "seed": seed})
 
     investigation = harness.work("w000002")
     assert investigation["kind"] == "investigation" and investigation["investigates"] == "g000001"
@@ -131,7 +131,7 @@ def test_a_loss_establishes_an_investigation_and_the_learned_rule_is_used_later(
     learned = _rule(harness, 2)
     assert learned["scope"] == "minesweeper" and learned["origin"]["investigates"] == "g000001"
 
-    harness.developer(START, {"width": 5, "height": 5, "mines": 3, "seed": 1})
+    harness.developer(START, {"play": "free", "width": 5, "height": 5, "mines": 3, "seed": 1})
     assert harness.state.load("aibuddy/games/g000002") is not MISSING
     assert "2. Reveal a cell only when the numbers prove it is safe." in harness.providerPrompts()[2]
 

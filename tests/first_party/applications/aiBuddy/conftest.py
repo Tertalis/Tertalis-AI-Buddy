@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/conftest.py ; version: 8
+# file: tests/first_party/applications/aiBuddy/conftest.py ; version: 9
 """Shared AI Buddy test harness: RuntimeHost with a ManualClock, AI Buddy and a scripted stub provider.
 
 AI Buddy runs executor-driven: the platform executor runs its step and the
@@ -42,7 +42,10 @@ class StubProvider:
 
     def stream(self, request):
         with open(self.log, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"formatId": request.query.formatId, "prompt": request.query.payload}) + "\\n")
+            payload = request.query.payload
+            if isinstance(payload, bytes):  # tertalis.llm.messages@1: a JSON message list
+                payload = json.loads(payload.decode("utf-8"))
+            handle.write(json.dumps({"formatId": request.query.formatId, "prompt": payload}) + "\\n")
         item = self.responses.pop(0) if self.responses else "<thinking>Consider the current situation.</thinking><say>default</say>"
         if isinstance(item, dict) and item.get("fail"):
             raise LookupError(item["fail"])
@@ -113,7 +116,8 @@ def _scriptedResponse(text):
     if text.lstrip().startswith("<thinking>"):
         return text
     text = re.sub(r"<think>.*?(?:</think>|\Z)", "", text, flags=re.DOTALL | re.IGNORECASE)
-    names = "say|recall|remember|continue|intend|choose|stop|rest|activity|rule|revise|reorder|retire|disregard|react|candidate|reveal|flag|unflag"
+    names = ("say|recall|remember|continue|intend|choose|stop|rest|activity|rule|revise|reorder|retire|disregard|react"
+             "|candidate|reveal|flag|unflag|apply|norule")
     actions = re.compile(r"<(?P<tag>" + names + r")>.*?</(?P=tag)>|<(?:" + names + r")\s*/>", re.DOTALL | re.IGNORECASE)
     commands = [match[0] for match in actions.finditer(text)]
     thought = actions.sub("", text).strip() or "Consider recent experiences, input and possible actions."

@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/model.mjs ; version: 3
+// file: first-party/applications/aiBuddy/pack/ui/model.mjs ; version: 5
 /** Pure view-model functions from track values (DOM-free, Node-testable). */
 export const TRACKS = {
   loop: 'aibuddy.loop', status: 'aibuddy.status', breakpoint: 'aibuddy.breakpoint', inference: 'aibuddy.inference',
@@ -44,6 +44,7 @@ export function loopBadges(flags) {
   else if (flags.busy) badges.push(['working', 'live']);
   else badges.push(['idle', 'muted']);
   if (flags.breakpoints) badges.push(['breakpoints on', 'warn']);
+  else if (flags.ruleBreakpoints) badges.push(['rule breakpoints on', 'muted']);
   return badges;
 }
 /** Connection state label for the header. */
@@ -61,11 +62,37 @@ export function situation(status) { return Array.isArray(status?.buddy?.situatio
 /** Breakpoint editor model: which action an edit maps to and what it is called. */
 export function breakpointModel(pause) {
   if (!pause) return null;
-  const output = pause.phase === 'output';
-  return {pauseId: pause.pauseId, output, inferenceId: pause.inferenceId, workId: pause.workId, text: pause.text ?? '',
+  const output = pause.phase === 'output', followUp = pause.phase === 'follow-up';
+  const turns = Array.isArray(pause.followUp) ? pause.followUp : [];
+  const title = followUp ? 'Follow up - message to the model about its response'
+    : pause.formatError ? 'Invalid response - no actions applied'
+    : output ? 'Response received, not yet acted on' : 'About to run inference';
+  return {pauseId: pause.pauseId, output, followUp, prompt: !output && !followUp,
+    inferenceId: pause.inferenceId, workId: pause.workId, text: pause.text ?? '',
     ...(pause.formatError ? {formatError: pause.formatError} : {}),
-    title: pause.formatError ? 'Invalid response - no actions applied' : output ? 'Response received, not yet acted on' : 'About to run inference',
-    replaceTarget: output ? 'aiBuddy.replaceOutput' : 'aiBuddy.replacePrompt', replaceLabel: output ? 'Replace response' : 'Replace prompt'};
+    rule: pause.reason === 'rule',
+    title: (pause.reason === 'rule' ? 'Rule work: ' : '') + title,
+    // The side conversation: at a response, the follow-up turns; at a follow-up, everything sent so far.
+    conversation: conversationText(followUp ? pause.conversation : turns, followUp),
+    hasReply: turns.some(turn => turn.role === 'assistant'),
+    canAccept: output && Boolean(pause.formatError)};
+}
+/** A follow-up conversation as readable text; the first message (the prompt) is shortened unless asked. */
+export function conversationText(turns, includesPrompt = false) {
+  if (!Array.isArray(turns) || !turns.length) return '';
+  return turns.map((turn, index) => {
+    const who = turn.role === 'user' ? (includesPrompt && index === 0 ? 'Prompt' : 'You') : 'Model';
+    const text = includesPrompt && index === 0 ? `(${turn.content.length} characters, as sent)` : turn.content;
+    return `--- ${who} ---\n${text}`;
+  }).join('\n');
+}
+/** Recent Minesweeper moves as lines; rule-based moves name their rule and (developer evidence) whether its pattern was there. */
+export function gameMoveLines(game) {
+  const moves = Array.isArray(game?.moves) ? game.moves : [];
+  return moves.map(move => {
+    const rule = move.ruleName ? ` by rule '${move.ruleName}'` + (move.ruleMatched === true ? ' [pattern fits]' : move.ruleMatched === false ? ' [pattern does NOT fit]' : '') : '';
+    return `${move.op} ${move.row},${move.column}${rule}: ${move.outcome}`;
+  });
 }
 /** List/summary view of a finished inference (the bridge publishes summaries, not prompts). */
 export function inferenceSummary(summary) {

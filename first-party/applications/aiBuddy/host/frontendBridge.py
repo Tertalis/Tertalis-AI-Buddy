@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 4
+# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 5
 """Connects the AI Buddy host adapter to the browser frontend channel (frontend.host@0.1.0).
 
 This is the only AI Buddy module that knows the channel API. It turns
@@ -153,9 +153,13 @@ class FrontendBridge:
 
     @staticmethod
     def _pauseView(info: dict) -> dict:
-        view = {key: info.get(key) for key in ("pauseId", "phase", "inferenceId", "workId")}
-        view["text"] = info.get("rawOutput") if info.get("phase") == "output" else info.get("prompt")
+        view = {key: info.get(key) for key in ("pauseId", "phase", "inferenceId", "workId", "reason")}
+        phase = info.get("phase")
+        view["text"] = (info.get("rawOutput") if phase == "output" else info.get("message", "")
+                        if phase == "follow-up" else info.get("prompt"))
         view["formatError"] = info.get("formatError")
+        view["followUp"] = info.get("followUp") or []
+        view["conversation"] = info.get("conversation") or []
         return view
 
     def _markDirty(self) -> None:
@@ -169,7 +173,8 @@ class FrontendBridge:
         debug = self.loop.debug
         snapshot = self.loop.executor.snapshot()
         flags = {"busy": snapshot["current"] is not None, "quiescent": self.loop.quiescent, "paused": debug.paused,
-                 "breakpoints": debug.breakBeforeInference, "interruptPolicy": self.loop.interruptPolicy,
+                 "breakpoints": debug.breakBeforeInference, "ruleBreakpoints": debug.breakOnRuleWork,
+                 "interruptPolicy": self.loop.interruptPolicy,
                  "phase": snapshot["phase"]}
         if flags != self._lastLoopFlags:
             self._lastLoopFlags = flags
@@ -276,7 +281,25 @@ class FrontendBridge:
         if target == "aiBuddy.continue":
             if "editedOutput" in arguments:
                 return loop.continueExecution(pauseId=pauseId, editedOutput=self._text(arguments, "editedOutput", allowEmpty=True))
+            if "editedPrompt" in arguments:
+                return loop.continueExecution(pauseId=pauseId, editedPrompt=self._text(arguments, "editedPrompt"))
+            if "followUp" in arguments:
+                message = self._text(arguments, "followUp", allowEmpty=True)
+                return loop.continueExecution(pauseId=pauseId, followUp=message)
             return loop.continueExecution(pauseId=pauseId)
+        if target == "aiBuddy.followUp":
+            message = self._text(arguments, "message") if "message" in arguments else None
+            return loop.followUp(message, pauseId=pauseId)
+        if target == "aiBuddy.useReply":
+            index = arguments.get("index")
+            if index is not None and type(index) is not int:
+                raise _Refused("invalid-arguments", "index must be an integer.")
+            return loop.useReply(index, pauseId=pauseId)
+        if target == "aiBuddy.accept":
+            if "editedOutput" in arguments:
+                edited = self._text(arguments, "editedOutput", allowEmpty=True)
+                return loop.acceptAnyway(pauseId=pauseId, editedOutput=edited)
+            return loop.acceptAnyway(pauseId=pauseId)
         if target == "aiBuddy.retry":
             return loop.retryOutput(pauseId=pauseId)
         if target == "aiBuddy.replacePrompt":
@@ -289,6 +312,12 @@ class FrontendBridge:
                 raise _Refused("invalid-arguments", "enabled must be true or false.")
             loop.setBreakBeforeInference(enabled)
             return {"breakpoints": enabled}
+        if target == "aiBuddy.ruleBreakpoints":
+            enabled = arguments.get("enabled")
+            if type(enabled) is not bool:
+                raise _Refused("invalid-arguments", "enabled must be true or false.")
+            loop.setBreakOnRuleWork(enabled)
+            return {"ruleBreakpoints": enabled}
         if target == "aiBuddy.pause":
             loop.pause()
             return {"pausing": True}

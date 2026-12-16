@@ -49,10 +49,19 @@
       "else": "You have no personal memories yet."
     },
     "rules": {
-      "items": "rules",
-      "format": "{number}. {text}{protection}",
-      "heading": "Rules you follow, in order (you may disregard one for this occasion):",
-      "empty": []
+      "if": "minesweeperRules",
+      "then": {
+        "items": "rules",
+        "format": "{number}. {text}{protection}",
+        "heading": "Your Minesweeper rules (every move applies one of them):",
+        "empty": "You have no Minesweeper rules yet."
+      },
+      "else": {
+        "items": "rules",
+        "format": "{number}. {text}{protection}",
+        "heading": "Rules you follow, in order (you may disregard one for this occasion):",
+        "empty": []
+      }
     },
     "situation": {
       "data": "situation"
@@ -85,6 +94,12 @@
         "ref": "action.moves"
       },
       {
+        "ref": "action.apply"
+      },
+      {
+        "ref": "action.norule"
+      },
+      {
         "ref": "action.stop"
       },
       {
@@ -94,13 +109,26 @@
         "ref": "action.activity"
       },
       {
-        "ref": "action.rule"
-      },
-      {
-        "ref": "action.disregard"
-      },
-      {
-        "ref": "action.ruleEdits"
+        "if": "writesPatternRules",
+        "then": [
+          {
+            "ref": "action.patternRule"
+          },
+          {
+            "ref": "action.patternRuleEdits"
+          }
+        ],
+        "else": [
+          {
+            "ref": "action.rule"
+          },
+          {
+            "ref": "action.disregard"
+          },
+          {
+            "ref": "action.ruleEdits"
+          }
+        ]
       },
       {
         "ref": "continuation"
@@ -133,6 +161,25 @@
       ],
       "text": "<reveal>row,column</reveal>, <flag>row,column</flag>, <unflag>row,column</unflag> - Minesweeper moves, applied in order; at most {movesPerStep} in this step."
     },
+    "action.apply": {
+      "action": "apply",
+      "text": "<apply>N: row,column</apply> - make a move by applying rule N at that cell: the cell where the rule's R (reveal) or M (flag) lies on the board. A rule whose cell is chosen at random is written <apply>N</apply>. At most {appliesPerStep} in this step."
+    },
+    "action.norule": {
+      "action": "norule",
+      "text": "<norule>why</norule> - none of your rules fits the board; next you will write a new rule."
+    },
+    "action.patternRule": {
+      "action": "rule",
+      "text": "<rule>rule in the format above</rule> - write a new Minesweeper rule; it is used from the next move on."
+    },
+    "action.patternRuleEdits": {
+      "action": [
+        "revise",
+        "retire"
+      ],
+      "text": "<revise>N: the whole corrected rule in the format above</revise>, <retire>N: why</retire> - change or stop using rule N; protected rules cannot be changed."
+    },
     "action.stop": {
       "action": "stop",
       "text": "<stop>why</stop> - stop playing for now; the game stays saved and can be resumed."
@@ -147,7 +194,8 @@
     },
     "action.rule": {
       "action": "rule",
-      "text": "<rule>text</rule> - establish a rule for future occasions ({ruleScope} rules)."
+      "text": "",
+      //"text": "<rule>text</rule> - establish a rule for future occasions ({ruleScope} rules)."
     },
     "action.disregard": {
       "action": "disregard",
@@ -387,6 +435,49 @@
     "thinking.latest.current": "- Experience {p0} ({p1}): the current input, included in Situation.",
     "thinking.latest.previous": "- Experience {p0} ({p1}): your communication, included in the previous steps.",
     "thinking.latest.material": "- Experience {p0} ({p1}): included in the background-processing material.",
-    "thinking.latest.unsupplied": "No latest-experience snapshot was supplied to this standalone prompt builder."
+    "thinking.latest.unsupplied": "No latest-experience snapshot was supplied to this standalone prompt builder.",
+    "rulePlay.playing": "You are playing Minesweeper by rules.",
+    "rulePlay.how_to_play": "Every move applies one of your numbered rules. Compare the board with each rule, choose one rule whose pattern is on the board, and apply it at its target cell. Nobody checks this for you: the move is made even if the rule does not fit there. If no rule fits the board, write <norule> with your reason; you will then write a new rule.",
+    "rulePlay.legend": "Pattern symbols: # hidden, F flagged, . revealed with no neighbouring mines, 1-8 that number, n any number, o any revealed cell, - outside the board, ? anything, R the hidden cell to reveal, M the hidden cell to flag. With symmetry all, a pattern also fits rotated or mirrored.",
+    "rulePlay.format": "How to write a rule, one field per line:\nname: a short name\nwhy: why the move is right\naction: reveal or flag\nsymmetry: all (also rotated or mirrored) or none (exactly as drawn)\npattern:\nthen the rows of a small grid (at most 7 by 7) in pattern symbols, with R cells (reveal) or M cells (flag) as targets.\nExample:\nname: corner one\nwhy: the centre 1 has only one hidden neighbour, so that cell is its mine\naction: flag\nsymmetry: all\npattern:\n...\n.11\n.1M",
+    "rulePlay.random_cell_p0": "(the cell is chosen at random: write <apply>{p0}</apply>)",
+    "rulePlay.move_p0_p1_p2_p3_p4_p5": "- {p0} {p1},{p2} by rule '{p3}' ({p4}): {p5}",
+    "rulePlay.no_rule_fits_p0": "None of your rules fits this board (your reason: {p0}).",
+    "rulePlay.write_rule": "Write one new rule that makes a move on this board, or revise one of your rules so that it does. A rule should reveal only cells that cannot be mines and flag only cells that must be mines. If no certain move exists, you may write a rule for a careful guess; a rule that loses a game is reviewed afterwards.",
+    "rulePlay.lost_p0_p1_p2_p3_p4": "You lost Minesweeper game {p0} when you applied rule '{p1}' at {p2},{p3} ({p4}): that cell was a mine.",
+    "rulePlay.lost_without_rule_p0_p1_p2": "You lost Minesweeper game {p0} when {p1},{p2} was revealed: that cell was a mine.",
+    "rulePlay.board_before_loss": "The board just before that move, exactly as you saw it:",
+    "rulePlay.board_with_mines": "The same board with every mine shown (M a mine, * the mine you revealed, F! a correct flag, F a flag on a safe cell):",
+    "rulePlay.rule_applied": "The rule you applied, as it read then:",
+    "rulePlay.thinking_then_p0": "Your thinking when you applied it: {p0}",
+    "rulePlay.review": "Review why this happened: did the rule's pattern really fit the board there, is the rule itself wrong, or was it a guess? Revise or retire the rule (protected rules cannot be changed), or write a better rule. Concluding that nothing should change is also valid.",
+    "rulePlay.new_game_after_review": "A new game starts after this review.",
+    "stepLines.you_applied_rule_p0_at_p1_p2_p3": "  You applied rule '{p0}' at {p1} ({p2}): {p3}",
+    "stepLines.no_rule_fits_p0": "  You found no rule that fits: {p0}",
+    "rulePlay.no_reason": "no reason given",
+    "applyRefused.no_such_rule_p0": "there is no rule '{p0}' in your list",
+    "applyRefused.rule_unavailable_p0": "rule {p0} cannot be applied any more",
+    "applyRefused.no_hidden_cell": "no hidden cell is left",
+    "applyRefused.needs_cell_p0": "write the cell as {p0}: row,column",
+    "ruleDefinition.empty": "the rule is empty",
+    "ruleDefinition.given_twice_p0": "{p0} is given twice",
+    "ruleDefinition.unknown_field_p0": "unknown field '{p0}'; use name, why, action, symmetry and pattern",
+    "ruleDefinition.cannot_read_p0": "cannot read '{p0}'; write fields as 'key: value'",
+    "ruleDefinition.needs_name": "a rule needs a name",
+    "ruleDefinition.name_too_long_p0": "the name is longer than {p0} characters",
+    "ruleDefinition.why_too_long_p0": "why is longer than {p0} characters",
+    "ruleDefinition.bad_action": "action must be reveal or flag",
+    "ruleDefinition.conditions_reserved": "use a pattern; 'when' conditions are reserved for base rules",
+    "ruleDefinition.condition_and_pattern": "a rule has either a condition or a pattern, not both",
+    "ruleDefinition.unknown_condition_p0": "unknown condition; known: {p0}",
+    "ruleDefinition.condition_reveal_only": "a condition rule can only reveal",
+    "ruleDefinition.needs_pattern": "a rule needs a pattern: write 'pattern:' followed by its rows",
+    "ruleDefinition.pattern_size_p0": "a pattern has 1 to {p0} rows of 1 to {p0} cells",
+    "ruleDefinition.uneven_rows": "every pattern row must have the same number of cells",
+    "ruleDefinition.unknown_symbols_p0": "unknown pattern symbol(s) {p0}",
+    "ruleDefinition.needs_target": "the pattern needs a target: R (cell to reveal) or M (cell to flag)",
+    "ruleDefinition.one_target_kind": "one rule either reveals (R) or flags (M), not both",
+    "ruleDefinition.action_mismatch_p0_p1": "action {p0} does not match the target {p1}",
+    "ruleDefinition.bad_symmetry": "symmetry must be all (any rotation or mirror) or none (exactly as drawn)"
   }
 }

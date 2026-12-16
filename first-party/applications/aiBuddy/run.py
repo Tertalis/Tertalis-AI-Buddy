@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/run.py ; version: 13
+# file: first-party/applications/aiBuddy/run.py ; version: 15
 """Launcher for AI Buddy: terminal plus browser UI (materialization Checkpoints A-H).
 
 Starts a Tertalis RuntimeHost and creates or loads one AI Buddy Application.
@@ -56,10 +56,18 @@ Messages: type any line that does not start with "/".
 Developer commands:
   /break on|off     breakpoint mode: pause before each inference (prompt) and
                     after each response, before anything in it is acted on
+  /break rules on|off  rule breakpoints (on unless --no-rule-break): pause the
+                    same way, but only for inferences that write a Minesweeper
+                    rule or review a lost game
   /show             show the paused prompt, or the paused response
   /edit             edit the paused prompt or response in an editor, then /continue
   /continue  (/c)   continue from the breakpoint or a pause
   /retry            retry an invalid generated response (retains the rejected attempt)
+  /ask <text>       at a response breakpoint: send a follow-up message to the model
+                    with the whole conversation so far (e.g. why it did something);
+                    the reply is shown, not acted on; never part of later prompts
+  /use [n]          act on follow-up reply n (default: the latest) instead of the response
+  /accept           act on an invalid response anyway, without the format check
   /pause            stop starting new work at the next boundary
   /interrupt        cancel the running inference (it stays prepared and paused);
                     with the managed server use /interrupt! (see the limitation in README)
@@ -82,14 +90,18 @@ Developer commands:
                     such as g000001 means the undertaking playing that game)
   /info <text>      State information (/info! for Important State)
   /drop-info <sId>  deactivate state information
-  /game [WxH] [mines] [seed]  start or resume Minesweeper (/game! for Important)
-  /board            show the current game (/board! also shows mines)
+  /game [WxH] [mines] [seed] [rules|free]  start or resume Minesweeper (/game! for
+                    Important); rules (default) plays only by applying rules
+  /board            show the current game and recent moves (/board! also shows
+                    mines and whether each applied rule's pattern really fitted)
   /activate, /deactivate      explicit AI Buddy activation and inactivity
   /rest, /wake      put AI Buddy to rest, or wake it
   /quiesce, /unquiesce        application quiescence (no processing at all)
   /rules            list rules in order (/rules! includes retired ones)
   /rule <scope> <text>        developer rule, protected (/rule+ for editable);
-                    scopes: general, minesweeper, user-input, task
+                    scopes: general, minesweeper, user-input, task. A minesweeper
+                    rule with a pattern: line is a rule definition; write \n
+                    between its lines, e.g. name: x\naction: flag\npattern:\n.1M
   /revise-rule <rId> <text>, /retire-rule <rId>, /order-rule <rId> <number>
   /protect <rId>, /unprotect <rId>   change whether AI Buddy may edit a rule
   /reflect          passive memory processing now (may run while inactive)
@@ -145,6 +157,9 @@ def _parseArgs(argv):
                         help="What new input does to a running inference (default: finish).")
     parser.add_argument("--break", dest="breakAtStart", action="store_true",
                         help="Start in breakpoint mode (pause before each inference and after each response).")
+    parser.add_argument("--no-rule-break", dest="ruleBreakAtStart", action="store_false",
+                        help="Start without rule breakpoints (by default AI Buddy pauses before and after each "
+                             "inference that writes or reviews Minesweeper rules).")
     parser.add_argument("--no-ui", dest="ui", action="store_false", help="Terminal only; no browser UI.")
     parser.add_argument("--ui-port", type=int, default=0, help="Browser UI port on 127.0.0.1 (default: any free port).")
     parser.add_argument("--open", dest="openBrowser", action="store_true",
@@ -185,7 +200,8 @@ def _config(args, managedLlama=None) -> dict:
     if args.max_tokens is not None:
         options["maxTokens"] = args.max_tokens
     aiBuddy = {"providerName": "llama.cpp", "model": None if managedLlama is not None else args.model,
-               "providerOptions": options, "breakpointsAtStart": bool(args.breakAtStart)}
+               "providerOptions": options, "breakpointsAtStart": bool(args.breakAtStart),
+               "ruleBreakpointsAtStart": bool(getattr(args, "ruleBreakAtStart", True))}
     if args.settings is not None:
         aiBuddy.update(args.settings)
     if args.memory is not None:
@@ -246,13 +262,25 @@ class Console:
 
     def paused(self, inference: dict) -> None:
         self.pausedInference = inference
+        kind = "rule breakpoint" if inference.get("reason") == "rule" else "breakpoint"
+        if inference.get("phase") == "follow-up":
+            self.diagnostic(f"{kind}: sending a follow-up about {inference['inferenceId']}")
+            return
         if inference.get("phase") == "output":
-            self.diagnostic(f"breakpoint: response of {inference['inferenceId']} received, not yet acted on. "
-                            "/edit, /continue")
+            replies = [turn for turn in inference.get("followUp") or [] if turn["role"] == "assistant"]
+            commands = "/edit, /continue, /ask, /retry" + (", /accept" if inference.get("formatError") else "")
+            if replies:
+                self.diagnostic(f"{kind}: reply {len(replies)} to your follow-up about {inference['inferenceId']}. "
+                                f"/use to act on it, /show for the response to act on; {commands}")
+                self.out("----- reply -----\n" + replies[-1]["content"] + "\n-----------------")
+                return
+            self.diagnostic(f"{kind}: response of {inference['inferenceId']} received, not yet acted on. {commands}")
             self.out("----- response -----\n" + inference["rawOutput"] + "\n--------------------")
         else:
-            self.diagnostic(f"breakpoint: inference {inference['inferenceId']} is about to start. "
+            self.diagnostic(f"{kind}: inference {inference['inferenceId']} is about to start. "
                             "/show, /edit, /continue")
+            if inference.get("reason") == "rule":
+                self.out("----- prompt -----\n" + (inference.get("prompt") or "") + "\n------------------")
 
     def finished(self, record: dict) -> None:
         self.pausedInference = None
@@ -421,17 +449,26 @@ def main(argv=None) -> int:
                 elif command == "ui":
                     console.out(f"Browser UI: {uiLink}" if uiLink else "The browser UI is off (--no-ui).")
                 elif command == "break":
-                    driver.setBreakBeforeInference(argument.lower() in ("on", "1", "yes", ""))
+                    words = argument.lower().split()
+                    if words[:1] == ["rules"]:
+                        driver.setBreakOnRuleWork(words[1:2] in ([], ["on"], ["1"], ["yes"]))
+                    else:
+                        driver.setBreakBeforeInference(argument.lower() in ("on", "1", "yes", ""))
                 elif command == "show":
                     paused = console.pausedInference
                     if paused is None:
                         console.diagnostic("no inference is paused at the breakpoint")
+                    elif paused.get("phase") == "follow-up":
+                        console.out("\n".join(f"--- {turn['role']} ---\n{turn['content']}"
+                                              for turn in paused.get("conversation") or []))
                     else:
                         console.out(paused["rawOutput"] if paused.get("phase") == "output" else paused["prompt"])
                 elif command == "edit":
                     paused = console.pausedInference
                     if paused is None:
                         console.diagnostic("no inference is paused at the breakpoint")
+                    elif paused.get("phase") == "follow-up":
+                        console.diagnostic("a follow-up is being sent; edit the response when it is back")
                     else:
                         field = "rawOutput" if paused.get("phase") == "output" else "prompt"
                         edited = _editText(paused[field])
@@ -447,6 +484,15 @@ def main(argv=None) -> int:
                     driver.continueExecution()
                 elif command == "retry":
                     driver.retryOutput()
+                elif command == "ask":
+                    if not argument.strip():
+                        console.diagnostic("usage: /ask <message to the model about its response>")
+                    else:
+                        driver.followUp(argument)
+                elif command == "use":
+                    driver.useReply(int(argument) - 1 if argument.strip().isdigit() else None)
+                elif command == "accept":
+                    driver.acceptAnyway()
                 elif command == "pause":
                     driver.pause()
                 elif command in ("interrupt", "interrupt!"):
@@ -543,6 +589,10 @@ def main(argv=None) -> int:
                 elif command in ("game", "game!"):
                     payload = {"important": command == "game!"}
                     parts = argument.split()
+                    for play in ("rules", "free"):
+                        if play in (part.lower() for part in parts):
+                            payload["play"] = play
+                            parts = [part for part in parts if part.lower() != play]
                     try:
                         if parts and "x" in parts[0].lower():
                             width, height = parts.pop(0).lower().split("x")
@@ -558,8 +608,13 @@ def main(argv=None) -> int:
                 elif command in ("board", "board!"):
                     state = ask("aiBuddy.game.minesweeper.state@1", {"showMines": command == "board!"})
                     if state.get("board"):
-                        console.out(state["summary"] + f" [{state['status']}]")
+                        console.out(state["summary"] + f" [{state['status']}, {state.get('play', 'free')} play]")
                         console.out("\n".join(state["board"]))
+                        for move in state.get("moves", []):
+                            rule = f" by rule '{move['ruleName']}'" if move.get("ruleName") else ""
+                            if rule and command == "board!" and "ruleMatched" in move:
+                                rule += " [pattern fits]" if move["ruleMatched"] else " [pattern does NOT fit]"
+                            console.out(f"  {move['op']} {move['row']},{move['column']}{rule}: {move['outcome']}")
                     else:
                         console.diagnostic("no game in progress")
                 elif command in ("activate", "deactivate", "rest", "wake"):
@@ -582,13 +637,14 @@ def main(argv=None) -> int:
                         console.diagnostic("usage: /rule <scope> <text>")
                     else:
                         intervene("aiBuddy.debug.rule.add@1",
-                                  {"scope": scope, "text": text, "editable": command == "rule+"})
+                                  {"scope": scope, "text": text.replace("\\n", "\n"), "editable": command == "rule+"})
                 elif command in ("revise-rule", "retire-rule", "order-rule", "protect", "unprotect"):
                     ruleId, _, rest = argument.partition(" ")
                     if not re.fullmatch(r"r\d{6}", ruleId):
                         console.diagnostic(f"usage: /{command} <rId> ...   (ids from /rules)")
                     elif command == "revise-rule":
-                        intervene("aiBuddy.debug.rule.change@1", {"ruleId": ruleId, "action": "revise", "text": rest})
+                        intervene("aiBuddy.debug.rule.change@1",
+                                  {"ruleId": ruleId, "action": "revise", "text": rest.replace("\\n", "\n")})
                     elif command == "retire-rule":
                         intervene("aiBuddy.debug.rule.change@1", {"ruleId": ruleId, "action": "retire"})
                     elif command == "order-rule":
