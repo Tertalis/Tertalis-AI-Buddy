@@ -25,5 +25,30 @@ export function tools(session) {
       result.textContent = pretty(value);
     } catch { result.textContent = ''; }
   }}, 'Run');
-  return h('section', {}, h('h2', {}, 'Developer tools'), select, payload, h('div', {class: 'row'}, run, note), result);
+  const promptNote = h('span', {class: 'note', id: 'prompt-config-note'});
+  const promptResult = h('pre', {id: 'prompt-config-result'});
+  let promptBusy = false;
+  const promptAction = async (reload, editorEnabled) => {
+    if (promptBusy) return;
+    promptBusy = true;
+    try {
+      const value = await act(session, promptNote, reload ? 'aiBuddy.intervene' : 'aiBuddy.read', {
+        capability: reload ? 'aiBuddy.debug.prompt.reload@1' : 'aiBuddy.debug.prompt.describe@1',
+        payload: editorEnabled === undefined ? {} : {editorEnabled},
+      });
+      promptResult.textContent = pretty(value);
+      promptNote.textContent = reload ? 'Reload accepted. New preparations use revision ' + value.revision
+        : 'Active prompt revision ' + value.revision;
+    } catch { /* Keep the last confirmed snapshot visible with the error. */ }
+    finally { promptBusy = false; }
+  };
+  return h('section', {}, h('h2', {}, 'Developer tools'),
+    h('h3', {}, 'Prompt configuration'),
+    h('div', {class: 'row'},
+      h('button', {id: 'prompt-config-read', onclick: () => promptAction(false)}, 'Inspect active'),
+      h('button', {id: 'prompt-config-reload', onclick: () => promptAction(true)}, 'Reload from disk'),
+      h('button', {id: 'prompt-config-editor-on', onclick: () => promptAction(true, true)}, 'Reload with editor'),
+      h('button', {id: 'prompt-config-editor-off', onclick: () => promptAction(true, false)}, 'Reload without editor'),
+      promptNote),
+    promptResult, select, payload, h('div', {class: 'row'}, run, note), result);
 }

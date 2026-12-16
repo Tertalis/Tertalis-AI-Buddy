@@ -72,6 +72,8 @@ Developer commands:
   /interrupt        cancel the running inference (it stays prepared and paused);
                     with the managed server use /interrupt! (see the limitation in README)
   /model            list the configured models (managed server); /model <name> switches
+  /prompt-config    show active prompt revision, digest and source layers
+  /prompt-reload [on|off]  reload prompt files; optionally enable/disable editor overlay
   /raw              raw output, interpretation and timing of the last inference
   /record <id>      show a stored record (e.g. i000001, w000001, e000001)
   /memories <text>  run memory retrieval for <text> and show what is found
@@ -147,6 +149,7 @@ def _parseArgs(argv):
     parser.add_argument("--prompt-template", type=str, help="Prompt template JSON5; relative to pack/.")
     parser.add_argument("--prompt-parts", type=str, help="Prompt parts JSON5; relative to pack/.")
     parser.add_argument("--prompt-overrides", type=str, help="Optional prompt overrides JSON5; relative to pack/.")
+    parser.add_argument("--no-prompt-editor", action="store_true", help="Ignore prompt-editor.local.json5 at startup.")
     parser.add_argument("--memory", type=json.loads, default=None, metavar="JSON",
                         help='Memory settings, e.g. \'{"recentLimit": 4, "automaticLimit": 5, '
                              '"recallLimit": 5, "maxContinuations": 4}\'.')
@@ -212,6 +215,8 @@ def _config(args, managedLlama=None) -> dict:
                           ("prompt_overrides", "promptOverrides")):
         if getattr(args, argument, None) is not None:
             aiBuddy[key] = getattr(args, argument)
+    if getattr(args, "no_prompt_editor", False):
+        aiBuddy["promptEditorEnabled"] = False
     if managedLlama is not None and args.model is not None:
         aiBuddy["modelAtStart"] = args.model
     config = {"llamaCpp": llama, "aiBuddy": aiBuddy}
@@ -514,6 +519,15 @@ def main(argv=None) -> int:
                     else:
                         console.diagnostic(f"switching to {argument} (loading can take a while)...")
                         intervene("aiBuddy.debug.llm.select@1", {"model": argument})
+                elif command == "prompt-config":
+                    console.showRecord(ask("aiBuddy.debug.prompt.describe@1"))
+                elif command == "prompt-reload":
+                    if argument not in ("", "on", "off"):
+                        console.diagnostic("usage: /prompt-reload [on|off]")
+                    else:
+                        console.diagnostic("prompt reload requested; applies to future preparations after acceptance")
+                        intervene("aiBuddy.debug.prompt.reload@1",
+                                  {} if not argument else {"editorEnabled": argument == "on"})
                 elif command == "raw":
                     console.showRecord(console.lastRecord)
                 elif command == "record":

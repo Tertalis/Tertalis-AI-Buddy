@@ -8,7 +8,7 @@ continue and rest for this activity, regardless of template overrides. Speech
 ends a turn; internal continuations before speech remain bounded by the existing
 memory continuation limit. Timing/limit defaults live in `pack/conversation.json5`
 and accept runtime `aiBuddy.proactive` overrides. All JSON5 property names and
-strings stay double-quoted. Restart after changing configuration.
+strings stay double-quoted. Conversation timing still uses its existing startup settings.
 
 Prompt order and wording live in `pack/prompt-template.json5` and
 `pack/prompt-parts.json5`. Both use `"format": "aibuddy.prompt-template@2"`.
@@ -49,7 +49,49 @@ against `pack/`, including values supplied through `--settings` as
 `promptTemplate`, `promptParts` and `promptOverrides`. Explicit CLI options win
 over those settings. An override may contain `"parts"`, `"phrases"` and/or
 `"templates"`; each named value replaces its entire definition, without deep
-merging. Definitions can be literal strings, arrays or nodes:
+merging.
+
+## Runtime reload and local files
+
+The committed base files are defaults. If no explicit base path is selected,
+`pack/prompt-template.local.json5` and `pack/prompt-parts.local.json5` replace
+their respective full defaults when present. Without an explicit
+`--prompt-overrides`/settings path, `pack/prompt-overrides.local.json5` supplies
+an optional hand-edited partial override. Finally, the optional
+`pack/prompt-editor.local.json5` supplies a separate partial overlay. All four
+local names are ignored by Git. Explicit CLI/settings paths keep their previous
+meaning. The editor overlay is highest precedence; each named definition
+replaces its predecessor entirely. Nothing writes these files during reload.
+
+Use the terminal `/prompt-config` command or the browser Developer tools
+**Inspect active** action to see which files supplied the active configuration,
+the revision, SHA-256 digest, per-definition source roles, and definitions
+masked by the editor overlay. In particular, reloading a hand-edited definition
+does not bypass an editor override. To reload without that layer, use
+`/prompt-reload off` or **Reload without editor**; `on` enables it again.
+`--no-prompt-editor` (or `aiBuddy.promptEditorEnabled: false` in settings)
+disables the overlay at startup. The run-local toggle is not a permanent
+change to startup settings.
+
+Edit a file in VS Code, save, then use `/prompt-reload` or **Reload from disk**.
+The executor queues the developer Job without interrupting an inference.
+The candidate is parsed, structurally validated and render-probed using
+representative synthetic contexts. Only an accepted Job activates the
+candidate; a parse or probe failure leaves the prior active snapshot intact.
+Inspection reports the active run-local snapshot, not an unsaved file change.
+Every accepted reload advances the run-local revision even if the effective
+content digest is unchanged. Real rendering retains its state-specific
+validation; probes do not guarantee every possible future state.
+Prepared/generated inferences keep their original prompt, configuration
+evidence and offered actions; processing-time diagnostic wording may use the
+new snapshot and does not change those permissions. Only newly prepared
+prompts use the new composition. Restart loads the current files anew.
+
+This delivery provides manual reload and inspection only. Visual editing,
+preview, writing the editor overlay and automatic file watching are subsequent
+increments.
+
+Definitions can be literal strings, arrays or nodes:
 
 | Node | Meaning |
 |---|---|
@@ -92,8 +134,8 @@ reasons shown to the model when a written rule cannot be used are the
 `symmetry:`, `pattern:`, the pattern symbols) are syntax read by the parser and are
 not phrases.
 
-Configuration is loaded and validated before the run starts. Restart to apply
-edits; each running Buddy retains its own snapshot. `personality.json5` seeds
+Configuration is structurally validated before the run starts. Each running
+Buddy retains its own snapshot until a successful manual reload. `personality.json5` seeds
 new instances; changing it does not replace an existing saved personality.
 Prepared prompts and generated responses resume with their original text and
 permissions. Older records without rendering evidence retain their legacy

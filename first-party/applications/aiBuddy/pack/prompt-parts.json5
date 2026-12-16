@@ -1,4 +1,4 @@
-// AI Buddy prompt configuration. Changes take effect after restart.
+// AI Buddy prompt configuration. Changes take effect after successful reload or restart.
 {
   "format": "aibuddy.prompt-template@2",
   "parts": {

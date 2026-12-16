@@ -66,6 +66,7 @@ produced by inference is ever mapped to them.
 """
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import json
@@ -116,6 +117,7 @@ _OUTBOX_DELIVERED = "aibuddy/outbox/delivered"
 _DEBUG = "aibuddy/debug"
 _PENDING_ERROR_ACK = "aibuddy/pending-error-ack"
 _HOST_COMMITTED = "aibuddy/host/committed"
+_PROMPT_COMMITTED = "aibuddy/host/prompt-committed"
 _PROACTIVE = "aibuddy/conversation"
 _USER_SEQUENCE = "aibuddy/conversation-user-sequence"
 _COMPOSITION = "aibuddy/composition"
@@ -1916,10 +1918,12 @@ def _json5Object(text: str, source: str) -> dict:
 
 
 class _PromptBundle:
-    """One validated run snapshot of Buddy templates, parts and helper wording."""
+    """One validated snapshot of Buddy templates, parts and helper wording."""
 
     def __init__(self, templates: dict, parts: dict, phrases: dict, source: str):
         self.source = source
+        self.revision = None
+        self.applicationRunId = None
         # Detach all input objects. Rendering never mutates the resulting snapshot.
         self.templates, self.parts, self.phrases = json.loads(json.dumps([templates, parts, phrases], allow_nan=False))
         self.digest = _sha256(
@@ -2119,45 +2123,194 @@ class _PromptBundle:
                 "offeredActions": sorted(offered),
                 "shown": {source: sources[source].get("ids", []) for source in sorted(used)},
             }
+        if self.revision is not None:
+            evidence.update(configurationRevision=self.revision, configurationRunId=self.applicationRunId)
         return text, evidence
 
 
-def _loadPromptBundle(ctx=None) -> _PromptBundle:
-    """Read explicit files once per run; relative paths are based on the pack root."""
+def _loadPromptBundle(ctx=None, *, editorEnabled=None) -> _PromptBundle:
+    """Load selected/default-or-local files, then hand and editor overlays.
+
+    Standalone helpers deliberately use committed defaults. Runtime discovery
+    uses managed I/O observations, distinguishing a missing optional file from
+    an unreadable or malformed existing file.
+    """
     base = Path(__file__).resolve().parent if ctx is None else ctx.packRoot
     config = {} if ctx is None else ctx.config.get("aiBuddy", {})
     if not isinstance(config, dict):
         raise ValueError("aiBuddy configuration must be an object")
-    paths = []
+    if editorEnabled is None:
+        editorEnabled = config.get("promptEditorEnabled", True)
+    if type(editorEnabled) is not bool:
+        raise ValueError("aiBuddy.promptEditorEnabled must be a bool")
+    paths = {}
+    definitions = {"templates": {}, "parts": {}, "phrases": {}}
+    masked = {key: [] for key in definitions}
 
-    def read(setting, default):
-        selected = config.get(setting, default)
-        if type(selected) is not str or not selected:
-            raise ValueError(f"aiBuddy.{setting} must be a nonempty file path string")
-        path = Path(selected)
-        path = path if path.is_absolute() else base / path
-        paths.append(str(path))
-        value = _json5Object(path.read_text(encoding="utf-8") if ctx is None else ctx.io.readText(path), str(path))
+    def optional(name):
+        path = base / name
+        if ctx is None:
+            return None
+        observed = ctx.io.observeFile(path)
+        if observed["state"] == "missing":
+            return None
+        if observed["state"] != "file":
+            raise ValueError(f"{path}: expected a regular file")
+        return path
+
+    def choose(setting, local, default=None):
+        if setting in config and (default is not None or config[setting] is not None):
+            selected = config[setting]
+            if type(selected) is not str or not selected:
+                raise ValueError(f"aiBuddy.{setting} must be a nonempty file path string")
+            path = Path(selected)
+            return path if path.is_absolute() else base / path
+        return optional(local) or (base / default if default is not None else None)
+
+    def read(role, path):
+        paths[role] = str(path)
+        return _json5Object(path.read_text(encoding="utf-8") if ctx is None else ctx.io.readText(path), str(path))
+
+    def readBase(role, path, groups):
+        value = read(role, path)
+        keys = {"format", *groups}
+        if set(value) != keys or value.get("format") != PROMPT_FORMAT:
+            raise ValueError(f"{path}: expected {PROMPT_FORMAT} and properties {sorted(keys)}")
+        if any(not isinstance(value[key], dict) for key in groups):
+            raise ValueError(f"{path}: templates, parts and phrases must be objects")
+        for key in groups:
+            definitions[key].update(dict.fromkeys(value[key], role))
         return value
 
-    template = read("promptTemplate", "prompt-template.json5")
-    parts = read("promptParts", "prompt-parts.json5")
-    for number, (value, keys) in enumerate(((template, {"format", "templates"}), (parts, {"format", "parts", "phrases"}))):
-        if set(value) != keys or value.get("format") != PROMPT_FORMAT:
-            raise ValueError(f"{paths[number]}: expected {PROMPT_FORMAT} and properties {sorted(keys)}")
-        if any(not isinstance(value[key], dict) for key in keys - {"format"}):
-            raise ValueError(f"{paths[number]}: templates, parts and phrases must be objects")
-    if config.get("promptOverrides") is not None:
-        override = read("promptOverrides", "")
-        if override.get("format") not in (PROMPT_FORMAT, "aibuddy.prompt-template@1") or set(override) - {"format", "templates", "parts", "phrases"}:
-            raise ValueError(f"{paths[-1]}: invalid prompt override format/properties")
-        for key in ("templates", "parts", "phrases"):
-            changes = override.get(key, {})
-            target = template if key == "templates" else parts
+    template = readBase("template", choose("promptTemplate", "prompt-template.local.json5", "prompt-template.json5"),
+                        ("templates",))
+    parts = readBase("parts", choose("promptParts", "prompt-parts.local.json5", "prompt-parts.json5"),
+                     ("parts", "phrases"))
+
+    def overlay(role, path):
+        if path is None:
+            return
+        value = read(role, path)
+        if value.get("format") not in (PROMPT_FORMAT, "aibuddy.prompt-template@1") or set(value) - {
+            "format", "templates", "parts", "phrases"
+        }:
+            raise ValueError(f"{path}: invalid prompt override format/properties")
+        for key in definitions:
+            changes = value.get(key, {})
             if not isinstance(changes, dict):
-                raise ValueError(f"{paths[-1]}: overrides.{key} must be an object")
+                raise ValueError(f"{path}: overrides.{key} must be an object")
+            target = template if key == "templates" else parts
+            if role == "editor":
+                masked[key] = sorted(set(changes) & set(target[key]))
             target[key].update(changes)
-    return _PromptBundle(template["templates"], parts["parts"], parts["phrases"], "; ".join(paths))
+            definitions[key].update(dict.fromkeys(changes, role))
+
+    overlay("override", choose("promptOverrides", "prompt-overrides.local.json5"))
+    if editorEnabled:
+        overlay("editor", optional("prompt-editor.local.json5"))
+    bundle = _PromptBundle(template["templates"], parts["parts"], parts["phrases"], "; ".join(paths.values()))
+    bundle.configurationSources = {
+        "files": paths, "definitionSources": definitions, "editorEnabled": editorEnabled,
+        "editorMasks": masked,
+    }
+    return bundle
+
+
+def _validatePromptCandidate(bundle):
+    """Probe representative render contexts before live activation.
+
+    These synthetic contexts never invoke Buddy or consume state. They exercise
+    mandatory context and eligible-action validation, including a choice and
+    passive roots. Real render validation remains authoritative for later state.
+    """
+    common = {"say", "remember", "intend", "rule"}
+    probes = [
+        ("task", common | {"rest", "recall", "continue", "activity"}, {"canRecall", "canStartActivity"}, False),
+        ("task with rules", common | {"rest", "disregard", "revise", "reorder", "retire"},
+         {"hasRules", "hasSteps", "hasPersonalMemories", "retrievalEnabled", "hasStyle"}, True),
+        ("user input with game", common | {"rest", "reveal", "flag", "unflag", "continue", "recall"},
+         {"canRecall"}, True),
+        ("choice", common | {"choose"}, {"isChoice"}, False),
+        ("proactive conversation", {"say", "remember", "rest", "recall", "continue"}, {"canRecall"}, False),
+        ("free play", common | {"reveal", "flag", "unflag", "stop", "disregard", "revise", "reorder", "retire"},
+         {"isActivity", "hasRules"}, True),
+        ("rule play", {"say", "remember", "intend", "stop", "apply", "norule"},
+         {"isActivity", "minesweeperRules", "playsByRules", "hasRules"}, True),
+        ("rule play without rules", {"say", "remember", "intend", "stop", "norule"},
+         {"isActivity", "minesweeperRules", "playsByRules"}, False),
+        ("rule writing", {"say", "remember", "intend", "stop", "rule", "revise", "retire"},
+         {"isActivity", "minesweeperRules", "writesPatternRules", "hasRules"}, True),
+        ("memory-processing", {"remember", "react"}, set(), False),
+        ("memory-processing", {"remember", "react"}, set(), True),
+        ("salient-subjects", {"remember", "candidate"}, set(), False),
+        ("salient-subjects", {"remember", "candidate"}, set(), True),
+    ]
+    scalars = dict.fromkeys(_PROMPT_SCALARS, "probe")
+    scalars.update(movesPerStep=1, appliesPerStep=1, maxCandidates=1)
+    for name, eligible, facts, populated in probes:
+        root = name if name in _PASSIVE_ALLOWED else "active"
+        sources = {key: _source() for key in _PROMPT_SOURCES}
+        sources["thinkingProtocol"] = _source([bundle.phrases["thinking.protocol"]])
+        sources["latestExperiences"] = _source([bundle.phrases["thinking.latest.unsupplied"]])
+        sources["personality"] = _source([bundle.phrases["personality.heading"], "probe personality"])
+        if root == "active":
+            sources["situation"] = _source(["probe situation"])
+            if populated:
+                for key in ("lifecycle", "importantState", "relevantState", "recent", "timePressure"):
+                    sources[key] = _source(["probe"])
+            if "hasSteps" in facts:
+                sources["previousSteps"] = _source(["probe step"])
+            if "hasPersonalMemories" in facts and "retrievalEnabled" in facts:
+                sources["memories"] = _source(["probe memory"])
+            if name == "user input with game":
+                sources["activity"] = _source(["probe game board"])
+            if "hasRules" in facts:
+                sources["rules"] = _source([{"text": "probe rule", "number": 1, "protection": ""},
+                                            {"text": "probe protected rule", "number": 2,
+                                             "protection": bundle.phrases["rules.protected"]}])
+        elif populated:
+            for key in ("material", "associated", "openPurposes"):
+                sources[key] = _source(["probe"])
+        try:
+            bundle.render(root, {"scalars": scalars, "sources": sources, "eligible": eligible,
+                                 "facts": {key: key in facts for key in _PROMPT_FACTS}})
+        except ValueError as error:
+            raise ValueError(f"Prompt candidate failed the {name} render probe: {error}") from error
+
+
+def _describePromptBundle(bundle):
+    return {"configurationSha256": bundle.digest, "revision": bundle.revision,
+            "applicationRunId": bundle.applicationRunId, **copy.deepcopy(bundle.configurationSources)}
+
+
+def describePromptConfiguration(ctx, payload):
+    """Read the actual active run-local configuration, not files under edit."""
+    return _describePromptBundle(_promptBundle())
+
+
+def reloadPromptConfiguration(ctx, payload):
+    """Stage a validated replacement in the executor lane; activate on Job commit."""
+    if ctx.inspection:
+        raise RuntimeError("Prompt reload requires a developer Job.")
+    payload = {} if payload is None else _requirePayload(payload)
+    if set(payload) - {"editorEnabled"}:
+        raise ValueError("Only editorEnabled may be passed to prompt reload.")
+    link = _LINKS[ctx.identity.codeEntryInstanceId]
+    old = link.promptBundle
+    editorEnabled = payload.get("editorEnabled", old.configurationSources["editorEnabled"])
+    if type(editorEnabled) is not bool:
+        raise ValueError("editorEnabled must be a bool")
+    candidate = _loadPromptBundle(ctx, editorEnabled=editorEnabled)
+    _validatePromptCandidate(candidate)
+    candidate.revision = old.revision + 1
+    candidate.applicationRunId = link.applicationRunId
+    marker = {"applicationRunId": link.applicationRunId, "revision": candidate.revision,
+              "configurationSha256": candidate.digest}
+    transaction = ctx.memory.openTransaction()
+    transaction.set(_PROMPT_COMMITTED, marker)
+    transaction.commit()
+    link.pendingPrompt = (marker, candidate)
+    return _describePromptBundle(candidate)
 
 
 @functools.lru_cache(maxsize=1)
@@ -4753,6 +4906,7 @@ class HostLink:
         self._running = False
         self._fragments: list[str] = []
         self.listenerFailures = 0
+        self.pendingPrompt = None
 
     # records --------------------------------------------------------------
     def attach(self, listener) -> int:
@@ -4818,6 +4972,14 @@ class HostLink:
                 and committed.get("token") == token
             )
             self._publishLocked({"kind": "confirmation", "token": token, "committed": ok})
+
+    def resolvePrompt(self, committed) -> None:
+        """Publish the staged snapshot only after the actual Job is accepted."""
+        if self.pendingPrompt is not None:
+            marker, candidate = self.pendingPrompt
+            self.pendingPrompt = None
+            if committed == marker:
+                self.promptBundle = candidate
 
     # streaming ------------------------------------------------------------
     def beginInference(self, inferenceId: str, jobId: str | None = None) -> None:
@@ -5448,6 +5610,8 @@ CAPABILITIES = {
     "aiBuddy.outbox.pending@1": pendingOutbox,
     "aiBuddy.outbox.acknowledge@1": acknowledgeOutbox,
     "aiBuddy.debug.prompt.replace@1": replacePrompt,
+    "aiBuddy.debug.prompt.describe@1": describePromptConfiguration,
+    "aiBuddy.debug.prompt.reload@1": reloadPromptConfiguration,
     "aiBuddy.debug.output.replace@1": replaceOutput,
     "aiBuddy.debug.record.describe@1": describeRecord,
     "aiBuddy.debug.status@1": describeStatus,
@@ -5563,6 +5727,7 @@ def _guarded(handler, capabilityId: str, link: HostLink):
         try:
             if first:
                 link.resolve(_load(ctx.memory, _HOST_COMMITTED))
+                link.resolvePrompt(_load(ctx.memory, _PROMPT_COMMITTED))
             result = handler(guarded, payload)
             if capabilityId == STEP_CAPABILITY:
                 batch["directive"] = dict(result)
@@ -5619,6 +5784,8 @@ def onLoad(ctx):
     """Registers AI Buddy capabilities, each guarded; returns this run's HostLink as state."""
     bundle = _loadPromptBundle(ctx)
     link = HostLink(ctx.identity.applicationRunId)
+    bundle.revision = 1
+    bundle.applicationRunId = link.applicationRunId
     link.promptBundle = bundle
     _LINKS[ctx.identity.codeEntryInstanceId] = link
     for capabilityId, handler in CAPABILITIES.items():

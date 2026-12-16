@@ -236,3 +236,43 @@ def test_inference_history_keeps_only_the_most_recent(makeHarness, monkeypatch):
     h.bridge.pump()
     ids = [item["id"] for item in track(h, "aibuddy.inferences")]
     assert len(ids) == 3 and ids == sorted(ids) and ids[-1] == track(h, "aibuddy.inference")["last"]["id"]
+
+
+def test_prompt_reload_browser_result_commits_and_invalid_candidate_preserves_active(makeHarness, tmp_path):
+    import json
+
+    path = tmp_path / "prompt-overrides.json5"
+
+    def edit(parts):
+        path.write_text(json.dumps({"format": "aibuddy.prompt-template@2", "parts": parts}), encoding="utf-8")
+
+    edit({"introduction": "Original browser prompt"})
+    h = makeHarness(["<say>ok</say>"], frontend=True, settings={"promptOverrides": str(path)})
+    read = {"capability": "aiBuddy.debug.prompt.describe@1"}
+    reload = {"capability": "aiBuddy.debug.prompt.reload@1", "payload": {}}
+    originalId = invoke(h, "aiBuddy.read", read)
+    drain(h)
+    original = outcome(h, originalId)["value"]
+    invoke(h, "aiBuddy.breakpoints", {"enabled": True})
+    invoke(h, "aiBuddy.say", {"text": "First"})
+    drain(h)
+    pause = track(h, "aibuddy.breakpoint")
+    assert "Original browser prompt" in pause["text"]
+    edit({"thinkingProtocol": []})
+    rejected = invoke(h, "aiBuddy.intervene", reload)
+    drain(h)
+    assert outcome(h, rejected)["role"] == "flowError"
+    unchanged = invoke(h, "aiBuddy.read", read)
+    drain(h)
+    assert outcome(h, unchanged)["value"] == original
+
+    edit({"introduction": "Revised browser prompt"})
+    accepted = invoke(h, "aiBuddy.intervene", reload)
+    drain(h)
+    result = outcome(h, accepted)
+    assert result["role"] == "result"
+    assert result["value"]["revision"] == original["revision"] + 1
+    described = invoke(h, "aiBuddy.read", read)
+    drain(h)
+    assert outcome(h, described)["value"] == result["value"]
+    assert track(h, "aibuddy.breakpoint") == pause

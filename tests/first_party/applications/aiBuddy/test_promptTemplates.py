@@ -133,7 +133,8 @@ def test_configuration_paths_are_pack_relative_and_unknown_values_fail_before_st
     path = tmp_path / "new-template.json5"
     path.write_text(json.dumps({"format": engine.PROMPT_FORMAT, "templates": []}), encoding="utf-8")
     ctx = SimpleNamespace(packRoot=base, config={"aiBuddy": {"promptTemplate": str(path)}},
-                          io=SimpleNamespace(readText=lambda selected: Path(selected).read_text(encoding="utf-8")))
+                          io=SimpleNamespace(readText=lambda selected: Path(selected).read_text(encoding="utf-8"),
+                                           observeFile=lambda selected: {"state": "file" if Path(selected).is_file() else "missing"}))
     with pytest.raises(ValueError, match="must be objects"):
         engine._loadPromptBundle(ctx)
     ctx.config["aiBuddy"] = {"promptParts": False}
@@ -258,3 +259,71 @@ def test_rules_omitted_from_prompt_cannot_be_edited_by_number(makeHarness, tmp_p
     assert h.read("aiBuddy.debug.rule.list@1") == before
     assert "revise" not in h.finished[0]["rendering"]["offeredActions"]
     assert h.finished[0]["disregarded"] == []
+
+def test_runtime_prompt_layers_and_source_precedence(engine, tmp_path):
+    base = Path(engine.__file__).parent
+    for name in ("prompt-template.json5", "prompt-parts.json5"):
+        (tmp_path / name).write_bytes((base / name).read_bytes())
+    original = engine._standalonePromptBundle()
+    localParts = {"format": engine.PROMPT_FORMAT, "parts": dict(original.parts, introduction="Local"),
+                  "phrases": original.phrases}
+    (tmp_path / "prompt-parts.local.json5").write_text(json.dumps(localParts), encoding="utf-8")
+    (tmp_path / "prompt-overrides.local.json5").write_text(
+        json.dumps({"format": engine.PROMPT_FORMAT, "parts": {"introduction": "Hand override"}}), encoding="utf-8")
+    (tmp_path / "prompt-editor.local.json5").write_text(
+        json.dumps({"format": engine.PROMPT_FORMAT, "parts": {"introduction": "Editor overlay"}}), encoding="utf-8")
+    ctx = SimpleNamespace(packRoot=tmp_path, config={"aiBuddy": {}},
+                          io=SimpleNamespace(readText=lambda path: path.read_text(encoding="utf-8"),
+                                             observeFile=lambda path: {"state": "file" if path.is_file() else "missing"}))
+    enabled = engine._loadPromptBundle(ctx)
+    assert enabled.parts["introduction"] == "Editor overlay"
+    assert enabled.configurationSources["definitionSources"]["parts"]["introduction"] == "editor"
+    assert enabled.configurationSources["editorMasks"]["parts"] == ["introduction"]
+    assert enabled.configurationSources["files"]["parts"].endswith("prompt-parts.local.json5")
+    disabled = engine._loadPromptBundle(ctx, editorEnabled=False)
+    assert disabled.parts["introduction"] == "Hand override"
+    assert disabled.configurationSources["definitionSources"]["parts"]["introduction"] == "override"
+    ctx.config["aiBuddy"]["promptParts"] = "prompt-parts.json5"
+    explicit = engine._loadPromptBundle(ctx, editorEnabled=False)
+    assert explicit.configurationSources["files"]["parts"].endswith("prompt-parts.json5")
+    assert explicit.parts["introduction"] == "Hand override"
+    engine._validatePromptCandidate(enabled)
+
+
+def test_reload_keeps_prepared_prompt_permissions_and_rejects_bad_candidate(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"introduction": "Old prompt", "action.say": []})
+    h = makeHarness(["<say>not offered</say><remember>first</remember>", "<say>new answer</say>"], settings=settings)
+    before = h.read("aiBuddy.debug.prompt.describe@1")
+    h.driver.setBreakBeforeInference(True)
+    h.run("first")
+    old = h.read("aiBuddy.debug.record.describe@1", {"id": h.pauses[-1]["inferenceId"]})
+    assert "Old prompt" in old["prompt"] and "say" not in old["rendering"]["offeredActions"]
+    override(tmp_path, parts={"thinkingProtocol": []})
+    with pytest.raises(Exception, match="render probe"):
+        h.developer("aiBuddy.debug.prompt.reload@1", {})
+    assert h.read("aiBuddy.debug.prompt.describe@1") == before
+    override(tmp_path, parts={"introduction": "New prompt"})
+    result = h.developer("aiBuddy.debug.prompt.reload@1", {})
+    assert result["revision"] == before["revision"] + 1
+    assert h.read("aiBuddy.debug.prompt.describe@1") == result
+    assert h.read("aiBuddy.debug.record.describe@1", {"id": old["id"]}) == old
+    h.continueRun()
+    assert h.spoken == [] and h.finished[-1]["rendering"]["configurationSha256"] == before["configurationSha256"]
+    h.run("second")
+    nextRecord = h.read("aiBuddy.debug.record.describe@1", {"id": h.pauses[-1]["inferenceId"]})
+    assert "New prompt" in nextRecord["prompt"] and "say" in nextRecord["rendering"]["offeredActions"]
+    assert nextRecord["rendering"]["configurationRevision"] == result["revision"]
+    h.continueRun()
+    assert h.spoken == ["new answer"]
+
+
+def test_discarded_reload_marker_does_not_activate_candidate(engine):
+    link = engine.HostLink("test-run")
+    link.promptBundle = "old"
+    marker = {"applicationRunId": "test-run", "revision": 2, "configurationSha256": "new"}
+    link.pendingPrompt = (marker, "new")
+    link.resolvePrompt(None)
+    assert link.promptBundle == "old" and link.pendingPrompt is None
+    link.pendingPrompt = (marker, "new")
+    link.resolvePrompt(marker)
+    assert link.promptBundle == "new" and link.pendingPrompt is None

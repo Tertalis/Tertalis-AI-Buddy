@@ -7,6 +7,17 @@ Requirements and design: `ai-buddy-conceptual-design.txt`,
 `ai-buddy-initial-materialization-requirements.txt` and `ai-buddy-handoff.txt`.
 How it is implemented and why: `ai-buddy-implementation-design.txt`.
 
+## Prompt configuration at runtime
+
+Edit the JSON5 prompt files, then use terminal `/prompt-reload` or browser
+Developer tools **Reload from disk**. **Inspect active** / `/prompt-config`
+reports the accepted configuration revision, digest and source layers. Invalid
+reloads do not replace the active composition; already prepared/generated
+inferences keep their original prompt and permissions. See
+[prompt configuration](prompt-configuration.md) for ignored local files,
+editor overlay precedence and disabling it. The editor overlay can be supplied
+manually here; visual editing and preview are later increments.
+
 ## How it runs (application execution, step 6)
 
 AI Buddy runs executor-driven: `pack/manifest.json` declares the step
@@ -239,7 +250,7 @@ Lines prefixed with `[diag]` are diagnostics, never AI Buddy speech.
 
 Prompt order, wording and command descriptions are editable in the JSON5 files
 under `pack/`. See [Prompt configuration](prompt-configuration.md) for the format,
-overrides, paths and saved-instance compatibility. Restart to apply changes.
+overrides, paths and saved-instance compatibility. Reload at runtime or restart to apply changes.
 
 The browser's Inference section, recent history and record viewer show total
 provider duration, observed time to generation and generation tokens/second.

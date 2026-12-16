@@ -6,6 +6,7 @@ export const TRACKS = {
 };
 export const READS = [
   ['aiBuddy.debug.status@1', 'Status', null],
+  ['aiBuddy.debug.prompt.describe@1', 'Active prompt configuration', null],
   ['aiBuddy.debug.schedule@1', 'Schedule', null],
   ['aiBuddy.debug.record.describe@1', 'Record', {id: 'w000001'}],
   ['aiBuddy.debug.memory.search@1', 'Memory search', {query: ''}],
@@ -27,6 +28,7 @@ export const INTERVENTIONS = [
   ['aiBuddy.debug.passive.start@1', 'Passive processing', {activity: 'memory-processing'}],
   ['aiBuddy.debug.memory.inject@1', 'Inject memory', {text: ''}],
   ['aiBuddy.debug.llm.select@1', 'Select model', {model: ''}],
+  ['aiBuddy.debug.prompt.reload@1', 'Reload prompt configuration', {}],
 ];
 /** Model selector model: null when the server is external (nothing to choose). */
 export function modelChoices(llm) {
