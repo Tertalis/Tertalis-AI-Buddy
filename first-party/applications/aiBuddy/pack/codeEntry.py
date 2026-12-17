@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 17
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 18
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H, rule-based Minesweeper).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -25,6 +25,7 @@ State layout (schema aibuddy.state@5):
     aibuddy/outbox/delivered           highest delivered outbox number
     aibuddy/debug                      debugger state of one ApplicationRun (run-scoped)
     aibuddy/host/committed             commit evidence of the last step that changed state
+    aibuddy/host/prompt-committed      content revision/digest; activation run and token
     aibuddy/conversation               versioned proactive episode/count/deadlines
     aibuddy/conversation-user-sequence  actual user-participation sequence
     (each collection also has a "sequence" counter)
@@ -53,6 +54,9 @@ invocation of the run (a Job or an inspection; all of them are serialized
 by the run lane, after the step's Job committed or rolled back) compares the
 committed token with the pending one and publishes a confirmation. So the
 host acts on a step's batch only when it is known to be committed.
+Prompt reload uses separate committed marker evidence: content revision
+and digest survive saved-instance restart; activation run and token
+uniquely distinguish even a provenance-only candidate from prior state.
 
 Things to do are undertakings of an activity. Eligibility (may it advance
 now?) is decided separately from selection (which eligible one advances?).
@@ -2013,7 +2017,7 @@ class _PromptBundle:
         else:
             raise ValueError(f"{' -> '.join(chain)}: unknown or mixed node properties {list(node)}")
 
-    def render(self, root: str, context: dict) -> tuple[str, dict]:
+    def render(self, root: str, context: dict, *, trace=False) -> tuple[str, dict]:
         """Render twice so action prerequisites work regardless of section order."""
         sources = context["sources"]
         eligible = set(context["eligible"])
@@ -2023,7 +2027,14 @@ class _PromptBundle:
         for emitActions in (False, True):
             used = set()
             sections = []
+            composition = []
             offered = set()
+
+            def record(kind, **fields):
+                entry = {"kind": kind, **fields}
+                if trace and emitActions:
+                    composition.append(entry)
+                return entry
             chars = nodes = 0
 
             def checked(text):
@@ -2048,15 +2059,23 @@ class _PromptBundle:
                 if isinstance(node, list):
                     return "\n".join(text for child in node if (text := visit(child, depth + 1)))
                 if "ref" in node:
-                    text = visit(self.parts[node["ref"]], depth + 1)
+                    name = node["ref"]
+                    role = getattr(self, "configurationSources", {}).get("definitionSources", {}).get("parts", {}).get(name)
+                    entry = record("part", name=name, definitionSource=role)
+                    text = visit(self.parts[name], depth + 1)
+                    entry["emitted"] = bool(text)
                     if text:
-                        sections.append(node["ref"])
+                        sections.append(name)
                     return text
                 if "if" in node:
-                    return visit(node.get("then" if context["facts"][node["if"]] else "else", []), depth + 1)
+                    branch = "then" if context["facts"][node["if"]] else "else"
+                    record("condition", fact=node["if"], branch=branch)
+                    return visit(node.get(branch, []), depth + 1)
                 if "action" in node:
                     actions = set(node["action"] if isinstance(node["action"], list) else [node["action"]])
+                    entry = record("action", actions=sorted(actions))
                     if not emitActions or not actions <= eligible:
+                        entry["omission"] = "ineligible"
                         return ""
                     prerequisites = set()
                     if actions & {"revise", "reorder", "retire", "disregard"}:
@@ -2070,29 +2089,41 @@ class _PromptBundle:
                     if actions & {"apply", "norule"}:
                         prerequisites.add("situation")
                     if not prerequisites <= available:
+                        entry.update(omission="missing-prerequisites", missingSources=sorted(prerequisites - available))
                         return ""
                     text = visit(node["text"], depth + 1)
                     if text.strip():
                         offered.update(actions)
+                    else:
+                        entry["omission"] = "empty-wording"
                     return text
                 source = node.get("data", node.get("items"))
+                entry = record("source", name=source, mode="data" if "data" in node else "items")
                 rows = [dict(row, text=row["reference"]) if row.get("referenceSource") in available else row
                         for row in sources[source]["rows"]]
                 if "data" in node:
                     text = checked("\n".join(row["text"] for row in rows))
+                    entry["rows"] = len(rows)
+                    entry["emitted"] = bool(text)
                     if text:
                         use(source)
+                    else:
+                        entry["omission"] = "empty-source"
                     return text
+                entry["rows"] = len(rows)
                 if not rows:
                     if source == "material":
                         use(source)  # an explicitly empty passive batch is still observed
+                        entry["observedEmptyBatch"] = True
                         return visit(node.get("empty", node.get("heading", [])), depth + 1)
+                    entry["omission"] = "empty-source"
                     return visit(node.get("empty", []), depth + 1)
                 if source == "situation" and "items" in node:
                     raise ValueError("situation is a structured block; render it with data, not items")
                 if source == "rules" and "protection" not in _formatFields(node["format"]):
                     raise ValueError("numbered rules must retain their protection marker")
                 use(source)
+                entry["emitted"] = True
                 body = checked(node.get("separator", "\n").join(node["format"].format_map(row) for row in rows))
                 heading = visit(node.get("heading", []), depth + 1)
                 return "\n".join(value for value in (heading, body) if value)
@@ -2123,6 +2154,14 @@ class _PromptBundle:
                 "offeredActions": sorted(offered),
                 "shown": {source: sources[source].get("ids", []) for source in sorted(used)},
             }
+        if trace:
+            evidence.update(
+                composition=composition,
+                unshownSources={name: "not-rendered" if sources[name]["rows"] else "empty"
+                                for name in sorted(set(sources) - used)},
+                omittedEligibleActions=sorted(eligible - offered),
+                rootDefinitionSource=getattr(self, "configurationSources", {}).get("definitionSources", {}).get("templates", {}).get(root),
+            )
         if self.revision is not None:
             evidence.update(configurationRevision=self.revision, configurationRunId=self.applicationRunId)
         return text, evidence
@@ -2144,6 +2183,7 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None) -> _PromptBundle:
     if type(editorEnabled) is not bool:
         raise ValueError("aiBuddy.promptEditorEnabled must be a bool")
     paths = {}
+    fileTextSha256 = {}
     definitions = {"templates": {}, "parts": {}, "phrases": {}}
     masked = {key: [] for key in definitions}
 
@@ -2169,7 +2209,9 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None) -> _PromptBundle:
 
     def read(role, path):
         paths[role] = str(path)
-        return _json5Object(path.read_text(encoding="utf-8") if ctx is None else ctx.io.readText(path), str(path))
+        text = path.read_text(encoding="utf-8") if ctx is None else ctx.io.readText(path)
+        fileTextSha256[role] = _sha256(text)
+        return _json5Object(text, str(path))
 
     def readBase(role, path, groups):
         value = read(role, path)
@@ -2210,7 +2252,8 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None) -> _PromptBundle:
         overlay("editor", optional("prompt-editor.local.json5"))
     bundle = _PromptBundle(template["templates"], parts["parts"], parts["phrases"], "; ".join(paths.values()))
     bundle.configurationSources = {
-        "files": paths, "definitionSources": definitions, "editorEnabled": editorEnabled,
+        "files": paths, "fileTextSha256": fileTextSha256,
+        "definitionSources": definitions, "editorEnabled": editorEnabled,
         "editorMasks": masked,
     }
     return bundle
@@ -2288,6 +2331,28 @@ def describePromptConfiguration(ctx, payload):
     return _describePromptBundle(_promptBundle())
 
 
+def _promptMarker(link, bundle):
+    # A revision identifies effective content, not a transaction attempt.
+    # Provenance-only changes may share it; a stale marker must not approve
+    # a subsequently aborted attempt to publish another candidate.
+    return {"applicationRunId": link.applicationRunId, "revision": bundle.revision,
+            "configurationSha256": bundle.digest, "token": link.reserveToken()}
+
+
+def _establishPromptRevision(ctx, link):
+    """Initialize from restored committed evidence, before the executor runs."""
+    bundle = link.promptBundle
+    previous = _load(ctx.memory, _PROMPT_COMMITTED)
+    if previous is None:
+        bundle.revision = 1
+    else:
+        bundle.revision = previous["revision"] + (previous["configurationSha256"] != bundle.digest)
+    bundle.applicationRunId = link.applicationRunId
+    transaction = ctx.memory.openTransaction()
+    transaction.set(_PROMPT_COMMITTED, _promptMarker(link, bundle))
+    transaction.commit()
+
+
 def reloadPromptConfiguration(ctx, payload):
     """Stage a validated replacement in the executor lane; activate on Job commit."""
     if ctx.inspection:
@@ -2302,10 +2367,11 @@ def reloadPromptConfiguration(ctx, payload):
         raise ValueError("editorEnabled must be a bool")
     candidate = _loadPromptBundle(ctx, editorEnabled=editorEnabled)
     _validatePromptCandidate(candidate)
-    candidate.revision = old.revision + 1
+    candidate.revision = old.revision + (candidate.digest != old.digest)
     candidate.applicationRunId = link.applicationRunId
-    marker = {"applicationRunId": link.applicationRunId, "revision": candidate.revision,
-              "configurationSha256": candidate.digest}
+    if candidate.digest == old.digest and candidate.configurationSources == old.configurationSources:
+        return _describePromptBundle(old)
+    marker = _promptMarker(link, candidate)
     transaction = ctx.memory.openTransaction()
     transaction.set(_PROMPT_COMMITTED, marker)
     transaction.commit()
@@ -2532,10 +2598,13 @@ def buildPrompt(
     retrievalEnabled=True,
     latestExperiences=None,
     appliesPerStep: int = 1,
+    trace=False,
 ):
     """Build text and evidence using the current run's ordered active template."""
-    context = _activeContext(**locals())
-    return _promptBundle().render("active", context)
+    arguments = dict(locals())
+    arguments.pop("trace")
+    context = _activeContext(**arguments)
+    return _promptBundle().render("active", context, trace=trace)
 
 
 def buildPassivePrompt(
@@ -2548,6 +2617,7 @@ def buildPassivePrompt(
     openPurposes: list[str],
     settings: dict,
     latestExperiences=None,
+    trace=False,
 ):
     """Render the selected passive root without granting active processing actions."""
     sources = {name: _source() for name in _PROMPT_SOURCES}
@@ -2575,6 +2645,7 @@ def buildPassivePrompt(
             "eligible": _PASSIVE_ALLOWED[kind],
             "sources": sources,
         },
+        trace=trace,
     )
 
 
@@ -2698,35 +2769,20 @@ def _itemNumber(item: dict) -> int:
     return int(item["id"][1:])
 
 
-def _preparePassive(transaction, work: dict, settings: dict, now: str, schedulingRecord: dict, lifecycle: dict):
-    """Prepares a passive step. Lifecycle notices are left for the next active prompt."""
-    material = _memoryMaterial(transaction)
+def _renderPassiveStep(view, work: dict, settings: dict, now: str, *, trace=False):
+    """Gather and render a passive step from the supplied state, without mutation."""
+    material = _memoryMaterial(view)
     batchSize = settings["passive"]["batchSize"]
     inputs = {"passive": True, "currentTime": now}
     associated = []
     openPurposes = []
     if work["kind"] == "memory-processing":
-        cursor = _load(transaction, _PASSIVE_CURSOR) or {"experience": 0, "memory": 0}
+        cursor = _load(view, _PASSIVE_CURSOR) or {"experience": 0, "memory": 0}
         items = [
             item for item in material if _itemNumber(item) > cursor["experience" if item["id"][0] == "e" else "memory"]
         ][:batchSize]
         if not items:
-            _closeWork(
-                transaction,
-                {**work, "startedAt": work["startedAt"] or now, "lastAdvancedAt": now},
-                state="completed",
-                reason="nothing-to-process",
-                at=now,
-            )
-            transaction.set(_LIFECYCLE, {**lifecycle, "lastSeenAt": now})
-            transaction.commit()
-            return {
-                "deterministic": True,
-                "workId": work["id"],
-                "result": {"nothingToProcess": True},
-                "scheduling": schedulingRecord,
-                "expired": [],
-            }
+            return None
         cursorTo = dict(cursor)
         for item in items:
             key = "experience" if item["id"][0] == "e" else "memory"
@@ -2744,14 +2800,14 @@ def _preparePassive(transaction, work: dict, settings: dict, now: str, schedulin
         items = sorted(material, key=_orderKey)[-batchSize:]
         openPurposes = [
             item["purpose"]
-            for item in _openWork(transaction)
+            for item in _openWork(view)
             if item["purpose"] and not ACTIVITIES[item["kind"]]["passive"]
         ]
     inputs["materialIds"] = [item["id"] for item in items]
-    latest = _latestExperiences(transaction, work, settings["memory"]["recentLimit"], materialIds=inputs["materialIds"])
+    latest = _latestExperiences(view, work, settings["memory"]["recentLimit"], materialIds=inputs["materialIds"])
     inputs["experienceSnapshot"] = latest["evidence"]
     prompt, rendering = buildPassivePrompt(
-        personality=_load(transaction, _PERSONALITY),
+        personality=_load(view, _PERSONALITY),
         now=now,
         kind=work["kind"],
         items=items,
@@ -2759,7 +2815,32 @@ def _preparePassive(transaction, work: dict, settings: dict, now: str, schedulin
         openPurposes=openPurposes,
         settings=settings,
         latestExperiences=latest,
+        trace=trace,
     )
+    return prompt, rendering, inputs
+
+
+def _preparePassive(transaction, work: dict, settings: dict, now: str, schedulingRecord: dict, lifecycle: dict):
+    """Prepares a passive step. Lifecycle notices are left for the next active prompt."""
+    rendered = _renderPassiveStep(transaction, work, settings, now)
+    if rendered is None:
+        _closeWork(
+            transaction,
+            {**work, "startedAt": work["startedAt"] or now, "lastAdvancedAt": now},
+            state="completed",
+            reason="nothing-to-process",
+            at=now,
+        )
+        transaction.set(_LIFECYCLE, {**lifecycle, "lastSeenAt": now})
+        transaction.commit()
+        return {
+            "deterministic": True,
+            "workId": work["id"],
+            "result": {"nothingToProcess": True},
+            "scheduling": schedulingRecord,
+            "expired": [],
+        }
+    prompt, rendering, inputs = rendered
     inferenceId, inferenceAddress = _allocate(transaction, "inference")
     transaction.set(
         inferenceAddress,
@@ -2986,6 +3067,139 @@ def _runDeterministic(transaction, work: dict, now: str) -> dict:
     return {**result, "nextId": nextId}
 
 
+def _rulePlayContext(view, work, game, settings):
+    # Rule-based play: a play step applies a rule, a rule-writing step writes one,
+    # and the review of a lost game revises them. Writing and review are "rule work".
+    rulePlay = None
+    if work["kind"] == "minesweeper" and _gamePlay(game) == "rules":
+        rulePlay = {"phase": work.get("rulePhase", "play"), "noRuleReason": work.get("noRuleReason")}
+    elif work["kind"] == "investigation" and _gamePlay(_load(view, _addressOf(work["investigates"]))) == "rules":
+        rulePlay = {"phase": "review", "newGameAfterReview": settings["minesweeper"]["newGameAfterReview"]}
+    return rulePlay
+
+
+def _renderActiveStep(view, work, settings, now, lifecycle, game, rulePlay, *, trace=False):
+    """Gather and render the active step without changing the state view."""
+    memorySettings = settings["memory"]
+    personality = _load(view, _PERSONALITY)
+    material = _memoryMaterial(view)
+    byId = {item["id"]: item for item in material}
+    related = {}
+    queryParts = []
+    if work["kind"] == "process-user-input":
+        queryParts = [byId[identifier]["text"] for identifier in work["inputExperienceIds"]]
+    elif work["kind"] == "recheck":
+        related["original"] = _work(view, work["recheckOf"])
+        queryParts = [byId[identifier]["text"] for identifier in related["original"]["inputExperienceIds"]]
+    elif work["kind"] == "choice":
+        related["candidates"] = [_work(view, identifier) for identifier in work["candidateIds"]]
+        queryParts = [candidate["purpose"] or "" for candidate in related["candidates"]]
+    elif work["kind"] == "minesweeper":
+        queryParts = ["minesweeper game"]
+    elif work["kind"] == "investigation":
+        related["investigatedGame"] = _load(view, _addressOf(work["investigates"]))
+        queryParts = ["minesweeper game lost"]
+    if game is not None:
+        related["game"] = game
+    if rulePlay is not None:
+        related["rulePlay"] = rulePlay
+    ruleWork = rulePlay is not None and rulePlay["phase"] in ("write-rule", "review")
+    if work["purpose"]:
+        queryParts.append(work["purpose"])
+    query = " ".join(queryParts)
+
+    ownOutput = {item["id"] for item in material if _workOf(item) == work["id"]}
+    latest = _latestExperiences(view, work, memorySettings["recentLimit"],
+                                stepsInPrompt=settings["activity"]["stepsInPrompt"] if work["kind"] == "minesweeper" else None)
+    recent = [byId[identifier] for identifier in latest["evidence"]["selectedIds"]
+              if identifier not in set(work["inputExperienceIds"]) | ownOutput]
+    excluded = set(work["inputExperienceIds"]) | ownOutput | set(latest["evidence"]["selectedIds"])
+    relevantHits = retrieve(material, query, limit=memorySettings["automaticLimit"], exclude=excluded)
+    storedCount = len(material) - len(work["inputExperienceIds"]) - len(ownOutput)
+
+    situation = [item for item in _collection(view, "situation") if item["active"]]
+    importantState = [item for item in situation if item["important"]]
+    stateHits = retrieve([item for item in situation if not item["important"]], query, limit=_STATE_LIMIT)
+    situationById = {item["id"]: item for item in situation}
+    relevantState = [situationById[hit["id"]] for hit in stateHits]
+
+    allowContinue = work["continuations"] < memorySettings["maxContinuations"] and work["kind"] != "choice"
+    timeLines, pressure = _timeLines(work, now, settings, byId)
+    notices = list(lifecycle.get("notices", []))
+    canStartActivity = work["kind"] != "minesweeper" and not any(
+        item["kind"] == "minesweeper" for item in _openWork(view)
+    )
+    gameMovesAvailable = (game is not None and _gamePlay(game) == "free"
+                          and work["kind"] in ("minesweeper", "process-user-input"))
+    if rulePlay is not None:
+        scopes = ["minesweeper"]
+        rules = _playRules(view)
+        ruleScope = "minesweeper"
+    else:
+        scopes = _ruleScopes(work, gameMovesAvailable)
+        rules = [rule for rule in _rules(view) if rule["scope"] in scopes]
+        ruleScope = _ruleScopeFor(work)
+    prompt, rendering = buildPrompt(
+        personality=personality,
+        now=now,
+        work=work,
+        byId=byId,
+        related=related,
+        recent=recent,
+        relevant=[byId[hit["id"]] for hit in relevantHits],
+        storedCount=storedCount,
+        importantState=importantState,
+        relevantState=relevantState,
+        allowContinue=allowContinue,
+        timeLines=timeLines,
+        notices=notices,
+        movesPerStep=settings["activity"]["movesPerStep"],
+        appliesPerStep=settings["activity"]["appliesPerStep"],
+        stepsInPrompt=settings["activity"]["stepsInPrompt"],
+        canStartActivity=canStartActivity,
+        rules=rules,
+        ruleScope=ruleScope,
+        retrievalEnabled=memorySettings["automaticLimit"] > 0,
+        latestExperiences=latest,
+        trace=trace,
+    )
+    inputs = {
+        "personality": True,
+        "experienceSnapshot": latest["evidence"],
+        "currentTime": now,
+        "experienceIds": list(work["inputExperienceIds"]),
+        "recentIds": [item["id"] for item in recent],
+        "automaticRetrieval": {"method": RETRIEVAL_METHOD, "results": relevantHits},
+        "storedMemoryCount": storedCount,
+        "importantStateIds": [item["id"] for item in importantState],
+        "stateRetrieval": stateHits,
+        "stepCount": len(work["steps"]),
+        "recallOffered": allowContinue,
+        "activeProcessingSeconds": round(work["activeProcessingNs"] / 1e9, 3),
+        "timePressure": pressure,
+        "notices": notices,
+        "gameId": game["id"] if game is not None else None,
+        "gameMovesAvailable": gameMovesAvailable,
+        "ruleIds": [rule["id"] for rule in rules],
+        "ruleScopes": scopes,
+        "ruleScope": ruleScope,
+        "rulePlay": rulePlay,
+        "ruleWork": ruleWork,
+    }
+    return prompt, rendering, inputs
+
+
+def _reofferedInference(view, now):
+    """Select the frozen record at the same boundary as preparation."""
+    for work in _openWork(view):
+        if work["kind"] == "initiate-conversation" and _compositionUntil(view, now):
+            continue
+        last = _lastInference(view, work)
+        if last is not None and last["state"] in ("prepared", "generated"):
+            return last
+    return None
+
+
 def prepareCycle(ctx, payload):
     """Applies scheduling and prepares the next step of the selected undertaking.
 
@@ -2995,20 +3209,17 @@ def prepareCycle(ctx, payload):
     freshly built prompt and a prepared inference record, which is not run.
     """
     now = _now(payload)
-    for work in _openWork(ctx.memory):
-        if work["kind"] == "initiate-conversation" and _compositionUntil(ctx.memory, now):
-            continue
-        last = _lastInference(ctx.memory, work)
-        if last is not None and last["state"] == "prepared":
-            return {"inferenceId": last["id"], "workId": work["id"], "prompt": last["prompt"], "reoffered": True}
-        if last is not None and last["state"] == "generated":
-            return {
-                "inferenceId": last["id"],
-                "workId": work["id"],
-                "rawOutput": last["rawOutput"],
-                "generated": True,
-                "reoffered": True,
-            }
+    last = _reofferedInference(ctx.memory, now)
+    if last is not None:
+        if last["state"] == "prepared":
+            return {"inferenceId": last["id"], "workId": last["workId"], "prompt": last["prompt"], "reoffered": True}
+        return {
+            "inferenceId": last["id"],
+            "workId": last["workId"],
+            "rawOutput": last["rawOutput"],
+            "generated": True,
+            "reoffered": True,
+        }
 
     settings = _settings(ctx)
     transaction = ctx.memory.openTransaction()
@@ -3095,96 +3306,11 @@ def prepareCycle(ctx, payload):
             transaction.set(_addressOf(game["id"]), game)
         work = {**work, "gameId": game["id"]}
 
-    memorySettings = settings["memory"]
-    personality = _load(transaction, _PERSONALITY)
-    material = _memoryMaterial(transaction)
-    byId = {item["id"]: item for item in material}
-    related = {}
-    queryParts = []
-    if work["kind"] == "process-user-input":
-        queryParts = [byId[identifier]["text"] for identifier in work["inputExperienceIds"]]
-    elif work["kind"] == "recheck":
-        related["original"] = _work(transaction, work["recheckOf"])
-        queryParts = [byId[identifier]["text"] for identifier in related["original"]["inputExperienceIds"]]
-    elif work["kind"] == "choice":
-        related["candidates"] = [_work(transaction, identifier) for identifier in work["candidateIds"]]
-        queryParts = [candidate["purpose"] or "" for candidate in related["candidates"]]
-    elif work["kind"] == "minesweeper":
-        queryParts = ["minesweeper game"]
-    elif work["kind"] == "investigation":
-        related["investigatedGame"] = _load(transaction, _addressOf(work["investigates"]))
-        queryParts = ["minesweeper game lost"]
-    if game is not None:
-        related["game"] = game
-    # Rule-based play: a play step applies a rule, a rule-writing step writes one,
-    # and the review of a lost game revises them. Writing and review are "rule work".
-    rulePlay = None
-    if work["kind"] == "minesweeper" and _gamePlay(game) == "rules":
-        rulePlay = {"phase": work.get("rulePhase", "play"), "noRuleReason": work.get("noRuleReason")}
-    elif work["kind"] == "investigation" and _gamePlay(related["investigatedGame"]) == "rules":
-        rulePlay = {"phase": "review", "newGameAfterReview": settings["minesweeper"]["newGameAfterReview"]}
+    rulePlay = _rulePlayContext(transaction, work, game, settings)
     if rulePlay is not None:
         _seedRules(ctx, transaction, now, base=True)
-        related["rulePlay"] = rulePlay
-    ruleWork = rulePlay is not None and rulePlay["phase"] in ("write-rule", "review")
-    if work["purpose"]:
-        queryParts.append(work["purpose"])
-    query = " ".join(queryParts)
-
-    ownOutput = {item["id"] for item in material if _workOf(item) == work["id"]}
-    latest = _latestExperiences(transaction, work, memorySettings["recentLimit"],
-                                stepsInPrompt=settings["activity"]["stepsInPrompt"] if work["kind"] == "minesweeper" else None)
-    recent = [byId[identifier] for identifier in latest["evidence"]["selectedIds"]
-              if identifier not in set(work["inputExperienceIds"]) | ownOutput]
-    excluded = set(work["inputExperienceIds"]) | ownOutput | set(latest["evidence"]["selectedIds"])
-    relevantHits = retrieve(material, query, limit=memorySettings["automaticLimit"], exclude=excluded)
-    storedCount = len(material) - len(work["inputExperienceIds"]) - len(ownOutput)
-
-    situation = [item for item in _collection(transaction, "situation") if item["active"]]
-    importantState = [item for item in situation if item["important"]]
-    stateHits = retrieve([item for item in situation if not item["important"]], query, limit=_STATE_LIMIT)
-    situationById = {item["id"]: item for item in situation}
-    relevantState = [situationById[hit["id"]] for hit in stateHits]
-
-    allowContinue = work["continuations"] < memorySettings["maxContinuations"] and work["kind"] != "choice"
-    timeLines, pressure = _timeLines(work, now, settings, byId)
-    notices = list(lifecycle.get("notices", []))
-    canStartActivity = work["kind"] != "minesweeper" and not any(
-        item["kind"] == "minesweeper" for item in _openWork(transaction)
-    )
-    gameMovesAvailable = (game is not None and _gamePlay(game) == "free"
-                          and work["kind"] in ("minesweeper", "process-user-input"))
-    if rulePlay is not None:
-        scopes = ["minesweeper"]
-        rules = _playRules(transaction)
-        ruleScope = "minesweeper"
-    else:
-        scopes = _ruleScopes(work, gameMovesAvailable)
-        rules = [rule for rule in _rules(transaction) if rule["scope"] in scopes]
-        ruleScope = _ruleScopeFor(work)
-    prompt, rendering = buildPrompt(
-        personality=personality,
-        now=now,
-        work=work,
-        byId=byId,
-        related=related,
-        recent=recent,
-        relevant=[byId[hit["id"]] for hit in relevantHits],
-        storedCount=storedCount,
-        importantState=importantState,
-        relevantState=relevantState,
-        allowContinue=allowContinue,
-        timeLines=timeLines,
-        notices=notices,
-        movesPerStep=settings["activity"]["movesPerStep"],
-        appliesPerStep=settings["activity"]["appliesPerStep"],
-        stepsInPrompt=settings["activity"]["stepsInPrompt"],
-        canStartActivity=canStartActivity,
-        rules=rules,
-        ruleScope=ruleScope,
-        retrievalEnabled=memorySettings["automaticLimit"] > 0,
-        latestExperiences=latest,
-    )
+    prompt, rendering, inputs = _renderActiveStep(transaction, work, settings, now, lifecycle, game, rulePlay)
+    notices = inputs["notices"]
     consumed = set(rendering["shown"].get("lifecycle", []))
     work = {
         **work,
@@ -3215,29 +3341,7 @@ def prepareCycle(ctx, payload):
             "rendering": rendering,
             "prompt": prompt,
             "scheduling": schedulingRecord,
-            "inputs": {
-                "personality": True,
-                "experienceSnapshot": latest["evidence"],
-                "currentTime": now,
-                "experienceIds": list(work["inputExperienceIds"]),
-                "recentIds": [item["id"] for item in recent],
-                "automaticRetrieval": {"method": RETRIEVAL_METHOD, "results": relevantHits},
-                "storedMemoryCount": storedCount,
-                "importantStateIds": [item["id"] for item in importantState],
-                "stateRetrieval": stateHits,
-                "stepCount": len(work["steps"]),
-                "recallOffered": allowContinue,
-                "activeProcessingSeconds": round(work["activeProcessingNs"] / 1e9, 3),
-                "timePressure": pressure,
-                "notices": notices,
-                "gameId": game["id"] if game is not None else None,
-                "gameMovesAvailable": gameMovesAvailable,
-                "ruleIds": [rule["id"] for rule in rules],
-                "ruleScopes": scopes,
-                "ruleScope": ruleScope,
-                "rulePlay": rulePlay,
-                "ruleWork": ruleWork,
-            },
+            "inputs": inputs,
             "interventions": [],
         },
     )
@@ -3261,6 +3365,76 @@ def prepareCycle(ctx, payload):
         "scheduling": schedulingRecord,
         "lifecycleChange": lifecycleChange,
     }
+
+
+def previewPrompt(ctx, payload):
+    """Inspect an existing frozen prompt or render selected open work, without preparing it."""
+    payload = {} if payload is None else _requirePayload(payload)
+    if set(payload) - {"workId"}:
+        raise ValueError("Only workId may be passed to prompt preview.")
+    workId = payload.get("workId")
+    if workId is not None and (type(workId) is not str or not workId):
+        raise ValueError("workId must identify open work.")
+    view = ctx.memory
+    now = _now({})
+    bundle = _promptBundle()
+    workList = _openWork(view)
+    base = {
+        "observedAt": now,
+        "activeConfiguration": _describePromptBundle(bundle),
+        "openWork": [{key: work[key] for key in ("id", "kind", "state", "purpose")} for work in workList],
+        "modelTokens": None,
+        "tokenCountStatus": "unavailable: preview does not call a model or tokenizer",
+    }
+
+    def textResult(prompt, rendering, **fields):
+        return {**base, "available": True, **fields, "prompt": prompt,
+                "promptSha256": _sha256(prompt), "characters": len(prompt), "rendering": rendering}
+
+    # Default follows prepareCycle's frozen-record preference. Explicit workId
+    # instead asks what a hypothetical fresh rendering of that work looks like.
+    if workId is None:
+        last = _reofferedInference(view, now)
+        if last is not None:
+            prompt = last.get("submittedPrompt", last["prompt"]) if last["state"] == "generated" else last["prompt"]
+            return textResult(
+                prompt, last.get("rendering"), mode="frozen", workId=last["workId"], inferenceId=last["id"],
+                inferenceState=last["state"], preparedAt=last["preparedAt"],
+                renderedPromptSha256=_sha256(last.get("builtPrompt", prompt)),
+                promptEdited=prompt != last.get("builtPrompt", prompt),
+                note="Recorded prompt and original renderer evidence/permissions, not rendered again. "
+                     "That evidence describes the built prompt, not any developer edits. "
+                     "Detailed composition trace is only available for fresh preview.",
+            )
+        decision = evaluateSchedule(view, now)
+        workId = decision["selected"]
+        if workId is None:
+            return {**base, "available": False, "reason": "No eligible existing work to preview. "
+                    "Preview does not establish periodic or proactive work."}
+    work = next((work for work in workList if work["id"] == workId), None)
+    if work is None:
+        raise ValueError(f"No open work {workId!r}.")
+    base.update(workId=workId, workKind=work["kind"])
+    if ACTIVITIES[work["kind"]]["strategy"] == "deterministic":
+        return {**base, "available": False, "reason": "This work is deterministic; it has no prompt."}
+
+    settings = _settings(ctx)
+    if work["kind"] in _PASSIVE_INFERENCE:
+        rendered = _renderPassiveStep(view, work, settings, now, trace=True)
+        if rendered is None:
+            return {**base, "available": False, "reason": "No unprocessed material; this work has no prompt now."}
+    else:
+        game = _currentGame(view)
+        if work["kind"] == "minesweeper" and game is None:
+            return {**base, "available": False, "reason": "The game is not yet materialized; preview does not create games."}
+        rulePlay = _rulePlayContext(view, work, game, settings)
+        rendered = _renderActiveStep(view, work, settings, now, _lifecycle(view), game, rulePlay, trace=True)
+
+    prompt, rendering, inputs = rendered
+    return textResult(prompt, rendering, mode="fresh-current-state", inputs=inputs,
+                      note="Hypothetical fresh rendering of committed state at observation time. "
+                           "No scheduling transitions, rule seeding, notice or cursor consumption, "
+                           "or new inference. Actual later preparation may differ.")
 
 
 def replacePrompt(ctx, payload):
@@ -5637,6 +5811,7 @@ CAPABILITIES = {
     "aiBuddy.outbox.acknowledge@1": acknowledgeOutbox,
     "aiBuddy.debug.prompt.replace@1": replacePrompt,
     "aiBuddy.debug.prompt.describe@1": describePromptConfiguration,
+    "aiBuddy.debug.prompt.preview@1": previewPrompt,
     "aiBuddy.debug.prompt.reload@1": reloadPromptConfiguration,
     "aiBuddy.debug.output.replace@1": replaceOutput,
     "aiBuddy.debug.record.describe@1": describeRecord,
@@ -5810,8 +5985,8 @@ def onLoad(ctx):
     """Registers AI Buddy capabilities, each guarded; returns this run's HostLink as state."""
     bundle = _loadPromptBundle(ctx)
     link = HostLink(ctx.identity.applicationRunId)
-    bundle.revision = 1
-    bundle.applicationRunId = link.applicationRunId
+    # Restored memory is not available here. onApplicationRun establishes
+    # the content revision against the committed marker before execution.
     link.promptBundle = bundle
     _LINKS[ctx.identity.codeEntryInstanceId] = link
     for capabilityId, handler in CAPABILITIES.items():
@@ -5834,6 +6009,7 @@ def onApplicationRun(ctx, state):
     frontend.host.channel@1 seals the served browser sources, so it is called
     here, once, inside the run hook, and never through inspection.
     """
+    _establishPromptRevision(ctx, state)
     if not _settings(ctx)["proactive"]["enabled"] and _load(ctx.memory, _PROACTIVE) is not None:
         transaction = ctx.memory.openTransaction()
         _resetConversation(transaction, _now({}))

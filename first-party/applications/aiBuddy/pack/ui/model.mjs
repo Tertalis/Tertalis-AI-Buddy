@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/model.mjs ; version: 5
+// file: first-party/applications/aiBuddy/pack/ui/model.mjs ; version: 6
 /** Pure view-model functions from track values (DOM-free, Node-testable). */
 export const TRACKS = {
   loop: 'aibuddy.loop', status: 'aibuddy.status', breakpoint: 'aibuddy.breakpoint', inference: 'aibuddy.inference',
@@ -7,6 +7,7 @@ export const TRACKS = {
 export const READS = [
   ['aiBuddy.debug.status@1', 'Status', null],
   ['aiBuddy.debug.prompt.describe@1', 'Active prompt configuration', null],
+  ['aiBuddy.debug.prompt.preview@1', 'Prompt preview (selected or workId)', {}],
   ['aiBuddy.debug.schedule@1', 'Schedule', null],
   ['aiBuddy.debug.record.describe@1', 'Record', {id: 'w000001'}],
   ['aiBuddy.debug.memory.search@1', 'Memory search', {query: ''}],

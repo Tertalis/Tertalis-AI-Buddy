@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointG.py ; version: 4
+# file: tests/first_party/applications/aiBuddy/test_checkpointG.py ; version: 5
 """Checkpoint G: browser frontend - the bridge maps Invocations to the loop and loop events to tracks.
 
 HTTP and browser behaviour of frontend.host/frontend.kit are platform-tested;
@@ -276,3 +276,26 @@ def test_prompt_reload_browser_result_commits_and_invalid_candidate_preserves_ac
     drain(h)
     assert outcome(h, described)["value"] == result["value"]
     assert track(h, "aibuddy.breakpoint") == pause
+
+
+def test_browser_prompt_preview_frozen_and_fresh_reads_do_not_intervene(makeHarness):
+    h = makeHarness([], frontend=True)
+    h.driver.setBreakBeforeInference(True)
+    h.run("inspect me")
+    drain(h)
+    before = h.state.snapshot()
+    capability = "aiBuddy.debug.prompt.preview@1"
+    frozenId = invoke(h, "aiBuddy.read", {"capability": capability, "payload": {}})
+    drain(h)
+    frozen = outcome(h, frozenId)["value"]
+    assert frozen["mode"] == "frozen"
+    assert frozen["prompt"] == track(h, "aibuddy.breakpoint")["text"]
+    freshId = invoke(h, "aiBuddy.read", {"capability": capability, "payload": {"workId": frozen["workId"]}})
+    drain(h)
+    fresh = outcome(h, freshId)["value"]
+    assert fresh["mode"] == "fresh-current-state"
+    assert "inspect me" in fresh["prompt"] and fresh["rendering"]["composition"]
+    deniedId = invoke(h, "aiBuddy.intervene", {"capability": capability, "payload": {}})
+    drain(h)
+    assert outcome(h, deniedId)["code"] == "forbidden-target"
+    assert h.state.snapshot() == before and not h.providerPrompts()

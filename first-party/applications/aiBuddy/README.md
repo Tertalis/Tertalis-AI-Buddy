@@ -15,8 +15,12 @@ reports the accepted configuration revision, digest and source layers. Invalid
 reloads do not replace the active composition; already prepared/generated
 inferences keep their original prompt and permissions. See
 [prompt configuration](prompt-configuration.md) for ignored local files,
-editor overlay precedence and disabling it. The editor overlay can be supplied
-manually here; visual editing and preview are later increments.
+editor overlay precedence and disabling it. Revision advances only for a
+different effective content digest and survives saved-instance restarts.
+Use **Preview** in Developer tools or `/prompt-preview [workId]` to inspect
+the frozen current prompt or freshly render actual open work without preparing
+an inference. The editor overlay can be supplied manually; visual editing is
+a later increment.
 
 ## How it runs (application execution, step 6)
 

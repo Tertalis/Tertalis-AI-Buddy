@@ -1,5 +1,5 @@
 AI BUDDY - IMPLEMENTATION DESIGN
-Version 1.5 | 2026-12-11
+Version 1.6 | 2026-12-17
 
 PROACTIVE CONVERSATION ADDENDUM - 2026-12-03
 Typing follow-up: aiBuddy.composition maps to a serialized input.composition Job.
@@ -189,7 +189,11 @@ gaps, workflow state and defects are tracked in the coordination records.
        numbered rule/choice mappings and offered actions. See the format,
        overrides and limits in prompt-configuration.md.
 05.06. Run-scoped snapshots load through managed text I/O before capability
-       registration/executor work; restart applies edits only to new prompts.
+       registration/executor work. The startup run hook compares the digest
+       against the restored prompt-committed marker and establishes the
+       content revision; reload advances it only when content differs.
+       Unique activation tokens distinguish provenance-only reload attempts
+       from committed evidence. Restart applies edits only to new prompts.
        Saved personality remains authoritative. Prepared prompts and generated
        responses retain their original evidence; legacy records without the
        rendering contract retain legacy interpretation. Developer replacement
@@ -227,6 +231,13 @@ gaps, workflow state and defects are tracked in the coordination records.
        observed native output. preserve keeps explicitly requested provider
        settings. No private model catalog mutation or assurance about unobserved
        internal reasoning. Application thought is separately inspectable.
+05.12. Read-only prompt preview shares preparation's context gathering
+       and renderer without opening a transaction or allocating inference.
+       Selected prepared/generated records remain frozen. Explicit open
+       work is rendered afresh against committed state, not speculative
+       scheduling changes. Ordered composition and omission evidence is
+       collected for fresh previews only, not added to inference records.
+
 
 06. MEMORY
 

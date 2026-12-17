@@ -1,6 +1,7 @@
-// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 4
+// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 5
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {tools} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/tools.mjs';
 import {conversation} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/conversation.mjs';
 import {readFileSync, readdirSync} from 'node:fs';
 import {breakpointModel, connectionLabel, inferencePerformance, inferenceSummary, INTERVENTIONS, lifecycleText, loopBadges, modelChoices, openWork, parsePayload, READS, recordView, splitRecordIds} from '../../../../first-party/applications/aiBuddy/pack/ui/model.mjs';
@@ -198,4 +199,53 @@ test('rule-based play: rule pauses are labelled and moves name their rule', asyn
         "flag 1,1 by rule 'corner one' [pattern does NOT fit]: flagged", 'reveal 2,2: revealed 1 cell']);
   assert.deepEqual(gameMoveLines(null), []);
   assert.deepEqual(loopBadges({ruleBreakpoints: true}), [['idle', 'muted'], ['rule breakpoints on', 'muted']]);
+});
+
+
+test('preview controls request read-only current or specific work and expose frozen/fresh outcomes', async () => {
+  const saved = {document: globalThis.document, Node: globalThis.Node};
+  const elements = new Map(), calls = [];
+  class Element {
+    constructor() { this.value = ''; this.disabled = false; this.children = []; this.listeners = new Map(); }
+    addEventListener(name, callback) { this.listeners.set(name, callback); }
+    setAttribute(name, value) { if (name === 'id') elements.set(value, this); }
+    append(child) { this.children.push(child); }
+    replaceChildren(...children) { this.children = children; }
+  }
+  Object.assign(globalThis, {Node: Element, document: {
+    createElement: () => new Element(), createTextNode: text => text,
+  }});
+  try {
+    let overflow = false;
+    tools({invoke: async (target, args) => {
+      calls.push([target, args]);
+      if (overflow) throw Object.assign(Error('cannot represent'), {code: 'invalid-result'});
+      const fresh = !!args.payload.workId;
+      return {
+        available: true, mode: fresh ? 'fresh-current-state' : 'frozen', workId: 'w1', inferenceId: 'i1',
+        activeConfiguration: {revision: 2}, openWork: [{id: 'w1', kind: 'task', purpose: 'Experiment'}],
+        rendering: {configurationRevision: fresh ? 2 : 1, configurationSha256: 'abc'},
+        prompt: fresh ? 'new text' : 'frozen text', characters: 10, modelTokens: null,
+      };
+    }});
+    const button = elements.get('prompt-preview-run'), selection = elements.get('prompt-preview-work');
+    const text = elements.get('prompt-preview-text'), note = elements.get('prompt-preview-note');
+    const running = button.listeners.get('click')();
+    assert.equal(button.disabled, true);
+    await running;
+    assert.equal(button.disabled, false);
+    assert.deepEqual(calls[0], ['aiBuddy.read', {capability: 'aiBuddy.debug.prompt.preview@1', payload: {}}]);
+    assert.equal(text.textContent, 'frozen text');
+    assert.match(note.textContent, /Frozen i1.*active revision 2.*revision 1/);
+    assert.equal(selection.children.length, 2);
+    selection.value = 'w1';
+    await button.listeners.get('click')();
+    assert.deepEqual(calls[1][1].payload, {workId: 'w1'});
+    assert.equal(text.textContent, 'new text');
+    assert.match(note.textContent, /Fresh current-state render of w1/);
+    overflow = true;
+    await button.listeners.get('click')();
+    assert.equal(text.textContent, '');
+    assert.match(note.textContent, /\/prompt-preview w1/);
+  } finally { Object.assign(globalThis, saved); }
 });

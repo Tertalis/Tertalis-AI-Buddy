@@ -65,10 +65,10 @@ replaces its predecessor entirely. Nothing writes these files during reload.
 
 Use the terminal `/prompt-config` command or the browser Developer tools
 **Inspect active** action to see which files supplied the active configuration,
-the revision, SHA-256 digest, per-definition source roles, and definitions
-masked by the editor overlay. In particular, reloading a hand-edited definition
+the content revision, SHA-256 digest, per-file text digests, per-definition
+source roles, and definitions masked by the editor overlay. In particular, reloading a hand-edited definition
 does not bypass an editor override. To reload without that layer, use
-`/prompt-reload off` or **Reload without editor**; `on` enables it again.
+`/prompt-reload off` or **Reload without editor overlay**; `on` enables it again.
 `--no-prompt-editor` (or `aiBuddy.promptEditorEnabled: false` in settings)
 disables the overlay at startup. The run-local toggle is not a permanent
 change to startup settings.
@@ -79,17 +79,70 @@ The candidate is parsed, structurally validated and render-probed using
 representative synthetic contexts. Only an accepted Job activates the
 candidate; a parse or probe failure leaves the prior active snapshot intact.
 Inspection reports the active run-local snapshot, not an unsaved file change.
-Every accepted reload advances the run-local revision even if the effective
-content digest is unchanged. Real rendering retains its state-specific
-validation; probes do not guarantee every possible future state.
+The revision is a content revision, not a reload counter. Reloading unchanged
+effective templates, parts and phrases leaves the revision and configuration
+SHA-256 unchanged. Source-only changes (including a changed comment or
+masked definition) update file text hashes and provenance without advancing
+the content revision. A different effective content digest advances it once.
+An entirely unchanged reload does not even write the prompt marker.
+Real rendering retains its state-specific validation; probes do not guarantee
+every possible future state.
+
+The content revision and digest are recorded in the Application's committed
+Value System at `aibuddy/host/prompt-committed`, persisted with ordinary
+SaveBundle saves. A fresh run loads the selected disk files and compares the
+digest with the restored marker: the same content keeps its revision, a
+different digest advances it once. The marker also includes the current
+ApplicationRun ID and a unique run-local transaction token; those identify
+the activation attempt, not the content. The ApplicationRun ID changes on
+restart. An older save without a marker starts at revision 1: past revision
+history is not reconstructed. If an old marker exists, that last recorded
+revision/digest is the migration baseline (previous erroneous increments and
+unrecorded startup changes cannot be reconstructed). A reload does not save
+the source files or persist the overlay enable/disable toggle itself.
 Prepared/generated inferences keep their original prompt, configuration
 evidence and offered actions; processing-time diagnostic wording may use the
 new snapshot and does not change those permissions. Only newly prepared
 prompts use the new composition. Restart loads the current files anew.
 
-This delivery provides manual reload and inspection only. Visual editing,
-preview, writing the editor overlay and automatic file watching are subsequent
-increments.
+## Read-only prompt preview
+
+In browser Developer tools, click **Preview** with **Selected / frozen if
+present** to inspect the prepared/generated inference that the current state
+would reoffer, otherwise the eligible existing work. In the terminal, use
+`/prompt-preview`. A frozen record displays the actual prompt (including any
+developer edit) and original rendering evidence/permissions, which refer to
+its built prompt, not developer replacement text. The current active
+configuration is shown separately. Frozen records do not contain the new
+detailed composition trace or omission evidence.
+
+After the first preview, the browser work selector lists existing open work.
+Select a specific work item and click **Preview** (terminal:
+`/prompt-preview w000001`) to freshly render it using the active configuration
+and current committed state, even if a different frozen prompt is pending.
+This uses the same context-gathering and renderer as preparation, for active,
+memory-processing and salient-subjects work. It returns the exact rendered
+text, text digest and character count, ordered composition trace (part
+references with source roles, chosen condition branches, data sources and
+action omissions), observed material IDs, and eligible/offered actions.
+The preview does not contact the provider or tokenizer: exact token count
+is unavailable, not estimated.
+
+Preview does not prepare a step or enact scheduling, lifecycle, game/rule
+establishment, notices, cursors, inference allocation or delivery; it opens
+no memory transaction. A newly unmaterialized game, deterministic work,
+no eligible work, or an empty memory-processing batch is explicitly
+unavailable. Explicit work selection may show work not currently eligible
+to run, and rule-based preview uses only the already committed rules.
+The preview describes the snapshot at observation time, not a promise that
+a later preparation will produce the same prompt. While a Job is running,
+inspection follows the existing runtime lane and may wait for it. Very
+large previews can exceed the existing browser transport's 256 KiB result
+limit (prompt plus evidence); use the terminal command for the full,
+untruncated result in that case.
+
+Visual editing, writing the editor overlay and automatic file watching
+remain subsequent increments.
 
 Definitions can be literal strings, arrays or nodes:
 

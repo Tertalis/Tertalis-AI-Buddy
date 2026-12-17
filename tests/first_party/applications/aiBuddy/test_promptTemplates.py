@@ -327,3 +327,220 @@ def test_discarded_reload_marker_does_not_activate_candidate(engine):
     link.pendingPrompt = (marker, "new")
     link.resolvePrompt(marker)
     assert link.promptBundle == "new" and link.pendingPrompt is None
+
+
+def test_reload_distinguishes_content_revision_and_source_text(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"introduction": "Experiment"})
+    h = makeHarness([], settings=settings)
+    h.settle()
+    address = "aibuddy/host/prompt-committed"
+    first = h.read("aiBuddy.debug.prompt.describe@1")
+    initialMarker = h.state.load(address)
+    initialStateRevision = h.state.revisionId(address)
+    assert h.developer("aiBuddy.debug.prompt.reload@1", {}) == first
+    assert h.state.load(address) == initialMarker and h.state.revisionId(address) == initialStateRevision
+
+    path = Path(settings["promptOverrides"])
+    path.write_text(path.read_text(encoding="utf-8") + "\n// A new comment only\n", encoding="utf-8")
+    provenance = h.developer("aiBuddy.debug.prompt.reload@1", {})
+    assert provenance["configurationSha256"] == first["configurationSha256"]
+    assert provenance["revision"] == first["revision"]
+    assert provenance["fileTextSha256"]["override"] != first["fileTextSha256"]["override"]
+    changedMarker = h.state.load(address)
+    assert changedMarker["token"] != initialMarker["token"]
+    assert h.read("aiBuddy.debug.prompt.describe@1") == provenance
+
+    changed = h.developer("aiBuddy.debug.prompt.reload@1", {"editorEnabled": False})
+    assert changed["revision"] == first["revision"] and changed["editorEnabled"] is False
+    assert h.state.load(address)["token"] != changedMarker["token"]
+
+    override(tmp_path, parts={"introduction": "Another experiment"})
+    content = h.developer("aiBuddy.debug.prompt.reload@1", {})
+    assert content["revision"] == first["revision"] + 1
+    assert content["configurationSha256"] != first["configurationSha256"]
+
+
+def test_prompt_revision_resumes_from_saved_marker(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"introduction": "Version one"})
+    h = makeHarness([], settings=settings)
+    h.settle()
+    initial = h.read("aiBuddy.debug.prompt.describe@1")
+    override(tmp_path, parts={"introduction": "Version two"})
+    second = h.developer("aiBuddy.debug.prompt.reload@1", {})
+    assert second["revision"] == initial["revision"] + 1
+    appId = h.runtime.applicationRun.application.applicationId
+    h.driver.requestSave()
+    h.settle()
+    h.close()
+    h2 = makeHarness([], applicationId=appId, settings=settings)
+    h2.settle()
+    restored = h2.read("aiBuddy.debug.prompt.describe@1")
+    assert restored["applicationRunId"] != second["applicationRunId"]
+    assert restored["revision"] == second["revision"]
+    assert restored["configurationSha256"] == second["configurationSha256"]
+    assert h2.developer("aiBuddy.debug.prompt.reload@1", {}) == restored
+    h2.driver.requestSave()
+    h2.settle()
+    h2.close()
+
+    override(tmp_path, parts={"introduction": "Version three while stopped"})
+    h3 = makeHarness([], applicationId=appId, settings=settings)
+    h3.settle()
+    edited = h3.read("aiBuddy.debug.prompt.describe@1")
+    assert edited["revision"] == restored["revision"] + 1
+    assert edited["configurationSha256"] != restored["configurationSha256"]
+
+
+def test_aborted_provenance_reload_does_not_match_prior_success(engine):
+    link = engine.HostLink("test-run")
+    old = SimpleNamespace(revision=3, digest="same-content")
+    changed = SimpleNamespace(revision=3, digest="same-content")
+    link.promptBundle = old
+    prior = engine._promptMarker(link, old)
+    candidate = engine._promptMarker(link, changed)
+    assert prior["revision"] == candidate["revision"]
+    assert prior["configurationSha256"] == candidate["configurationSha256"]
+    assert prior["token"] != candidate["token"]
+    link.pendingPrompt = (candidate, changed)
+    link.resolvePrompt(prior)
+    assert link.promptBundle is old
+    assert link.pendingPrompt is None
+
+
+def _establish_while_paused(h, engine, kind, **kwargs):
+    # Directly set up real committed fixtures on the paused lane, before the
+    # executor can prepare anything. Actual preparation is then run normally.
+    h.holdQueue()
+    transaction = h.state.openTransaction()
+    workId = engine._newWork(transaction, kind=kind, now=h.clock(), origin={"by": "test"}, **kwargs)
+    transaction.commit()
+    return workId
+
+
+@pytest.mark.parametrize("kind", ["task", "memory-processing", "salient-subjects"])
+def test_fresh_preview_is_read_only_and_matches_immediate_preparation(makeHarness, engine, kind):
+    h = makeHarness([])
+    h.driver.setBreakBeforeInference(True)
+    h.settle()
+    h.developer("aiBuddy.debug.memory.inject@1", {"text": "Remember the garden."})
+    workId = _establish_while_paused(h, engine, kind, purpose="Inspect garden")
+    before = h.state.snapshot()
+    selected = h.read("aiBuddy.debug.prompt.preview@1")
+    preview = h.read("aiBuddy.debug.prompt.preview@1", {"workId": workId})
+    assert selected == preview
+    assert preview["available"] and preview["mode"] == "fresh-current-state"
+    assert preview["workId"] == workId
+    assert preview["characters"] == len(preview["prompt"])
+    assert preview["modelTokens"] is None
+    assert preview["rendering"]["root"] == ("active" if kind == "task" else kind)
+    assert preview["rendering"]["shown"]
+    assert len(preview["rendering"]["composition"]) > 0
+    assert preview["rendering"]["composition"][0]["kind"] == "part"
+    assert h.state.snapshot() == before
+    assert not h.providerPrompts() and not h.spoken
+
+    h.settle()
+    record = h.read("aiBuddy.debug.record.describe@1", {"id": h.pauses[-1]["inferenceId"]})
+    assert record["workId"] == workId and record["prompt"] == preview["prompt"]
+    assert record["inputs"] == preview["inputs"]
+    assert all(preview["rendering"][key] == value for key, value in record["rendering"].items())
+    assert "composition" not in record["rendering"], "trace is preview-only"
+
+
+def test_preview_exposes_order_and_omissions_from_actual_active_configuration(makeHarness, engine, tmp_path):
+    settings = override(tmp_path, parts={"action.say": [], "memories": []})
+    h = makeHarness([], settings=settings)
+    h.driver.setBreakBeforeInference(True)
+    h.settle()
+    h.developer("aiBuddy.debug.memory.inject@1", {"text": "Relevant garden memory"})
+    workId = _establish_while_paused(h, engine, "task", purpose="garden")
+    preview = h.read("aiBuddy.debug.prompt.preview@1", {"workId": workId})
+    evidence = preview["rendering"]
+    assert "say" in evidence["eligibleActions"] and "say" not in evidence["offeredActions"]
+    assert "say" in evidence["omittedEligibleActions"]
+    assert any(part["kind"] == "part" and part["name"] == "action.say"
+               and not part["emitted"] and part["definitionSource"] == "override" for part in evidence["composition"])
+    assert "memories" in evidence["unshownSources"]
+    assert "situation" in [entry["name"] for entry in evidence["composition"] if entry["kind"] == "source"]
+    h.settle()
+
+
+def test_preview_distinguishes_frozen_from_fresh_after_reload(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"introduction": "Frozen text", "action.say": []})
+    h = makeHarness([], settings=settings)
+    h.driver.setBreakBeforeInference(True)
+    h.run("input")
+    old = h.pauses[-1]
+    initial = h.read("aiBuddy.debug.prompt.preview@1")
+    assert initial["mode"] == "frozen" and initial["prompt"] == old["prompt"]
+    override(tmp_path, parts={"introduction": "Fresh text"})
+    active = h.developer("aiBuddy.debug.prompt.reload@1", {})
+    h.driver.replacePrompt("DEVELOPER EDIT")
+    h.settle()
+    state = h.state.snapshot()
+    frozen = h.read("aiBuddy.debug.prompt.preview@1")
+    fresh = h.read("aiBuddy.debug.prompt.preview@1", {"workId": old["workId"]})
+    assert frozen["prompt"] == "DEVELOPER EDIT" and frozen["promptEdited"]
+    assert frozen["rendering"]["configurationSha256"] != active["configurationSha256"]
+    assert frozen["activeConfiguration"] == active
+    assert "say" not in frozen["rendering"]["offeredActions"]
+    assert "Fresh text" in fresh["prompt"] and "say" in fresh["rendering"]["offeredActions"]
+    assert "composition" not in frozen["rendering"]
+    assert h.state.snapshot() == state and not h.providerPrompts()
+    h.driver.continueExecution()
+    h.settle()
+    generated = h.read("aiBuddy.debug.prompt.preview@1")
+    assert generated["inferenceState"] == "generated" and generated["prompt"] == "DEVELOPER EDIT"
+
+
+def test_unavailable_preview_does_not_create_work_game_or_passive_cursor(makeHarness, engine):
+    h = makeHarness([])
+    h.settle()
+    before = h.state.snapshot()
+    assert not h.read("aiBuddy.debug.prompt.preview@1")["available"]
+    assert h.state.snapshot() == before
+    gameId = _establish_while_paused(h, engine, "minesweeper")
+    transaction = h.state.openTransaction()
+    passiveId = engine._newWork(transaction, kind="memory-processing", now=h.clock(), origin={"by": "test"})
+    transaction.commit()
+    before = h.state.snapshot()
+    game = h.read("aiBuddy.debug.prompt.preview@1", {"workId": gameId})
+    passive = h.read("aiBuddy.debug.prompt.preview@1", {"workId": passiveId})
+    assert not game["available"] and "not yet materialized" in game["reason"]
+    assert not passive["available"] and "No unprocessed material" in passive["reason"]
+    assert h.state.snapshot() == before
+    assert not h.providerPrompts() and not h.spoken
+
+
+def test_provenance_reload_outer_job_cancel_is_not_activated(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"introduction": "Unchanging content"})
+    h = makeHarness([], settings=settings)
+    h.settle()
+    address = "aibuddy/host/prompt-committed"
+    before = h.read("aiBuddy.debug.prompt.describe@1")
+    marker = h.state.load(address)
+    path = Path(settings["promptOverrides"])
+    path.write_text(path.read_text(encoding="utf-8") + "\n// provenance edit\n", encoding="utf-8")
+    cancelled = []
+    after = h.driver.link.sequence
+
+    def cancelReturned(batch):
+        # A returned handler has staged its candidate and child transaction;
+        # the outer Job has not committed. Exercise actual platform abort.
+        if (batch["sequence"] > after and not cancelled
+                and batch.get("capabilityId") == "aiBuddy.debug.prompt.reload@1"
+                and batch.get("outcome") == "returned"):
+            cancelled.append(batch["jobId"])
+            h.runtime.executor.cancel(batch["jobId"])
+
+    h.driver.link.attach(cancelReturned)
+    with pytest.raises(Exception):
+        h.developer("aiBuddy.debug.prompt.reload@1", {})
+    assert cancelled
+    assert h.state.load(address) == marker
+    assert h.read("aiBuddy.debug.prompt.describe@1") == before
+    h.driver.link.detach(cancelReturned)
+    accepted = h.developer("aiBuddy.debug.prompt.reload@1", {})
+    assert accepted["revision"] == before["revision"]
+    assert accepted["fileTextSha256"] != before["fileTextSha256"]
+    assert h.read("aiBuddy.debug.prompt.describe@1") == accepted

@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/run.py ; version: 15
+# file: first-party/applications/aiBuddy/run.py ; version: 16
 """Launcher for AI Buddy: terminal plus browser UI (materialization Checkpoints A-H).
 
 Starts a Tertalis RuntimeHost and creates or loads one AI Buddy Application.
@@ -73,6 +73,7 @@ Developer commands:
                     with the managed server use /interrupt! (see the limitation in README)
   /model            list the configured models (managed server); /model <name> switches
   /prompt-config    show active prompt revision, digest and source layers
+  /prompt-preview [workId]  inspect selected prompt or freshly render specified open work (read only)
   /prompt-reload [on|off]  reload prompt files; optionally enable/disable editor overlay
   /raw              raw output, interpretation and timing of the last inference
   /record <id>      show a stored record (e.g. i000001, w000001, e000001)
@@ -521,6 +522,14 @@ def main(argv=None) -> int:
                         intervene("aiBuddy.debug.llm.select@1", {"model": argument})
                 elif command == "prompt-config":
                     console.showRecord(ask("aiBuddy.debug.prompt.describe@1"))
+                elif command == "prompt-preview":
+                    try:
+                        result = ask("aiBuddy.debug.prompt.preview@1", {} if not argument else {"workId": argument})
+                        if result.get("available"):
+                            console.out("----- prompt preview -----\n" + result["prompt"] + "\n--------------------------")
+                        console.showRecord({key: value for key, value in result.items() if key != "prompt"})
+                    except Exception as error:  # noqa: BLE001 - shown to the developer.
+                        console.diagnostic(f"{type(error).__name__}: {error}")
                 elif command == "prompt-reload":
                     if argument not in ("", "on", "off"):
                         console.diagnostic("usage: /prompt-reload [on|off]")
