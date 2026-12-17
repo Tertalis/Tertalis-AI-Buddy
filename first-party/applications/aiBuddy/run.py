@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/run.py ; version: 17
+# file: first-party/applications/aiBuddy/run.py ; version: 18
 """Launcher for AI Buddy: terminal plus browser UI (materialization Checkpoints A-H).
 
 Starts a Tertalis RuntimeHost and creates or loads one AI Buddy Application.
@@ -74,6 +74,7 @@ Developer commands:
   /model            list the configured models (managed server); /model <name> switches
   /prompt-config    show active prompt revision, digest and source layers
   /prompt-preview [workId]  inspect selected prompt or freshly render specified open work (read only)
+  /prompt-watch [on|off]  optional automatic reload; no argument shows status
   /prompt-reload [on|off|reset]  reload files; on/off: saved editor layer; reset: discard applied composer edits
   /raw              raw output, interpretation and timing of the last inference
   /record <id>      show a stored record (e.g. i000001, w000001, e000001)
@@ -530,6 +531,11 @@ def main(argv=None) -> int:
                         console.showRecord({key: value for key, value in result.items() if key != "prompt"})
                     except Exception as error:  # noqa: BLE001 - shown to the developer.
                         console.diagnostic(f"{type(error).__name__}: {error}")
+                elif command == "prompt-watch":
+                    if argument not in ("", "on", "off"):
+                        console.diagnostic("usage: /prompt-watch [on|off]")
+                    else:
+                        console.showRecord(driver.promptWatch(None if not argument else argument == "on"))
                 elif command == "prompt-reload":
                     if argument not in ("", "on", "off", "reset"):
                         console.diagnostic("usage: /prompt-reload [on|off|reset]")

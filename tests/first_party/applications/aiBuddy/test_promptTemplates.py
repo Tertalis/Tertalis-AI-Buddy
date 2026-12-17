@@ -827,3 +827,79 @@ def test_editor_save_cancellation_and_write_failure_do_not_publish_prompt(makeHa
     assert not path.exists()
     assert h.state.load("aibuddy/host/prompt-committed") == marker
     assert h.driver.link.pendingPrompt is None
+
+
+def _wait_prompt_watch(h, predicate, timeout=8):
+    import time
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        status = h.driver.promptWatch()
+        if predicate(status):
+            h.settle()
+            return status
+        time.sleep(0.05)
+    pytest.fail(f"Prompt watch did not settle: {h.driver.promptWatch()}")
+
+
+def test_hot_reload_optional_creation_deletion_and_invalid_file_no_retry(makeHarness, engine, tmp_path):
+    root = _isolated_prompt_pack(engine, tmp_path)
+    h = makeHarness([], promptPackRoot=root)
+    h.settle()
+    initial = _composer_snapshot(h)
+    assert h.driver.promptWatch()["enabled"] is False
+    h.driver.promptWatch(True)
+    _wait_prompt_watch(h, lambda status: status["status"] == "watching; disk matches accepted snapshot")
+    path = root / "prompt-overrides.local.json5"
+    path.write_text('{"format":"aibuddy.prompt-template@2","parts":{"introduction":"Hot edit"}}', encoding="utf-8")
+    _wait_prompt_watch(h, lambda status: status["status"] == "accepted" and not status["pending"])
+    updated = _composer_snapshot(h)
+    assert updated["diskDefinitions"]["parts"]["introduction"] == "Hot edit"
+    assert updated["identity"]["revision"] == initial["identity"]["revision"] + 1
+    path.write_text("invalid JSON5", encoding="utf-8")
+    _wait_prompt_watch(h, lambda status: status["status"].startswith("reload failed"))
+    sequence = h.driver.link.sequence
+    import time
+    time.sleep(1.5)
+    assert h.driver.link.sequence == sequence, "identical invalid file must not enqueue repeated Jobs"
+    assert _composer_snapshot(h)["identity"] == updated["identity"]
+    path.unlink()
+    _wait_prompt_watch(h, lambda status: status["status"] == "accepted" and not status["pending"])
+    assert _composer_snapshot(h)["identity"]["configurationSha256"] == initial["identity"]["configurationSha256"]
+    assert not h.providerPrompts()
+    h.driver.promptWatch(False)
+
+
+def test_watch_refuses_old_generation_and_stale_observation(makeHarness, engine, tmp_path):
+    root = _isolated_prompt_pack(engine, tmp_path)
+    h = makeHarness([], promptPackRoot=root)
+    h.settle()
+    identity, paths, _accepted, _enabled, generation, _blocked = h.driver.link.promptWatchPlan()
+    observations = h.driver.link.observePromptWatch(h.runtime.io, paths)
+    payload = {"expected": identity, "generation": generation, "observations": observations}
+    assert h.developer("aiBuddy.host.promptWatch.reload@1", payload) == {"status": "superseded"}
+    h.driver.promptWatch(True)
+    _wait_prompt_watch(h, lambda status: status["status"] == "watching; disk matches accepted snapshot")
+    _, _, _, _, generation, _ = h.driver.link.promptWatchPlan()
+    payload["generation"] = generation
+    h.holdQueue()
+    (root / "prompt-overrides.local.json5").write_text('{"format":"aibuddy.prompt-template@2"}', encoding="utf-8")
+    assert h.developer("aiBuddy.host.promptWatch.reload@1", payload) == {"status": "changed-again"}
+    h.driver.promptWatch(False)
+
+
+def test_watch_waits_for_editor_save_reconciliation(makeHarness, engine, tmp_path):
+    root = _isolated_prompt_pack(engine, tmp_path)
+    h = makeHarness([], promptPackRoot=root)
+    h.settle()
+    h.driver.promptWatch(True)
+    _wait_prompt_watch(h, lambda status: status["status"] == "watching; disk matches accepted snapshot")
+    h.developer("aiBuddy.debug.prompt.composer.apply@1",
+                _composer_payload(_composer_snapshot(h), parts={"introduction": "Saved via composer"}))
+    active = _composer_snapshot(h)
+    reconciliation = _save_editor(h, active["identity"])
+    _wait_prompt_watch(h, lambda status: status["saveBlocked"] and status["status"].startswith("paused"))
+    assert _composer_snapshot(h)["identity"] == active["identity"]
+    h.developer("aiBuddy.debug.prompt.composer.reconcileSave@1", reconciliation)
+    _wait_prompt_watch(h, lambda status: not status["saveBlocked"] and status["status"] == "watching; disk matches accepted snapshot")
+    assert _composer_snapshot(h)["savedOverrides"]["parts"]["introduction"] == "Saved via composer"
+    h.driver.promptWatch(False)

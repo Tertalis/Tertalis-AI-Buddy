@@ -246,12 +246,46 @@ managed I/O publication cannot be excluded: do not concurrently edit the
 editor file from another process during Save.
 
 Restart reads the saved editor overlay when enabled; applied unsaved
-replacements and browser drafts still disappear. File watching remains a
-later increment. Browser transport limits are 64 KiB per invocation and
+replacements and browser drafts still disappear. Browser transport limits are 64 KiB per invocation and
 256 KiB per result; large configurations or previews may exceed those limits.
 Use files for larger configuration edits and terminal active preview for large
 rendered prompts.
 
+
+## Optional automatic reload
+
+Use terminal `/prompt-watch on`, `/prompt-watch off` or `/prompt-watch`
+(status). In browser Developer tools, use **Enable hot reload**,
+**Disable hot reload** and **Watch status**. Watch starts disabled each run;
+it is an optional convenience, not a change to the startup configuration.
+The host checks the bounded set of selected paths and optional discovery
+candidates (including missing local files), using managed I/O observations.
+A file change must be stable for at least 0.75 seconds across 0.35-second
+samples before a single reload Job is queued. Unchanged accepted files do not
+queue a Job merely by enabling watch. Changes to lower files masked by a
+composer replacement preserve that replacement. File creation/deletion can
+change discovery precedence just as with manual reload.
+
+The Job verifies the watch generation, accepted active identity, file
+observations, actual parsed file bytes and discovery decisions; it validates
+the resulting candidate and checks the files again before staging through the
+same commit gate as manual reload. If files change again before staging,
+watch waits for another stable observation. No provider call or inference
+interruption is requested by the watcher. Existing inference records remain
+frozen. No filesystem-wide atomic or consistent multi-file snapshot is
+promised; save related file edits together, and invalid candidates keep the
+previous active configuration. A rejected stable invalid candidate is not
+retried continuously; edit a file, toggle watch or manually reload to retry.
+Status and errors are shown in terminal diagnostics and **Watch status**.
+
+Disabling watch stops new requests and supersedes queued requests; a reload
+already staging/committing follows the existing Job outcome. Shutdown stops the
+host watcher. Watch is suppressed after an editor Save stages its file write,
+until successful saved-file reconciliation or explicit manual reload; this
+prevents an automatic reload from staling the two-Job Save transaction. A
+failed/uncertain Save can therefore require explicit reload before watching
+resumes. The browser's page-local draft is not silently rebased by hot reload:
+stale Apply/Preview is rejected and the draft can be rebased or discarded.
 
 Definitions can be literal strings, arrays or nodes:
 

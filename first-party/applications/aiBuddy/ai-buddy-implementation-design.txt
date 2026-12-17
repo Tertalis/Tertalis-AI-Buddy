@@ -1,5 +1,5 @@
 AI BUDDY - IMPLEMENTATION DESIGN
-Version 1.8 | 2026-12-17
+Version 1.9 | 2026-12-17
 
 PROACTIVE CONVERSATION ADDENDUM - 2026-12-03
 Typing follow-up: aiBuddy.composition maps to a serialized input.composition Job.
@@ -258,6 +258,16 @@ gaps, workflow state and defects are tracked in the coordination records.
        or reload. No cross-resource atomicity, filesystem CAS or watcher.
        Clear writes a valid overlay retaining unrelated saved definitions;
        applied replacements remain until explicitly cleared or persisted.
+
+05.15. Optional run-local watcher observes bounded selected/discovery
+       paths via managed I/O on a host thread, debounces stable observations,
+       and submits one reload Job with generation, active identity and
+       observation evidence. The lane checks consumed bytes, discovery
+       decisions and pre/post observations, validates and uses the existing
+       prompt marker. Invalid stable files are not retried until change;
+       disable supersedes queued attempts, not already staging Jobs.
+       Editor Save blocks watch until explicit successful reconciliation
+       or reload. No inference interruption or provider call by the watcher.
 
 
 06. MEMORY

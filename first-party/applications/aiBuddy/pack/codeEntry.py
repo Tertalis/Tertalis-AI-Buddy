@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 20
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 21
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H, rule-based Minesweeper).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -2191,6 +2191,9 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None, editorReplacement=None) -
     if type(editorEnabled) is not bool:
         raise ValueError("aiBuddy.promptEditorEnabled must be a bool")
     paths = {}
+    watchPaths = set()
+    watchInputs = {}
+    watchSelections = {}
     resolvedPaths = {}
     fileTextSha256 = {}
     definitions = {"templates": {}, "parts": {}, "phrases": {}}
@@ -2198,9 +2201,13 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None, editorReplacement=None) -
 
     def optional(name):
         path = base / name
+        watchPaths.add(str(path))
         if ctx is None:
             return None
         observed = ctx.io.observeFile(path)
+        watchSelections[str(path)] = {key: observed.get(key) for key in ("path", "state")}
+        if observed["state"] == "missing":
+            watchInputs[str(path)] = {**watchSelections[str(path)], "contentSha256": None}
         if observed["state"] == "missing":
             return None
         if observed["state"] != "file":
@@ -2214,10 +2221,13 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None, editorReplacement=None) -
                 raise ValueError(f"aiBuddy.{setting} must be a nonempty file path string")
             path = Path(selected)
             return path if path.is_absolute() else base / path
+        if default is not None:
+            watchPaths.add(str(base / default))
         return optional(local) or (base / default if default is not None else None)
 
     def read(role, path):
         paths[role] = str(path)
+        watchPaths.add(str(path))
         if role == "editor" and editorReplacement is not None:
             text = editorReplacement
             resolvedPaths[role] = str(path)
@@ -2228,6 +2238,8 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None, editorReplacement=None) -
             observed = ctx.io.readObservedText(path)
             text = observed["value"]
             resolvedPaths[role] = observed["observation"]["path"]
+            watchInputs[str(path)] = {key: observed["observation"].get(key)
+                                      for key in ("path", "state", "contentSha256")}
         fileTextSha256[role] = _sha256(text)
         return _json5Object(text, str(path))
 
@@ -2276,9 +2288,12 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None, editorReplacement=None) -
         "files": paths, "resolvedFiles": resolvedPaths, "fileTextSha256": fileTextSha256,
         "definitionSources": definitions, "editorEnabled": editorEnabled,
         "editorMasks": masked,
+        "watchPaths": sorted(watchPaths),
         "composerMasks": {key: [] for key in definitions},
         "composerOverrides": {key: [] for key in definitions},
     }
+    bundle.watchInputs = watchInputs
+    bundle.watchSelections = watchSelections
     if saved is not None:
         bundle.savedOverrides = {key: copy.deepcopy(saved.get(key, {})) for key in definitions}
     return bundle
@@ -2469,11 +2484,12 @@ def _establishPromptRevision(ctx, link):
     transaction.commit()
 
 
-def _stagePromptCandidate(ctx, candidate):
+def _stagePromptCandidate(ctx, candidate, *, alreadyValidated=False):
     """Validate and stage only changes; HostLink resolves the outer Job commit."""
     link = _LINKS[ctx.identity.codeEntryInstanceId]
     old = link.promptBundle
-    _validatePromptCandidate(candidate)
+    if not alreadyValidated:
+        _validatePromptCandidate(candidate)
     if candidate.digest == old.digest and candidate.configurationSources == old.configurationSources:
         return _describePromptBundle(old)
     # candidate can be a previously accepted disk snapshot (reset); do not
@@ -2509,6 +2525,66 @@ def reloadPromptConfiguration(ctx, payload):
     disk = _loadPromptBundle(ctx, editorEnabled=editorEnabled)
     candidate = _composePromptBundle(disk, {} if discard else old.composerOverrides)
     return _stagePromptCandidate(ctx, candidate)
+
+
+def _observePromptWatch(io, paths):
+    """Bounded, exact-byte observation shared by host watcher and reload Job."""
+    observations = {}
+    for path in paths:
+        try:
+            observed = io.observeFile(path, contentHash=True)
+            if not isinstance(observed, dict):
+                observed = observed.snapshot()
+            observations[path] = {key: observed.get(key) for key in ("path", "state", "contentSha256")}
+        except Exception as error:
+            observations[path] = {"state": "error", "error": str(error)}
+    return observations
+
+
+def watchReloadPromptConfiguration(ctx, payload):
+    """A debounced host observation is only a request, never activation authority."""
+    if ctx.inspection:
+        raise RuntimeError("Prompt watch reload requires a developer Job.")
+    payload = _requirePayload(payload, "generation", "expected", "observations")
+    if set(payload) != {"generation", "expected", "observations"}:
+        raise ValueError("Unexpected watch reload fields.")
+    link = _LINKS[ctx.identity.codeEntryInstanceId]
+    old = _promptBundle()
+    paths = old.configurationSources["watchPaths"]
+    with link.watchLock:
+        if not link.watchEnabled or link.watchGeneration != payload["generation"] or link.watchSaveBlocked:
+            return {"status": "superseded"}
+    if _promptIdentity(old) != payload["expected"]:
+        return {"status": "superseded"}
+    snapshot = payload["observations"]
+    if not isinstance(snapshot, dict) or set(snapshot) != set(paths):
+        raise ValueError("Prompt watch observation does not match configured paths.")
+    if _observePromptWatch(ctx.io, paths) != snapshot:
+        return {"status": "changed-again"}
+    disk = _loadPromptBundle(ctx, editorEnabled=old.configurationSources["editorEnabled"])
+    # Ensure the parsed file bytes correspond to the same observation, even
+    # if a file was replaced and restored during the candidate read.
+    metadata = disk.configurationSources
+    for path, selection in disk.watchSelections.items():
+        if any(snapshot.get(path, {}).get(key) != value for key, value in selection.items()):
+            return {"status": "changed-again"}
+    for role, path in metadata["files"].items():
+        evidence = snapshot.get(path, {})
+        if (evidence.get("state") != "file" or evidence.get("path") != metadata["resolvedFiles"][role]
+                or evidence.get("contentSha256") != metadata["fileTextSha256"][role]):
+            return {"status": "changed-again"}
+    candidate = _composePromptBundle(disk, old.composerOverrides)
+    _validatePromptCandidate(candidate)
+    if _observePromptWatch(ctx.io, paths) != snapshot:
+        return {"status": "changed-again"}
+    with link.watchLock:
+        if not link.watchEnabled or link.watchGeneration != payload["generation"] or link.watchSaveBlocked:
+            return {"status": "superseded"}
+        # Once staging begins, the existing Job commit governs activation;
+        # disabling afterwards does not revoke a running accepted Job.
+        active = _stagePromptCandidate(ctx, candidate, alreadyValidated=True)
+    return {"status": "accepted", "changed": active["activationToken"] != old.activationToken,
+            "activeConfiguration": active}
 
 
 def _editorPath(ctx):
@@ -2614,6 +2690,9 @@ def savePromptComposer(ctx, payload):
     if not _sameDisk(_loadPromptBundle(ctx, editorEnabled=True), disk):
         raise ValueError("Prompt files changed during Save. Reload before saving.")
     _requireEditorWritable(ctx, disk)
+    link = _LINKS[ctx.identity.codeEntryInstanceId]
+    with link.watchLock:
+        link.watchSaveBlocked = True
     ctx.io.writeTextAtomic(path, text)
     # ManagedIoTransaction writes UTF-8 text with native newline translation.
     return {"editorSha256": _sha256(text.replace("\n", os.linesep)), "mode": mode}
@@ -5417,6 +5496,20 @@ class HostLink:
         self._fragments: list[str] = []
         self.listenerFailures = 0
         self.pendingPrompt = None
+        self.watchLock = threading.RLock()
+        self.watchEnabled = False
+        self.watchGeneration = 0
+        self.watchSaveBlocked = False
+
+    def promptWatchPlan(self):
+        with self.watchLock:
+            bundle = self.promptBundle
+            return (_promptIdentity(bundle), list(bundle.configurationSources["watchPaths"]),
+                    copy.deepcopy(_diskPromptBundle(bundle).watchInputs),
+                    self.watchEnabled, self.watchGeneration, self.watchSaveBlocked)
+
+    def observePromptWatch(self, io, paths):
+        return _observePromptWatch(io, paths)
 
     # records --------------------------------------------------------------
     def attach(self, listener) -> int:
@@ -5485,11 +5578,12 @@ class HostLink:
 
     def resolvePrompt(self, committed) -> None:
         """Publish the staged snapshot only after the actual Job is accepted."""
-        if self.pendingPrompt is not None:
-            marker, candidate = self.pendingPrompt
-            self.pendingPrompt = None
-            if committed == marker:
-                self.promptBundle = candidate
+        with self.watchLock:
+            if self.pendingPrompt is not None:
+                marker, candidate = self.pendingPrompt
+                self.pendingPrompt = None
+                if committed == marker:
+                    self.promptBundle = candidate
 
     # streaming ------------------------------------------------------------
     def beginInference(self, inferenceId: str, jobId: str | None = None) -> None:
@@ -6123,6 +6217,7 @@ CAPABILITIES = {
     "aiBuddy.debug.prompt.describe@1": describePromptConfiguration,
     "aiBuddy.debug.prompt.preview@1": previewPrompt,
     "aiBuddy.debug.prompt.reload@1": reloadPromptConfiguration,
+    "aiBuddy.host.promptWatch.reload@1": watchReloadPromptConfiguration,
     "aiBuddy.debug.prompt.composer.describe@1": describePromptComposer,
     "aiBuddy.debug.prompt.composer.parse@1": parsePromptDefinition,
     "aiBuddy.debug.prompt.composer.preview@1": previewPromptComposer,

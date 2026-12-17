@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 8
+# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 9
 """Connects the AI Buddy host adapter to the browser frontend channel (frontend.host@0.1.0).
 
 This is the only AI Buddy module that knows the channel API. It turns
@@ -278,6 +278,10 @@ class FrontendBridge:
         if target == "aiBuddy.say":
             loop.submitInput(self._text(arguments, "text"))
             return {"queued": True}
+        if target == "aiBuddy.promptWatch":
+            if set(arguments) not in (set(), {"enabled"}) or ("enabled" in arguments and type(arguments["enabled"]) is not bool):
+                raise _Refused("invalid-arguments", "Prompt watch accepts only a boolean enabled setting.")
+            return loop.promptWatch(arguments.get("enabled"))
         if target == "aiBuddy.composition":
             clientId, active = arguments.get("clientId"), arguments.get("active")
             if type(clientId) is not str or not 1 <= len(clientId) <= 80 or type(active) is not bool:

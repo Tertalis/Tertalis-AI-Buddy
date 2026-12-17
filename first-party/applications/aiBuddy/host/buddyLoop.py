@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 15
+# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 16
 """Host adapter for an executor-driven AI Buddy run (application-execution step 6).
 
 The platform ApplicationExecutor runs AI Buddy: its declared step
@@ -148,6 +148,12 @@ class BuddyLoop:
         self._holdAfterInferences = 0
         self._steppingHeld = False
         self._closed = False
+        self._watchStop = threading.Event()
+        self._watchPending = None
+        self._watchRetry = False
+        self._watchStatus = "disabled"
+        self._watchError = None
+        self._watchThread = threading.Thread(target=self._watchPrompts, name="aiBuddyPromptWatch", daemon=True)
         self._reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aiBuddyRead")
         self._saver = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aiBuddySave")
         self._saveRunning = False
@@ -162,6 +168,92 @@ class BuddyLoop:
         """Starts the mirror thread (once)."""
         if not self._thread.is_alive() and not self._closed:
             self._thread.start()
+            self._watchThread.start()
+
+    def promptWatch(self, enabled=None):
+        """Host-local developer setting, with no executor inspection or Job."""
+        with self.link.watchLock:
+            if enabled is not None:
+                if type(enabled) is not bool:
+                    raise ValueError("Prompt watch enabled must be boolean.")
+                if enabled != self.link.watchEnabled:
+                    self.link.watchEnabled = enabled
+                    self.link.watchGeneration += 1
+                    self._watchStatus = "waiting for stable files" if enabled else "disabled"
+                    self._watchError = None
+            return {"enabled": self.link.watchEnabled, "status": self._watchStatus,
+                    "pending": self._watchPending is not None,
+                    "saveBlocked": self.link.watchSaveBlocked, "error": self._watchError}
+
+    def _watchPrompts(self):
+        # Only the host thread polls. No inspection or executor Job merely
+        # for an observation; one submitted reload per stable changed sample.
+        sample = attempted = None
+        since = 0.0
+        while not self._watchStop.wait(0.35):
+            identity, paths, accepted, enabled, generation, blocked = self.link.promptWatchPlan()
+            with self.link.watchLock:
+                pending = self._watchPending is not None
+                if not enabled:
+                    sample = attempted = None
+                    continue
+                if blocked:
+                    self._watchStatus = "paused until saved-file reconciliation or manual reload"
+                    sample = attempted = None
+                    continue
+                if pending:
+                    continue
+                if self._watchRetry:
+                    sample = attempted = None
+                    self._watchRetry = False
+            observed = self.link.observePromptWatch(self.runtime.io, paths)
+            key = (generation, paths, observed)
+            now = time.monotonic()
+            if key != sample:
+                sample, since = key, now
+                with self.link.watchLock:
+                    if self.link.watchEnabled and self.link.watchGeneration == generation:
+                        self._watchStatus = "waiting for stable files"
+                        self._watchError = None
+                continue
+            if key == attempted or now - since < 0.75:
+                continue
+            if all(observed.get(path) == selection for path, selection in accepted.items()):
+                attempted = key
+                with self.link.watchLock:
+                    if self.link.watchEnabled and self.link.watchGeneration == generation:
+                        self._watchStatus = "watching; disk matches accepted snapshot"
+                continue
+            with self.link.watchLock:
+                if (self._closed or not self.link.watchEnabled or self.link.watchGeneration != generation
+                        or self.link.watchSaveBlocked or self._watchPending is not None):
+                    continue
+                attempted = key
+                future = Future()
+                self._watchPending = future
+                self._watchStatus = "reload queued"
+                try:
+                    self._submit("promptWatch", "aiBuddy.host.promptWatch.reload@1",
+                                 {"generation": generation, "expected": identity, "observations": observed},
+                                 future=future)
+                except Exception as error:
+                    future.set_exception(error)
+                future.add_done_callback(lambda done, generation=generation: self._watchDone(done, generation))
+
+    def _watchDone(self, future, generation):
+        with self.link.watchLock:
+            self._watchPending = None
+            if not self.link.watchEnabled or generation != self.link.watchGeneration:
+                return
+            try:
+                result = future.result()
+                self._watchStatus = result["status"]
+                self._watchError = None
+                if result["status"] in ("changed-again", "superseded"):
+                    self._watchRetry = True
+            except Exception as error:
+                self._watchStatus = "reload failed; waiting for a file change"
+                self._watchError = str(error)
 
     # -- requests (any thread) ---------------------------------------------------
 
@@ -377,6 +469,10 @@ class BuddyLoop:
         if self._closed:
             return
         self._closed = True
+        self.promptWatch(False)
+        self._watchStop.set()
+        if self._watchThread.is_alive():
+            self._watchThread.join(timeout)
         self.link.detach(self._onBatch)
         self._notes.put(("stop",))
         if self._thread.is_alive() and self._thread is not threading.current_thread():
@@ -826,6 +922,18 @@ class BuddyLoop:
             if not succeeded:
                 self.events.diagnostic(f"reactivate after quiescence ended {state}: {error}")
             return
+        if kind == "developer" and succeeded and context["capabilityId"] in (
+                "aiBuddy.debug.prompt.reload@1", "aiBuddy.debug.prompt.composer.reconcileSave@1"):
+            with self.link.watchLock:
+                self.link.watchSaveBlocked = False
+        if succeeded and ((kind == "promptWatch" and handle.result.get("status") == "accepted")
+                          or (kind == "developer" and context["capabilityId"] in (
+                              "aiBuddy.debug.prompt.reload@1", "aiBuddy.debug.prompt.composer.apply@1",
+                              "aiBuddy.debug.prompt.composer.reconcileSave@1"))):
+            # One completion read resolves marker evidence even with no later
+            # inference or user read. Never poll the lane for file observation.
+            if not self._closed:
+                self.query("aiBuddy.debug.prompt.describe@1")
         if future is not None:
             if succeeded:
                 future.set_result(handle.result)
@@ -834,6 +942,13 @@ class BuddyLoop:
         if kind == "developer" and succeeded:
             self.events.diagnostic(f"developer intervention {context['capabilityId']} applied")
             self._save()
+        elif kind == "promptWatch":
+            if succeeded and handle.result.get("status") == "accepted":
+                if handle.result.get("changed"):
+                    self.events.diagnostic("Prompt watch: reloaded configuration")
+                    self._save()
+            elif not succeeded:
+                self.events.diagnostic(f"Prompt watch reload failed: {error}")
         elif kind == "breakpoint" and succeeded:
             self._save()
 

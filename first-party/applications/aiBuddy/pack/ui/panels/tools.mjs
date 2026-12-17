@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/panels/tools.mjs ; version: 2
+// file: first-party/applications/aiBuddy/pack/ui/panels/tools.mjs ; version: 3
 import {h} from '../dom.mjs';
 import {INTERVENTIONS, READS, parsePayload, pretty} from '../model.mjs';
 import {act} from './common.mjs';
@@ -82,6 +82,20 @@ export function tools(session) {
     }
     finally { previewBusy = false; previewWork.disabled = previewButton.disabled = false; }
   };
+  const watchNote = h('span', {class: 'note', id: 'prompt-watch-status'}, 'Watch is off by default; check status.');
+  let watchBusy = false;
+  const watchAction = async enabled => {
+    if (watchBusy) return;
+    watchBusy = true;
+    try {
+      const status = await act(session, watchNote, 'aiBuddy.promptWatch', enabled === undefined ? {} : {enabled});
+      watchNote.textContent = (status.enabled ? 'On' : 'Off') + ' | ' + status.status
+        + (status.pending ? ' | Job pending' : '') + (status.saveBlocked ? ' | Saved-file reconciliation pending' : '')
+        + (status.error ? ' | ' + status.error : '');
+      watchNote.className = status.error ? 'error' : 'note';
+    } catch { /* act already reports error */ }
+    finally { watchBusy = false; }
+  };
   const previewButton = h('button', {id: 'prompt-preview-run', onclick: preview}, 'Preview');
   return h('section', {}, h('h2', {}, 'Developer tools'),
     h('h3', {}, 'Prompt configuration'),
@@ -92,6 +106,11 @@ export function tools(session) {
       h('button', {id: 'prompt-config-editor-off', onclick: () => promptAction(true, false)}, 'Reload without editor overlay'),
       promptNote),
     promptResult,
+    h('div', {class: 'row'},
+      h('button', {id: 'prompt-watch-on', onclick: () => watchAction(true)}, 'Enable hot reload'),
+      h('button', {id: 'prompt-watch-off', onclick: () => watchAction(false)}, 'Disable hot reload'),
+      h('button', {id: 'prompt-watch-refresh', onclick: () => watchAction()}, 'Watch status'),
+      watchNote),
     h('h3', {}, 'Prompt preview (read only)'),
     h('p', {class: 'note'}, 'Selected shows the frozen record or eligible existing work. Choose a work item after the first preview to render it afresh using the active configuration.'),
     h('div', {class: 'row'}, previewWork, previewButton, previewNote),
