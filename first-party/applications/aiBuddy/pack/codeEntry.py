@@ -3382,6 +3382,28 @@ def recordInterrupted(ctx, payload):
     return {"inferenceId": inference["id"], "workId": work["id"], "partialCharacters": len(partial), "recorded": True}
 
 
+def _inferenceFailure(error, inference, *, stage, model, provider):
+    """Project bounded execution evidence without adapter payloads or launch arguments."""
+    from backend.llm.errors import LlmExecutionConflictError
+
+    rendering = inference.get("rendering", {})
+    details = {"stage": stage, "inferenceId": inference["id"], "provider": provider,
+               "model": model, "promptCharacters": len(inference["prompt"]),
+               "promptSha256": _sha256(inference["prompt"]),
+               "configurationRevision": rendering.get("configurationRevision"),
+               "configurationSha256": rendering.get("configurationSha256")}
+    if isinstance(error, LlmExecutionConflictError):
+        conflict = error.conflict
+        snapshot = conflict.snapshot
+        details["executionConflict"] = {
+            "reason": conflict.reason.value, "state": snapshot.state.value,
+            "operations": snapshot.operations, "retainedContexts": snapshot.retainedContexts,
+            "exclusive": snapshot.exclusive, "hasResidency": snapshot.residency is not None,
+        }
+    message = f"{type(error).__qualname__}: {error}; execution diagnostics: {json.dumps(details, sort_keys=True)}"
+    return message, details
+
+
 def executeInference(ctx, payload):
     """Runs one prepared inference and records its raw output, unprocessed.
 
@@ -3443,7 +3465,9 @@ def executeInference(ctx, payload):
         except ExecutionCancelled:
             raise
         except Exception as error:
-            raise RuntimeError(f"The model server cannot provide {model!r}: {type(error).__name__}: {error}") from error
+            message, _details = _inferenceFailure(error, inference, stage="ensure-model", model=model,
+                                                provider=settings["providerName"])
+            raise RuntimeError(f"The model server cannot provide {model!r}: {message}") from error
     if link is not None:
         scope = currentExecutionScope()
         link.beginInference(inference["id"], None if scope is None else scope.jobId)
@@ -3460,7 +3484,8 @@ def executeInference(ctx, payload):
     except ExecutionCancelled:
         raise
     except Exception as error:  # noqa: BLE001 - provider failure is information, not a crash.
-        message = f"{type(error).__qualname__}: {error}"
+        message, details = _inferenceFailure(error, inference, stage="llm-run", model=model,
+                                             provider=settings["providerName"])
         transaction = ctx.memory.openTransaction()
         transaction.set(
             address,
@@ -3472,6 +3497,7 @@ def executeInference(ctx, payload):
                 "provider": settings["providerName"],
                 "model": model,
                 "error": message,
+                "errorDiagnostics": details,
             },
         )
         _closeWork(transaction, _work(transaction, inference["workId"]), state="failed", reason="inference-failed")

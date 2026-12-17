@@ -246,6 +246,14 @@ By default the most recently used instance is loaded; `--new` creates another.
 Plain lines are messages to AI Buddy. `/help` lists developer commands.
 Lines prefixed with `[diag]` are diagnostics, never AI Buddy speech.
 
+Inference failures include execution diagnostics: the failing stage (`ensure-model`
+or `llm-run`), model/provider, prompt size and hash, prepared configuration revision
+and hash, and safe execution conflict state/counts when available. Generation
+failures also retain these fields as `errorDiagnostics` in the inference record
+(`/record i000001` or browser record details). A `failed` conflict can follow a
+server launch failure; inspect the llama-server console for the startup cause.
+Provider-private launch arguments and payloads are not included.
+
 ## Prompt configuration and inference metrics
 
 Prompt order, wording and command descriptions are editable in the JSON5 files

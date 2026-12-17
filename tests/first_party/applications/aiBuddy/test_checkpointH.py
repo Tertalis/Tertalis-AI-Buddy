@@ -231,6 +231,8 @@ def test_unknown_server_state_pauses_the_loop_and_keeps_the_inference(makeHarnes
     h.run("second")
     assert h.driver.debug.paused
     assert any("cannot provide 'A'" in text for text in h.diagnostics)
+    assert any('"stage": "ensure-model"' in text and '"reason": "unknown-quiescence"' in text
+               for text in h.diagnostics)
     prepared = [i for i in range(1, 10)
                 if (h.read("aiBuddy.debug.record.describe@1", {"id": f"i{i:06d}"}) or {}).get("state") == "prepared"]
     assert prepared, "the inference stays prepared for after a restart"
@@ -244,6 +246,39 @@ def test_external_mode_has_nothing_to_select(makeHarness):
         h.developer("aiBuddy.debug.llm.select@1", {"model": "A"})
     h.run("hi")
     assert h.spoken == ["external"] and h.read("aiBuddy.debug.status@1")["llm"] == {"mode": "external", "model": None}
+
+
+def test_failed_model_launch_reports_stage_and_safe_conflict(makeHarness, fakeLlama, monkeypatch):
+    config, _server = fakeLlama
+
+    def failLaunch(*args, **kwargs):
+        raise OSError("private launch details")
+
+    monkeypatch.setattr(_managed().loadAdapter()._impl.subprocess, "Popen", failLaunch)
+    h = makeHarness([], llama=config)
+    try:
+        h.run("hello")
+        assert h.finished[-1]["errorDiagnostics"]["executionConflict"]["reason"] == "failed"
+        assert h.finished[-1]["errorDiagnostics"]["stage"] == "llm-run"
+        diagnostic = h.finished[-1]["error"]
+        assert '"stage": "llm-run"' in diagnostic
+        assert '"reason": "failed"' in diagnostic
+        assert '"state": "failed"' in diagnostic
+        assert '"promptSha256":' in diagnostic
+        assert '"configurationRevision": 1' in diagnostic
+        assert "private launch details" not in diagnostic
+    finally:
+        _stopHost(h)
+
+
+def test_inference_failure_keeps_structured_diagnostics(makeHarness):
+    h = makeHarness([RuntimeError("request failed")])
+    h.run("hello")
+    record = h.finished[-1]
+    assert record["state"] == "failed"
+    assert record["errorDiagnostics"]["stage"] == "llm-run"
+    assert record["errorDiagnostics"]["promptCharacters"] == len(record["submittedPrompt"])
+    assert record["errorDiagnostics"]["configurationRevision"] == 1
 
 
 def test_the_example_file_parses_and_only_llamacpp_is_accepted(tmp_path):
