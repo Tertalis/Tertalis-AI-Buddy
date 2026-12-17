@@ -265,7 +265,10 @@ under `pack/`. See [Prompt configuration](prompt-configuration.md) for the forma
 overrides, paths and saved-instance compatibility. Reload at runtime or restart to apply changes.
 The browser developer **Prompt Composer** edits ordered roots and named
 definitions, previews a draft against committed work, and applies validated
-run-local changes. Apply never writes files; Save is not available yet.
+run-local changes. Apply never writes files; Save applied edits persists to
+the separate ignored editor overlay after validation, with explicit clear
+controls and stale-source checks. Save and active reconciliation are separate
+developer Jobs; hand-authored local files are not changed.
 
 The browser's Inference section, recent history and record viewer show total
 provider duration, observed time to generation and generation tokens/second.

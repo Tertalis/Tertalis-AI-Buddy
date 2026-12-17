@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 7
+# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 8
 """Connects the AI Buddy host adapter to the browser frontend channel (frontend.host@0.1.0).
 
 This is the only AI Buddy module that knows the channel API. It turns
@@ -42,7 +42,8 @@ INTERVENTION_CAPABILITIES = frozenset({
     "aiBuddy.debug.situation.change@1", "aiBuddy.debug.game.start@1", "aiBuddy.debug.lifecycle.change@1",
     "aiBuddy.debug.rule.add@1", "aiBuddy.debug.rule.change@1", "aiBuddy.debug.passive.start@1",
     "aiBuddy.debug.memory.inject@1", "aiBuddy.debug.llm.select@1", "aiBuddy.debug.prompt.reload@1",
-    "aiBuddy.debug.prompt.composer.apply@1",
+    "aiBuddy.debug.prompt.composer.apply@1", "aiBuddy.debug.prompt.composer.save@1",
+    "aiBuddy.debug.prompt.composer.reconcileSave@1",
 })
 MAX_TEXT = 64 * 1024
 INFERENCE_HISTORY = 200

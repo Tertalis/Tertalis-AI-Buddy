@@ -62,7 +62,8 @@ an optional hand-edited partial override. Finally, the optional
 local names are ignored by Git. Explicit CLI/settings paths keep their previous
 meaning. The editor overlay is the highest disk precedence; each named definition
 replaces its predecessor entirely. An applied Prompt Composer replacement sits
-above all disk layers for this run. Nothing writes these files during reload or Apply.
+above all disk layers for this run. Nothing writes these files during reload or Apply. The explicit Save and Clear
+saved actions write only the fixed application-owned editor overlay.
 
 Use the terminal `/prompt-config` command or the browser Developer tools
 **Inspect active** action to see which files supplied the active configuration,
@@ -156,7 +157,7 @@ can also be edited as JSON5. Action tags, uncommon or deeper structures and
 other unsupported visual constructs remain editable there. **Use JSON5 in
 draft** parses the selected definition, but only Preview or Apply validates the
 complete configuration. The underlying accepted disk definition is displayed
-separately. **Reset this definition to disk** removes its draft replacement.
+separately. **Reset draft definition to accepted disk** removes its draft replacement.
 
 There are three distinct states:
 - Accepted disk snapshot, including the saved editor overlay if enabled.
@@ -197,14 +198,59 @@ A dirty browser draft stays local until discarded/rebased. If disk or the
 resulting composition is invalid, activation fails and the previous active
 configuration remains.
 
-**Save (not available)** is deliberately disabled in this increment. Apply,
-reset and reload never write prompt files (including hand-edited local files
-and prompt-editor.local.json5). Copy definitions to files yourself if you want
-to preserve changes; otherwise applied edits are lost on restart. Writing the
-editor overlay and file watching remain subsequent increments. Existing browser
-transport limits are 64 KiB per invocation and 256 KiB per result; large
-configurations or previews may exceed those limits. Use files for larger
-configuration edits and terminal active preview for large rendered prompts.
+### Persisting applied edits
+
+**Save applied edits** saves all active run-local composer replacements into
+the fixed ignored `pack/prompt-editor.local.json5`, retaining unrelated saved
+editor definitions. It is not Apply: save/clear controls require a clean local
+draft (Apply or discard first); no unparsed or unapplied draft is saved.
+The saved editor layer must already be enabled. Existing source masks and
+file status are shown separately from the active run-local overlay. The
+status includes the accepted and observed editor file identities; **Refresh
+work list** also refreshes this observation. A missing file may be created
+only by Save. Lower/base/hand-authored source files are never rewritten.
+
+**Clear this saved definition** removes only that named saved replacement;
+**Clear all saved definitions** writes an empty valid editor overlay (no
+file deletion). Both preserve applied unsaved replacements; if such a
+replacement masks the cleared definition, reset the applied replacement
+separately to reveal the lower layer. These operations validate the resulting
+disk-only configuration and effective active composition before writing.
+No reset is an implicit Apply of local draft changes.
+
+The Save or Clear action consists of two serialized developer Jobs:
+1. Compare the loaded active identity and current disk observations, validate the
+   candidate, and stage the editor file write through managed I/O. This Job
+   does not stage an active prompt marker or activate anything.
+2. After confirmed Job completion, re-observe the exact generated file and
+   unchanged lower inputs, check active identity again, and stage activation.
+   Save removes the applied replacements now supplied identically by the
+   saved layer; Clear keeps applied replacements. Save of identical effective
+   content changes provenance, not content revision. Existing prepared or
+   generated prompts remain frozen.
+
+There is no atomic cross-Job/Value-System/filesystem transaction or filesystem
+compare-and-swap. In particular, the pinned platform commits a Job's Value
+System before committing persistent I/O. A write failure may leave the
+runtime authority unsafe and require restart, but it does not activate a
+saved prompt marker. If the first Job is not confirmed, inspect the editor
+file and reload or restart; the UI reports the write as unconfirmed, not
+successful. If a completed write cannot be reconciled, retry reconciliation
+without rewriting, or deliberately reload disk (which retains applied edits).
+The saved file is not reverted by a failed second Job. The file is generated
+JSON-compatible JSON5; comments in this application-owned file are replaced.
+Hand-edited local files retain their contents and formatting. Writes refuse
+observed path aliases, non-regular editor paths, stale active identity and
+observed disk conflicts. External changes between the last observation and
+managed I/O publication cannot be excluded: do not concurrently edit the
+editor file from another process during Save.
+
+Restart reads the saved editor overlay when enabled; applied unsaved
+replacements and browser drafts still disappear. File watching remains a
+later increment. Browser transport limits are 64 KiB per invocation and
+256 KiB per result; large configurations or previews may exceed those limits.
+Use files for larger configuration edits and terminal active preview for large
+rendered prompts.
 
 
 Definitions can be literal strings, arrays or nodes:

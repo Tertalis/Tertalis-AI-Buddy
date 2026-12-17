@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 19
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 20
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H, rule-based Minesweeper).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -74,6 +74,7 @@ import copy
 import functools
 import hashlib
 import json
+import os
 import string
 import time
 from pathlib import Path
@@ -1933,6 +1934,7 @@ class _PromptBundle:
         self.applicationRunId = None
         self.activationToken = None
         self.diskBundle = None
+        self.savedOverrides = {key: {} for key in ("templates", "parts", "phrases")}
         self.composerOverrides = {key: {} for key in ("templates", "parts", "phrases")}
         # Detach all input objects. Rendering never mutates the resulting snapshot.
         self.templates, self.parts, self.phrases = json.loads(json.dumps([templates, parts, phrases], allow_nan=False))
@@ -2173,7 +2175,7 @@ class _PromptBundle:
         return text, evidence
 
 
-def _loadPromptBundle(ctx=None, *, editorEnabled=None) -> _PromptBundle:
+def _loadPromptBundle(ctx=None, *, editorEnabled=None, editorReplacement=None) -> _PromptBundle:
     """Load selected/default-or-local files, then hand and editor overlays.
 
     Standalone helpers deliberately use committed defaults. Runtime discovery
@@ -2189,6 +2191,7 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None) -> _PromptBundle:
     if type(editorEnabled) is not bool:
         raise ValueError("aiBuddy.promptEditorEnabled must be a bool")
     paths = {}
+    resolvedPaths = {}
     fileTextSha256 = {}
     definitions = {"templates": {}, "parts": {}, "phrases": {}}
     masked = {key: [] for key in definitions}
@@ -2215,7 +2218,16 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None) -> _PromptBundle:
 
     def read(role, path):
         paths[role] = str(path)
-        text = path.read_text(encoding="utf-8") if ctx is None else ctx.io.readText(path)
+        if role == "editor" and editorReplacement is not None:
+            text = editorReplacement
+            resolvedPaths[role] = str(path)
+        elif ctx is None:
+            text = path.read_text(encoding="utf-8")
+            resolvedPaths[role] = str(path.resolve())
+        else:
+            observed = ctx.io.readObservedText(path)
+            text = observed["value"]
+            resolvedPaths[role] = observed["observation"]["path"]
         fileTextSha256[role] = _sha256(text)
         return _json5Object(text, str(path))
 
@@ -2252,18 +2264,23 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None) -> _PromptBundle:
                 masked[key] = sorted(set(changes) & set(target[key]))
             target[key].update(changes)
             definitions[key].update(dict.fromkeys(changes, role))
+        return value
 
     overlay("override", choose("promptOverrides", "prompt-overrides.local.json5"))
+    saved = None
     if editorEnabled:
-        overlay("editor", optional("prompt-editor.local.json5"))
+        saved = overlay("editor", base / "prompt-editor.local.json5" if editorReplacement is not None
+                        else optional("prompt-editor.local.json5"))
     bundle = _PromptBundle(template["templates"], parts["parts"], parts["phrases"], "; ".join(paths.values()))
     bundle.configurationSources = {
-        "files": paths, "fileTextSha256": fileTextSha256,
+        "files": paths, "resolvedFiles": resolvedPaths, "fileTextSha256": fileTextSha256,
         "definitionSources": definitions, "editorEnabled": editorEnabled,
         "editorMasks": masked,
         "composerMasks": {key: [] for key in definitions},
         "composerOverrides": {key: [] for key in definitions},
     }
+    if saved is not None:
+        bundle.savedOverrides = {key: copy.deepcopy(saved.get(key, {})) for key in definitions}
     return bundle
 
 
@@ -2384,6 +2401,8 @@ def describePromptComposer(ctx, payload):
         "diskConfiguration": {"configurationSha256": disk.digest, **copy.deepcopy(disk.configurationSources)},
         "diskDefinitions": copy.deepcopy(_promptDefinitions(disk)),
         "appliedOverrides": copy.deepcopy(active.composerOverrides),
+        "savedOverrides": copy.deepcopy(disk.savedOverrides),
+        "editorFile": _editorDiskStatus(ctx, disk),
         "facts": sorted(_PROMPT_FACTS), "dataSources": sorted(_PROMPT_SOURCES - {"rules"}),
         "openWork": _previewWorkList(ctx.memory),
     }
@@ -2492,6 +2511,140 @@ def reloadPromptConfiguration(ctx, payload):
     return _stagePromptCandidate(ctx, candidate)
 
 
+def _editorPath(ctx):
+    return ctx.packRoot / "prompt-editor.local.json5"
+
+
+def _editorDiskStatus(ctx, disk):
+    """Observe the fixed editor file without reading/activating its definitions."""
+    path = _editorPath(ctx)
+    accepted = disk.configurationSources["fileTextSha256"].get("editor")
+    try:
+        observation = ctx.io.observeFile(path, contentHash=True)
+    except Exception as error:
+        return {"path": str(path), "state": "unavailable", "error": str(error),
+                "acceptedSha256": accepted, "observedSha256": None, "matchesAccepted": False}
+    digest = observation.get("contentSha256")
+    state = observation["state"]
+    safePath = Path(observation["path"]) == path
+    return {"path": str(path), "state": state, "acceptedSha256": accepted,
+            "observedSha256": digest, "matchesAccepted": safePath and
+            ((state == "missing" and accepted is None) or (state == "file" and digest == accepted)),
+            "safePath": safePath}
+
+
+def _requireEditorWritable(ctx, disk):
+    if not disk.configurationSources["editorEnabled"]:
+        raise ValueError("Saved editor layer is disabled. Enable it and reload before saving.")
+    path = _editorPath(ctx)
+    status = _editorDiskStatus(ctx, disk)
+    if not status.get("safePath") or status["state"] not in ("file", "missing"):
+        raise ValueError("Fixed editor file is not a regular unaliased file. Refusing to write.")
+    if any(Path(source) == path for role, source in disk.configurationSources["resolvedFiles"].items()
+           if role != "editor"):
+        raise ValueError("Fixed editor file also supplies a base or hand-authored override. Refusing to write.")
+    if not status["matchesAccepted"]:
+        raise ValueError("Prompt editor file changed since the accepted disk snapshot. Reload before saving.")
+    return path
+
+
+def _sameDisk(a, b):
+    return a.digest == b.digest and a.configurationSources == b.configurationSources
+
+
+def _sameLowerFiles(a, b):
+    # Compare file identities, not effective roles: an editor reset naturally
+    # changes which role supplies a definition.
+    return all({k: v for k, v in a.configurationSources[field].items() if k != "editor"}
+               == {k: v for k, v in b.configurationSources[field].items() if k != "editor"}
+               for field in ("files", "resolvedFiles", "fileTextSha256"))
+
+
+def savePromptComposer(ctx, payload):
+    """Stage only fixed editor file I/O, never a Value System marker or activation.
+
+    The platform commits the Job's Value System before staged persistent I/O.
+    Combining that commit with the prompt marker would falsely publish a saved
+    candidate on an I/O failure. Reconciliation is a separate Job.
+    """
+    if ctx.inspection:
+        raise RuntimeError("Prompt Composer Save requires a developer Job.")
+    payload = _requirePayload(payload, "expected", "mode")
+    mode = payload["mode"]
+    if mode not in ("save", "resetDefinition", "resetAll"):
+        raise ValueError("Unknown prompt editor save mode.")
+    required = {"expected", "mode", "group", "name"} if mode == "resetDefinition" else {"expected", "mode"}
+    if set(payload) != required:
+        raise ValueError("Unexpected prompt editor save fields.")
+    active = _promptBundle()
+    _requirePromptIdentity(active, payload["expected"])
+    disk = _diskPromptBundle(active)
+    path = _requireEditorWritable(ctx, disk)
+    observed = _loadPromptBundle(ctx, editorEnabled=True)
+    if not _sameDisk(observed, disk):
+        raise ValueError("Prompt files changed since the accepted disk snapshot. Reload before saving.")
+    saved = copy.deepcopy(observed.savedOverrides)
+    if mode == "save":
+        persisted = copy.deepcopy(active.composerOverrides)
+        if not any(persisted.values()):
+            raise ValueError("No applied composer edits to save.")
+        for group, values in persisted.items():
+            saved[group].update(values)
+    elif mode == "resetAll":
+        if not any(saved.values()):
+            raise ValueError("No saved editor definitions to clear.")
+        saved = {key: {} for key in saved}
+    else:
+        group, name = payload["group"], payload["name"]
+        if type(group) is not str or group not in saved or type(name) is not str or name not in saved[group]:
+            raise ValueError("Select an existing saved editor definition to reset.")
+        del saved[group][name]
+    text = json.dumps({"format": PROMPT_FORMAT, **saved}, ensure_ascii=False, indent=2, sort_keys=True,
+                      allow_nan=False) + "\n"
+    if len(text) > _MAX_PROMPT_CHARS:
+        raise ValueError("Saved editor overlay exceeds prompt configuration limits.")
+    hypothetical = _loadPromptBundle(ctx, editorEnabled=True, editorReplacement=text)
+    if not _sameLowerFiles(hypothetical, disk):
+        raise ValueError("Lower prompt files changed during Save. Reload before saving.")
+    _validatePromptCandidate(hypothetical)  # restart also needs a valid disk-only snapshot
+    remaining = {} if mode == "save" else active.composerOverrides
+    _validatePromptCandidate(_composePromptBundle(hypothetical, remaining))
+    # Last observation prior to staging. Managed I/O has no compare-and-swap
+    # at publication, so external concurrent edits remain an inherent race.
+    if not _sameDisk(_loadPromptBundle(ctx, editorEnabled=True), disk):
+        raise ValueError("Prompt files changed during Save. Reload before saving.")
+    _requireEditorWritable(ctx, disk)
+    ctx.io.writeTextAtomic(path, text)
+    # ManagedIoTransaction writes UTF-8 text with native newline translation.
+    return {"editorSha256": _sha256(text.replace("\n", os.linesep)), "mode": mode}
+
+
+def reconcilePromptComposerSave(ctx, payload):
+    """Activate the exact successfully saved file after separately verifying it."""
+    if ctx.inspection:
+        raise RuntimeError("Prompt Composer reconciliation requires a developer Job.")
+    payload = _requirePayload(payload, "expected", "editorSha256", "mode")
+    if set(payload) != {"expected", "editorSha256", "mode"} or payload["mode"] not in ("save", "resetDefinition", "resetAll"):
+        raise ValueError("Unexpected prompt editor reconciliation fields.")
+    active = _promptBundle()
+    _requirePromptIdentity(active, payload["expected"])
+    disk = _diskPromptBundle(active)
+    if not disk.configurationSources["editorEnabled"]:
+        raise ValueError("Saved editor layer is disabled. Reload explicitly.")
+    observed = _loadPromptBundle(ctx, editorEnabled=True)
+    if (not _sameLowerFiles(observed, disk) or
+            observed.configurationSources["fileTextSha256"].get("editor") != payload["editorSha256"]):
+        raise ValueError("Prompt files changed after Save. Reload explicitly; saved file may differ.")
+    _requireEditorWritable(ctx, observed)
+    remaining = copy.deepcopy(active.composerOverrides)
+    if payload["mode"] == "save":
+        if any(observed.savedOverrides[group].get(name) != value
+               for group, values in remaining.items() for name, value in values.items()):
+            raise ValueError("Saved editor definitions no longer match the applied edits. Reload explicitly.")
+        remaining = {}
+    return _stagePromptCandidate(ctx, _composePromptBundle(observed, remaining))
+
+
 def applyPromptComposer(ctx, payload):
     """Apply a browser draft without writing any files; stale active/file identities refuse."""
     if ctx.inspection:
@@ -2499,7 +2652,7 @@ def applyPromptComposer(ctx, payload):
     active, payload = _composerRequest(ctx, payload)
     disk = _diskPromptBundle(active)
     observed = _loadPromptBundle(ctx, editorEnabled=disk.configurationSources["editorEnabled"])
-    if observed.digest != disk.digest or observed.configurationSources != disk.configurationSources:
+    if not _sameDisk(observed, disk):
         raise ValueError("Prompt files changed since the accepted disk snapshot. Reload disk before Apply.")
     candidate = _composePromptBundle(observed, payload["overrides"])
     return _stagePromptCandidate(ctx, candidate)
@@ -5974,6 +6127,8 @@ CAPABILITIES = {
     "aiBuddy.debug.prompt.composer.parse@1": parsePromptDefinition,
     "aiBuddy.debug.prompt.composer.preview@1": previewPromptComposer,
     "aiBuddy.debug.prompt.composer.apply@1": applyPromptComposer,
+    "aiBuddy.debug.prompt.composer.save@1": savePromptComposer,
+    "aiBuddy.debug.prompt.composer.reconcileSave@1": reconcilePromptComposerSave,
     "aiBuddy.debug.output.replace@1": replaceOutput,
     "aiBuddy.debug.record.describe@1": describeRecord,
     "aiBuddy.debug.status@1": describeStatus,

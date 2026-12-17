@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/conftest.py ; version: 9
+# file: tests/first_party/applications/aiBuddy/conftest.py ; version: 10
 """Shared AI Buddy test harness: RuntimeHost with a ManualClock, AI Buddy and a scripted stub provider.
 
 AI Buddy runs executor-driven: the platform executor runs its step and the
@@ -147,7 +147,8 @@ class Harness:
 
     def __init__(self, tmp_path: Path, responses, *, applicationId: str | None = None,
                  memory: dict | None = None, settings: dict | None = None,
-                 interruptPolicy: str = "finish", frontend: bool = False, llama: dict | None = None) -> None:
+                 interruptPolicy: str = "finish", frontend: bool = False, llama: dict | None = None,
+                 promptPackRoot: Path | None = None) -> None:
         """llama: a managed llama.cpp catalog; the platform-managed server replaces the stub provider
         (process and HTTP must then be faked by the test, see test_checkpointH.py)."""
         stubRoot = tmp_path / "stub"
@@ -163,7 +164,7 @@ class Harness:
         self.managed = None if llama is None else managedModule.ManagedLlama(llama)
         self.manualClock = ManualClock(datetime(2026, 11, 24, 21, 0, 0, tzinfo=timezone(timedelta(hours=1))))
         self.host = RuntimeHost(applicationStore=self.store, clock=self.manualClock,
-                                packResolver=PackResolver(roots=(stubRoot, APP_ROOT / "pack", *FRONTEND_ROOTS, DRIVER_ROOT)),
+                                packResolver=PackResolver(roots=(stubRoot, promptPackRoot or APP_ROOT / "pack", *FRONTEND_ROOTS, DRIVER_ROOT)),
                                 **({} if self.managed is None else {"providerComposers": (self.managed.composer,)}))
         self.host.start()
         self.closed = False

@@ -1,4 +1,4 @@
-// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 6
+// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 7
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sameDefinition, rebaseDraft, promptComposer} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/promptComposer.mjs';
@@ -254,9 +254,11 @@ test('preview controls request read-only current or specific work and expose fro
 const composerFixture = (patch = {}, definitions = {}) => ({
   identity: {configurationSha256: 'digest0123456789', revision: 1, applicationRunId: 'run', activationToken: 'token'},
   diskDefinitions: {templates: {active: ['old text', {ref: 'p'}]}, parts: {p: 'original', q: 'q'}, phrases: {}, ...definitions},
-  diskConfiguration: {definitionSources: {templates: {active: 'template'}, parts: {p: 'parts', q: 'parts'}, phrases: {}}, files: {}},
+  diskConfiguration: {editorEnabled: true, definitionSources: {templates: {active: 'template'}, parts: {p: 'parts', q: 'parts'}, phrases: {}}, files: {}},
   activeConfiguration: {composerMasks: {templates: [], parts: [], phrases: []}},
   appliedOverrides: {templates: {}, parts: {}, phrases: {}, ...patch},
+  savedOverrides: {templates: {}, parts: {}, phrases: {}},
+  editorFile: {path: "prompt-editor.local.json5", state: "missing", matchesAccepted: true, safePath: true},
   facts: ['hasSteps'], dataSources: ['situation'], openWork: [],
 });
 
@@ -276,8 +278,8 @@ test('composer rebase keeps unrelated active edits and discloses conflicting rep
   assert.equal(Object.getPrototypeOf(unusual.merged.parts), Object.prototype);
 });
 
-test('composer typing then reordering preserves edited text and previews only the local patch', async () => {
-  const saved = Object.fromEntries(['document', 'Node'].map(key => [key, globalThis[key]]));
+test('composer typing/reordering, applying and retrying reconciliation without rewriting', async () => {
+  const saved = Object.fromEntries(['document', 'Node', 'confirm'].map(key => [key, globalThis[key]]));
   class Element {
     constructor(tag) {
       this.tag = tag; this.children = []; this.listeners = new Map(); this.attributes = {};
@@ -293,14 +295,29 @@ test('composer typing then reordering preserves edited text and previews only th
         this.children.flatMap(child => child instanceof Element ? child.all(predicate) : []));
     }
   }
-  Object.assign(globalThis, {Node: Element, document: {createElement: tag => new Element(tag), createTextNode: text => text}});
+  Object.assign(globalThis, {Node: Element, confirm: () => true, document: {createElement: tag => new Element(tag), createTextNode: text => text}});
   try {
     const calls = [];
     const fixture = composerFixture();
+    let reconcileAttempts = 0;
     const session = {invoke: async (target, args) => {
       calls.push([target, structuredClone(args)]);
-      if (args.capability.endsWith('describe@1')) return fixture;
+      if (args.capability.endsWith('describe@1')) return structuredClone(fixture);
       if (args.capability.endsWith('preview@1')) return {available: false, reason: 'No existing work', openWork: []};
+      if (args.capability.endsWith('apply@1')) {
+        fixture.appliedOverrides = structuredClone(args.payload.overrides);
+        fixture.identity = {...fixture.identity, revision: 2, activationToken: 'applied'};
+        return fixture.identity;
+      }
+      if (args.capability.endsWith('save@1')) return {editorSha256: 'written', mode: 'save'};
+      if (args.capability.endsWith('reconcileSave@1')) {
+        reconcileAttempts++;
+        if (reconcileAttempts === 1) throw Error('reconciliation unavailable');
+        fixture.savedOverrides = fixture.appliedOverrides;
+        fixture.appliedOverrides = {templates: {}, parts: {}, phrases: {}};
+        fixture.identity = {...fixture.identity, activationToken: 'saved'};
+        return fixture.identity;
+      }
       throw Error('Unexpected capability');
     }};
     const panel = promptComposer(session);
@@ -315,5 +332,16 @@ test('composer typing then reordering preserves edited text and previews only th
     assert.deepEqual(calls[1], ['aiBuddy.read', {capability: 'aiBuddy.debug.prompt.composer.preview@1',
       payload: {expected: fixture.identity, overrides: {templates: {active: [{ref: 'p'}, 'edited before moving']}, parts: {}, phrases: {}}}}]);
     assert.deepEqual(fixture.diskDefinitions.templates.active, ['old text', {ref: 'p'}]);
+    assert.equal(byId('composer-save').disabled, true, 'unsaved draft cannot be saved directly');
+    await click(byId('composer-apply'));
+    assert.equal(byId('composer-save').disabled, false);
+    await click(byId('composer-save'));
+    assert.match(byId('composer-note').textContent, /write completed, but active reconciliation failed/i);
+    assert.ok(byId('composer-reconcile-save'));
+    await click(byId('composer-reconcile-save'));
+    assert.equal(calls.filter(([, args]) => args.capability.endsWith('.save@1')).length, 1);
+    assert.equal(reconcileAttempts, 2);
+    assert.match(byId('composer-note').textContent, /Saved editor file and active configuration reconciled/);
+    assert.equal(byId('composer-reconcile-save'), undefined);
   } finally { Object.assign(globalThis, saved); }
 });

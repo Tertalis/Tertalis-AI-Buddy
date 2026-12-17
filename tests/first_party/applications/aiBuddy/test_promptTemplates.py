@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -133,7 +134,8 @@ def test_configuration_paths_are_pack_relative_and_unknown_values_fail_before_st
     path = tmp_path / "new-template.json5"
     path.write_text(json.dumps({"format": engine.PROMPT_FORMAT, "templates": []}), encoding="utf-8")
     ctx = SimpleNamespace(packRoot=base, config={"aiBuddy": {"promptTemplate": str(path)}},
-                          io=SimpleNamespace(readText=lambda selected: Path(selected).read_text(encoding="utf-8"),
+                          io=SimpleNamespace(readObservedText=lambda selected: {"value": Path(selected).read_bytes().decode("utf-8"),
+                                                                             "observation": {"path": str(Path(selected).resolve())}},
                                            observeFile=lambda selected: {"state": "file" if Path(selected).is_file() else "missing"}))
     with pytest.raises(ValueError, match="must be objects"):
         engine._loadPromptBundle(ctx)
@@ -273,7 +275,8 @@ def test_runtime_prompt_layers_and_source_precedence(engine, tmp_path):
     (tmp_path / "prompt-editor.local.json5").write_text(
         json.dumps({"format": engine.PROMPT_FORMAT, "parts": {"introduction": "Editor overlay"}}), encoding="utf-8")
     ctx = SimpleNamespace(packRoot=tmp_path, config={"aiBuddy": {}},
-                          io=SimpleNamespace(readText=lambda path: path.read_text(encoding="utf-8"),
+                          io=SimpleNamespace(readObservedText=lambda path: {"value": path.read_bytes().decode("utf-8"),
+                                                                         "observation": {"path": str(path.resolve())}},
                                              observeFile=lambda path: {"state": "file" if path.is_file() else "missing"}))
     enabled = engine._loadPromptBundle(ctx)
     assert enabled.parts["introduction"] == "Editor overlay"
@@ -684,3 +687,143 @@ def test_composer_apply_outer_job_cancel_is_not_activated(makeHarness, tmp_path)
     h.driver.link.detach(cancelReturned)
     accepted = h.developer("aiBuddy.debug.prompt.composer.apply@1", request)
     assert accepted["revision"] == initial["identity"]["revision"] + 1
+
+
+def _isolated_prompt_pack(engine, tmp_path):
+    root = tmp_path / "buddy-pack"
+    shutil.copytree(Path(engine.__file__).parent, root, ignore=shutil.ignore_patterns("*.local.*", "__pycache__"))
+    return root
+
+
+def _save_editor(h, identity, mode="save", **fields):
+    result = h.developer("aiBuddy.debug.prompt.composer.save@1",
+                         {"expected": identity, "mode": mode, **fields})
+    return {"expected": identity, **result}
+
+
+def test_editor_save_reconcile_restart_and_clear_saved_definitions(makeHarness, engine, tmp_path):
+    root = _isolated_prompt_pack(engine, tmp_path)
+    settings = override(tmp_path, parts={"introduction": "Hand intro"})
+    path = root / "prompt-editor.local.json5"
+    hand = Path(settings["promptOverrides"])
+    handBytes = hand.read_bytes()
+    h = makeHarness([], settings=settings, promptPackRoot=root)
+    h.settle()
+    initial = _composer_snapshot(h)
+    h.developer("aiBuddy.debug.prompt.composer.apply@1",
+                _composer_payload(initial, parts={"introduction": "Saved intro", "action.say": []}))
+    applied = _composer_snapshot(h)
+    marker = h.state.load("aibuddy/host/prompt-committed")
+    reconciliation = _save_editor(h, applied["identity"])
+    assert path.is_file() and hand.read_bytes() == handBytes
+    assert h.state.load("aibuddy/host/prompt-committed") == marker
+    afterWrite = _composer_snapshot(h)
+    assert afterWrite["identity"] == applied["identity"]
+    assert not afterWrite["editorFile"]["matchesAccepted"]
+    accepted = h.developer("aiBuddy.debug.prompt.composer.reconcileSave@1", reconciliation)
+    persisted = _composer_snapshot(h)
+    assert persisted["editorFile"]["matchesAccepted"]
+    assert persisted["savedOverrides"]["parts"] == {"introduction": "Saved intro", "action.say": []}
+    assert not any(persisted["appliedOverrides"].values())
+    assert accepted["revision"] == applied["identity"]["revision"]
+    assert accepted["definitionSources"]["parts"]["introduction"] == "editor"
+    appId = h.runtime.applicationRun.application.applicationId
+    h.driver.requestSave()
+    h.settle()
+    h.close()
+    h2 = makeHarness([], applicationId=appId, settings=settings, promptPackRoot=root)
+    h2.settle()
+    restored = _composer_snapshot(h2)
+    assert restored["identity"]["revision"] == accepted["revision"]
+    assert restored["savedOverrides"] == persisted["savedOverrides"]
+    cleared = _save_editor(h2, restored["identity"], "resetDefinition", group="parts", name="introduction")
+    result = h2.developer("aiBuddy.debug.prompt.composer.reconcileSave@1", cleared)
+    assert result["revision"] == accepted["revision"] + 1
+    assert result["definitionSources"]["parts"]["introduction"] == "override"
+    remaining = _composer_snapshot(h2)
+    clearing = _save_editor(h2, remaining["identity"], "resetAll")
+    h2.developer("aiBuddy.debug.prompt.composer.reconcileSave@1", clearing)
+    assert not any(_composer_snapshot(h2)["savedOverrides"].values())
+    assert json.loads(path.read_text(encoding="utf-8"))["parts"] == {}
+    assert hand.read_bytes() == handBytes
+
+
+def test_editor_save_conflicts_disabled_and_hand_authored_alias(makeHarness, engine, tmp_path):
+    root = _isolated_prompt_pack(engine, tmp_path)
+    h = makeHarness([], promptPackRoot=root)
+    h.settle()
+    initial = _composer_snapshot(h)
+    h.developer("aiBuddy.debug.prompt.composer.apply@1", _composer_payload(initial, parts={"introduction": "Edit"}))
+    active = _composer_snapshot(h)
+    with pytest.raises(Exception, match="Active prompt configuration changed"):
+        _save_editor(h, initial["identity"])
+    path = root / "prompt-editor.local.json5"
+    path.write_text('{"format":"aibuddy.prompt-template@2","parts":{"introduction":"External"}}', encoding="utf-8")
+    external = path.read_bytes()
+    with pytest.raises(Exception, match="changed"):
+        _save_editor(h, active["identity"])
+    assert path.read_bytes() == external
+    h.developer("aiBuddy.debug.prompt.reload@1", {"editorEnabled": False})
+    disabled = _composer_snapshot(h)
+    with pytest.raises(Exception, match="disabled"):
+        _save_editor(h, disabled["identity"])
+    assert path.read_bytes() == external
+    h.developer("aiBuddy.debug.prompt.reload@1", {"editorEnabled": True})
+    enabled = _composer_snapshot(h)
+    reconciliation = _save_editor(h, enabled["identity"])
+    path.write_bytes(external)  # another editor changed it before reconciliation
+    with pytest.raises(Exception, match="changed after Save"):
+        h.developer("aiBuddy.debug.prompt.composer.reconcileSave@1", reconciliation)
+    assert _composer_snapshot(h)["identity"] == enabled["identity"]
+    assert path.read_bytes() == external
+    h.close()
+    alias = makeHarness([], promptPackRoot=root, settings={"promptOverrides": str(path)})
+    alias.settle()
+    before = _composer_snapshot(alias)
+    alias.developer("aiBuddy.debug.prompt.composer.apply@1", _composer_payload(before, parts={"introduction": "Edit"}))
+    with pytest.raises(Exception, match="hand-authored"):
+        _save_editor(alias, _composer_snapshot(alias)["identity"])
+    assert path.read_bytes() == external
+
+
+def test_editor_save_cancellation_and_write_failure_do_not_publish_prompt(makeHarness, engine, tmp_path, monkeypatch):
+    from backend.io.managedIo import ManagedIoTransaction, IoWriteError
+
+    root = _isolated_prompt_pack(engine, tmp_path)
+    path = root / "prompt-editor.local.json5"
+    h = makeHarness([], promptPackRoot=root)
+    h.settle()
+    initial = _composer_snapshot(h)
+    h.developer("aiBuddy.debug.prompt.composer.apply@1", _composer_payload(initial, parts={"introduction": "Edit"}))
+    active = _composer_snapshot(h)
+    marker = h.state.load("aibuddy/host/prompt-committed")
+    cancelled = []
+    after = h.driver.link.sequence
+
+    def cancelReturned(batch):
+        if (batch["sequence"] > after and not cancelled
+                and batch.get("capabilityId") == "aiBuddy.debug.prompt.composer.save@1"
+                and batch.get("outcome") == "returned"):
+            cancelled.append(batch["jobId"])
+            h.runtime.executor.cancel(batch["jobId"])
+
+    h.driver.link.attach(cancelReturned)
+    with pytest.raises(Exception):
+        _save_editor(h, active["identity"])
+    h.driver.link.detach(cancelReturned)
+    assert cancelled and not path.exists()
+    assert h.state.load("aibuddy/host/prompt-committed") == marker
+    assert _composer_snapshot(h)["identity"] == active["identity"]
+    commit = ManagedIoTransaction.commit
+
+    def failEditor(self):
+        if path in self._writes:
+            raise IoWriteError("test editor write failure")
+        return commit(self)
+
+    monkeypatch.setattr(ManagedIoTransaction, "commit", failEditor)
+    with pytest.raises(Exception, match="test editor write failure"):
+        _save_editor(h, active["identity"])
+    assert not path.exists()
+    assert h.state.load("aibuddy/host/prompt-committed") == marker
+    assert h.driver.link.pendingPrompt is None

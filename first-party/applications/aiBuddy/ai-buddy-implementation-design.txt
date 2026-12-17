@@ -1,5 +1,5 @@
 AI BUDDY - IMPLEMENTATION DESIGN
-Version 1.7 | 2026-12-17
+Version 1.8 | 2026-12-17
 
 PROACTIVE CONVERSATION ADDENDUM - 2026-12-03
 Typing follow-up: aiBuddy.composition maps to a serialized input.composition Job.
@@ -246,8 +246,18 @@ gaps, workflow state and defects are tracked in the coordination records.
        applied replacements; explicit reset discards them, and unsaved
        applied definitions disappear on restart. The saved editor file
        remains independent. Dirty drafts require explicit rebase/discard
-       after an active change. No prompt-file write or watcher in this
-       increment, and existing inference permissions remain frozen.
+       after an active change. Existing inference permissions remain frozen.
+05.14. Save applied edits and Clear saved definition(s) use only the fixed
+       ignored editor file through the pinned managed I/O transaction.
+       Compare active identity and observed exact source bytes/paths, validate
+       disk-only and effective candidates, and stage file I/O without an
+       active marker. The pinned Job accepts Value System before I/O, so a
+       separate verified reconciliation Job stages the active marker only
+       after a confirmed write. Failed/unknown writes never imply activation;
+       completed writes survive failed reconciliation, with explicit retry
+       or reload. No cross-resource atomicity, filesystem CAS or watcher.
+       Clear writes a valid overlay retaining unrelated saved definitions;
+       applied replacements remain until explicitly cleared or persisted.
 
 
 06. MEMORY

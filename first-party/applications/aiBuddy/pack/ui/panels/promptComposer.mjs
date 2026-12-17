@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/panels/promptComposer.mjs ; version: 1
+// file: first-party/applications/aiBuddy/pack/ui/panels/promptComposer.mjs ; version: 2
 import {h, replace} from '../dom.mjs';
 import {pretty} from '../model.mjs';
 import {act} from './common.mjs';
@@ -64,6 +64,7 @@ export function promptComposer(session) {
   let snapshot = null, draft = null, group = 'templates', name = 'active';
   let busy = false, stale = false, rawDirty = false, rawText = '', rawInput = null, visual = null;
   let workId = '', workList = [], sourceInfo = null, resetButton = null;
+  let pendingSave = null, savedStatus = null, saveButton = null, resetSavedButton = null, resetAllSavedButton = null;
   const note = h('p', {class: 'note', id: 'composer-note'});
   const summary = h('p', {class: 'note', id: 'composer-summary'});
   const body = h('div');
@@ -93,7 +94,7 @@ export function promptComposer(session) {
     rawDirty = false; rawText = format(current());
   };
   const adopt = fresh => {
-    snapshot = fresh; draft = copy(fresh.appliedOverrides); stale = false;
+    snapshot = fresh; draft = copy(fresh.appliedOverrides); stale = false; pendingSave = null;
     workList = fresh.openWork; if (!workList.some(work => work.id === workId)) workId = '';
     refreshSelection(); clearPreview();
   };
@@ -125,7 +126,22 @@ export function promptComposer(session) {
         : has(snapshot.appliedOverrides[group], name) ? 'Active unsaved composer replacement' : 'Accepted disk definition';
       sourceInfo.textContent = layer + ' | Underlying: ' + (role ? role + (path ? ' - ' + path : '') : 'none');
     }
-    if (resetButton) resetButton.disabled = busy || !has(draft[group], name);
+    if (resetButton) resetButton.disabled = busy || !!pendingSave || !has(draft[group], name);
+    if (savedStatus) {
+      const file = snapshot.editorFile;
+      const enabled = snapshot.diskConfiguration.editorEnabled;
+      savedStatus.textContent = 'Saved editor layer: ' + (enabled ? count(snapshot.savedOverrides) + ' accepted definitions' : 'disabled')
+        + ' | ' + file.path + ' | ' + file.state
+        + (enabled ? (file.matchesAccepted ? ' (matches accepted disk snapshot)' : ' (differs from accepted disk; reload first)') : '')
+        + (file.acceptedSha256 ? ' | Accepted SHA-256 ' + file.acceptedSha256.slice(0, 12) : '')
+        + (file.observedSha256 ? ' | Observed SHA-256 ' + file.observedSha256.slice(0, 12) : '')
+        + (file.safePath === false ? ' | Aliased path: writes refused.' : '')
+        + (pendingSave ? ' | Write completed; reconciliation pending.' : '');
+      const blocked = busy || stale || dirty() || pendingSave || !enabled || !file.matchesAccepted || !file.safePath;
+      saveButton.disabled = !!blocked || count(snapshot.appliedOverrides) === 0;
+      resetSavedButton.disabled = !!blocked || !has(snapshot.savedOverrides[group], name);
+      resetAllSavedButton.disabled = !!blocked || count(snapshot.savedOverrides) === 0;
+    }
   }
   function setDefinition(value, redraw = true) {
     if (sameDefinition(value, own(snapshot.diskDefinitions[group], name))) delete draft[group][name];
@@ -139,7 +155,7 @@ export function promptComposer(session) {
     return path.reduce((value, key) => value?.[key], current());
   }
   function setNode(path, value, redraw = true) {
-    if (rawDirty || busy) return;
+    if (rawDirty || busy || pendingSave) return;
     if (!path.length) { setDefinition(value, redraw); return; }
     const rootValue = copy(current());
     let owner = rootValue;
@@ -268,6 +284,55 @@ export function promptComposer(session) {
       ? 'Applied for this run only. Existing prepared/generated inferences are unchanged.'
       : 'Apply accepted, but active changed again before inspection. Latest active loaded.');
   }
+  async function reconcileSave() {
+    if (!pendingSave) return;
+    const pending = pendingSave;
+    let active;
+    try {
+      active = await act(session, note, 'aiBuddy.intervene', {
+        capability: CAPABILITY + 'reconcileSave@1', payload: pending,
+      });
+    } catch (error) {
+      stale = true;
+      setNote('Editor write completed, but active reconciliation failed: ' + (error.message || error.code)
+        + '. Retry reconciliation without rewriting, or reload disk explicitly.', true);
+      return;
+    }
+    try {
+      const fresh = await describe();
+      adopt(fresh);
+      setNote(sameDefinition(activeIdentity(active), fresh.identity)
+        ? 'Saved editor file and active configuration reconciled. Existing inference records are unchanged.'
+        : 'Save and reconciliation completed; active subsequently changed. Latest active loaded.');
+    } catch (error) {
+      stale = true; pendingSave = null;
+      setNote('Editor write and reconciliation completed, but active inspection failed. Load active before continuing.', true);
+    }
+  }
+  async function save(mode) {
+    if (stale || dirty() || pendingSave) return;
+    const prompt = mode === 'save' ? 'Save all applied composer replacements to the fixed editor file?'
+      : mode === 'resetAll' ? 'Clear all saved editor definitions? Applied unsaved edits remain.'
+        : 'Clear this saved editor definition? Any applied unsaved replacement remains.';
+    if (!globalThis.confirm(prompt)) return;
+    const expected = snapshot.identity;
+    let result;
+    try {
+      result = await act(session, note, 'aiBuddy.intervene', {
+        capability: CAPABILITY + 'save@1', payload: {expected, mode,
+          ...(mode === 'resetDefinition' ? {group, name} : {})},
+      });
+    } catch (error) {
+      stale = true; clearPreview();
+      setNote('Save not confirmed: ' + (error.message || error.code)
+        + '. No active reconciliation performed. Inspect editor file and reload; restart if the runtime reports unsafe authority.', true);
+      return;
+    }
+    pendingSave = {expected, editorSha256: result.editorSha256, mode: result.mode};
+    stale = true; clearPreview();
+    await reconcileSave();
+  }
+
   async function preview() {
     if (!requireParsed() || stale) return;
     const payload = {expected: snapshot.identity, overrides: draft, ...(workId ? {workId} : {})};
@@ -283,13 +348,14 @@ export function promptComposer(session) {
   }
 
   function draw() {
-    rawInput = visual = sourceInfo = resetButton = null;
+    rawInput = visual = sourceInfo = resetButton = savedStatus = saveButton = resetSavedButton = resetAllSavedButton = null;
     const controls = h('div', {class: 'row'},
       button(snapshot ? 'Discard draft / load active' : 'Load active', () => run(async () => {
         if (dirty() && !globalThis.confirm('Discard all local draft edits and load the current active configuration?')) return;
+        if (pendingSave && !globalThis.confirm('Forget pending reconciliation? The saved file is not reverted.')) return;
         adopt(await describe()); setNote('Loaded active configuration. No files written.');
       }), {disabled: busy, id: 'composer-load'}),
-      snapshot ? button('Rebase draft', () => run(rebase), {disabled: busy, id: 'composer-rebase'}) : null,
+      snapshot ? button('Rebase draft', () => run(rebase), {disabled: busy || !!pendingSave, id: 'composer-rebase'}) : null,
       snapshot ? button('Reload disk (keep applied)', () => run(() => reload()), {disabled: busy, id: 'composer-reload'}) : null,
       snapshot ? button('Reset applied edits / reload', () => run(() => reload(true)), {disabled: busy, id: 'composer-reset-active'}) : null);
     if (!snapshot) { replace(body, controls); updateSummary(); return; }
@@ -298,12 +364,12 @@ export function promptComposer(session) {
     sourceInfo = h('p', {class: 'note'});
     const nameInput = h('input', {placeholder: 'new part identifier', 'aria-label': 'New part name'});
     const definition = current();
-    visual = h('fieldset', {disabled: busy || rawDirty},
+    visual = h('fieldset', {disabled: busy || rawDirty || !!pendingSave},
       ...(group === 'templates' && !Array.isArray(definition)
         ? [button('Convert to ordered list', () => setDefinition([copy(current())]))] : []),
       nodeEditor(definition, []));
     rawInput = h('textarea', {class: 'code composer-json', rows: 10, value: rawText,
-      spellcheck: false, id: 'composer-json5', disabled: busy, oninput: event => {
+      spellcheck: false, id: 'composer-json5', disabled: busy || !!pendingSave, oninput: event => {
         rawText = event.target.value; rawDirty = true; visual.disabled = true; clearPreview(); updateSummary();
       }});
     const workSelect = h('select', {id: 'composer-work', 'aria-label': 'Draft preview work', disabled: busy,
@@ -312,8 +378,12 @@ export function promptComposer(session) {
       ...workList.map(work => h('option', {value: work.id, selected: work.id === workId},
         work.id + ' - ' + work.kind + (work.purpose ? ': ' + work.purpose.slice(0, 80) : ''))));
 
-    resetButton = button('Reset this definition to disk', resetDefinition,
+    resetButton = button('Reset draft definition to accepted disk', resetDefinition,
       {disabled: busy || !has(draft[group], name)});
+    savedStatus = h('p', {class: 'note', id: 'composer-saved-status'});
+    saveButton = button('Save applied edits', () => run(() => save('save')), {id: 'composer-save'});
+    resetSavedButton = button('Clear this saved definition', () => run(() => save('resetDefinition')), {id: 'composer-reset-saved'});
+    resetAllSavedButton = button('Clear all saved definitions', () => run(() => save('resetAll')), {id: 'composer-reset-all-saved'});
     replace(body, controls,
       activeMasks.length ? h('details', {}, h('summary', {}, 'Applied overrides mask disk definitions (' + activeMasks.length + ')'),
         h('pre', {}, activeMasks.join('\n'))) : null,
@@ -327,9 +397,9 @@ export function promptComposer(session) {
         const id = nameInput.value.trim();
         if (!id || id.length > 256 || names('parts').includes(id)) { setNote('Provide a new unique part identifier (max 256 characters).', true); return; }
         name = id; put(draft.parts, id, []); refreshSelection(); clearPreview(); draw();
-      }, {disabled: busy})) : null,
+      }, {disabled: busy || !!pendingSave})) : null,
       sourceInfo,
-      h('div', {class: 'row'}, resetButton),
+      h('div', {class: 'row'}, resetButton, resetSavedButton),
       h('details', {}, h('summary', {}, 'Underlying disk definition'),
         h('pre', {}, format(own(snapshot.diskDefinitions[group], name)))) ,
       visual,
@@ -337,20 +407,24 @@ export function promptComposer(session) {
         h('div', {class: 'row'}, button('Use JSON5 in draft', () => run(async () => {
           const parsed = await act(session, note, 'aiBuddy.read', {capability: CAPABILITY + 'parse@1', payload: {text: rawText}});
           setDefinition(parsed.value, false); setNote('Parsed into local draft. Preview or Apply validates the complete configuration.');
-        }), {disabled: busy}), button('Discard JSON5 text', () => {
+        }), {disabled: busy || !!pendingSave}), button('Discard JSON5 text', () => {
           rawDirty = false; rawText = format(current()); draw();
-        }, {disabled: busy}))),
+        }, {disabled: busy || !!pendingSave}))),
       h('div', {class: 'row'}, workSelect,
         button('Refresh work list', () => run(async () => {
           const fresh = await describe(); workList = fresh.openWork;
           if (!workList.some(work => work.id === workId)) workId = '';
           if (!sameDefinition(fresh.identity, snapshot.identity)) { stale = true; clearPreview(); setNote('Active changed. Rebase or discard your draft.', true); }
-          else setNote('Work list refreshed.');
+          else { snapshot.editorFile = fresh.editorFile; setNote('Work list and editor file status refreshed.'); }
         }), {disabled: busy})),
       h('div', {class: 'row'},
         button('Preview draft', () => run(preview), {disabled: busy || stale, id: 'composer-preview'}),
         button('Apply for this run', () => run(apply), {disabled: busy || stale, class: 'primary', id: 'composer-apply'}),
-        h('button', {disabled: true, title: 'Saving the editor overlay is not implemented yet'}, 'Save (not available)')));
+        saveButton, resetAllSavedButton),
+      savedStatus,
+      h('p', {class: 'note'}, 'Save/clear saved definitions require no local draft changes. Apply or discard your draft first.'),
+      pendingSave ? button('Retry saved-file reconciliation (no write)', () => run(reconcileSave),
+        {disabled: busy, id: 'composer-reconcile-save'}) : null);
     // Section navigation must also be frozen during asynchronous operations.
     if (busy) for (const control of body.querySelectorAll('input, textarea, select, button')) control.disabled = true;
     updateSummary();
