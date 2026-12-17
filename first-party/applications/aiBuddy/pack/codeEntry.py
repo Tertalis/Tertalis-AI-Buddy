@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 18
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 19
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H, rule-based Minesweeper).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -255,6 +255,9 @@ def _allocate(transaction, kind: str) -> tuple[str, str]:
 _INVOCATION: ContextVar = ContextVar("aiBuddyInvocation", default=None)
 _JOURNAL: ContextVar = ContextVar("aiBuddyJournal", default=None)
 _ACTIVE: ContextVar = ContextVar("aiBuddyActiveInvocation", default=None)
+# A draft render uses its own snapshot for both helper wording and the
+# renderer, without mutating HostLink or publishing a configuration.
+_PROMPT_RENDER_OVERRIDE: ContextVar = ContextVar("aiBuddyPromptRenderOverride", default=None)
 
 
 def _now(payload) -> str:
@@ -1928,6 +1931,9 @@ class _PromptBundle:
         self.source = source
         self.revision = None
         self.applicationRunId = None
+        self.activationToken = None
+        self.diskBundle = None
+        self.composerOverrides = {key: {} for key in ("templates", "parts", "phrases")}
         # Detach all input objects. Rendering never mutates the resulting snapshot.
         self.templates, self.parts, self.phrases = json.loads(json.dumps([templates, parts, phrases], allow_nan=False))
         self.digest = _sha256(
@@ -2255,6 +2261,8 @@ def _loadPromptBundle(ctx=None, *, editorEnabled=None) -> _PromptBundle:
         "files": paths, "fileTextSha256": fileTextSha256,
         "definitionSources": definitions, "editorEnabled": editorEnabled,
         "editorMasks": masked,
+        "composerMasks": {key: [] for key in definitions},
+        "composerOverrides": {key: [] for key in definitions},
     }
     return bundle
 
@@ -2321,9 +2329,96 @@ def _validatePromptCandidate(bundle):
             raise ValueError(f"Prompt candidate failed the {name} render probe: {error}") from error
 
 
-def _describePromptBundle(bundle):
+def _promptIdentity(bundle):
     return {"configurationSha256": bundle.digest, "revision": bundle.revision,
-            "applicationRunId": bundle.applicationRunId, **copy.deepcopy(bundle.configurationSources)}
+            "applicationRunId": bundle.applicationRunId, "activationToken": bundle.activationToken}
+
+
+def _describePromptBundle(bundle):
+    return {**_promptIdentity(bundle), **copy.deepcopy(bundle.configurationSources)}
+
+
+def _diskPromptBundle(bundle):
+    return bundle.diskBundle if bundle.diskBundle is not None else bundle
+
+
+def _promptDefinitions(bundle):
+    return {"templates": bundle.templates, "parts": bundle.parts, "phrases": bundle.phrases}
+
+
+def _composePromptBundle(disk, overrides):
+    """Build the effective configuration from accepted disk definitions and a run-local patch."""
+    groups = ("templates", "parts", "phrases")
+    if not isinstance(overrides, dict) or set(overrides) - set(groups):
+        raise ValueError("Composer overrides must contain only templates, parts and phrases.")
+    if any(not isinstance(value, dict) for value in overrides.values()):
+        raise ValueError("Composer override groups must be objects of named definitions.")
+    if not any(overrides.values()):
+        return disk
+    patch = {key: copy.deepcopy(overrides.get(key, {})) for key in groups}
+    # Browser submissions are also limited by the existing transport. Keep a
+    # bound for other developer callers and cumulative unsaved definitions.
+    if len(json.dumps(patch, ensure_ascii=False, allow_nan=False)) > _MAX_PROMPT_CHARS:
+        raise ValueError("Composer override exceeds prompt configuration limits.")
+    definitions = copy.deepcopy(_promptDefinitions(disk))
+    metadata = copy.deepcopy(disk.configurationSources)
+    for group in groups:
+        changes = patch[group]
+        metadata["composerMasks"][group] = sorted(set(changes) & set(definitions[group]))
+        metadata["composerOverrides"][group] = sorted(changes)
+        definitions[group].update(changes)
+        metadata["definitionSources"][group].update(dict.fromkeys(changes, "composer"))
+    candidate = _PromptBundle(**definitions, source=disk.source + "; run-local composer overrides")
+    candidate.configurationSources = metadata
+    candidate.diskBundle = disk
+    candidate.composerOverrides = patch
+    return candidate
+
+
+def describePromptComposer(ctx, payload):
+    """Inspect accepted disk and active unsaved layers; does not reread files."""
+    active = _promptBundle()
+    disk = _diskPromptBundle(active)
+    return {
+        "identity": _promptIdentity(active), "activeConfiguration": _describePromptBundle(active),
+        "diskConfiguration": {"configurationSha256": disk.digest, **copy.deepcopy(disk.configurationSources)},
+        "diskDefinitions": copy.deepcopy(_promptDefinitions(disk)),
+        "appliedOverrides": copy.deepcopy(active.composerOverrides),
+        "facts": sorted(_PROMPT_FACTS), "dataSources": sorted(_PROMPT_SOURCES - {"rules"}),
+        "openWork": _previewWorkList(ctx.memory),
+    }
+
+
+def parsePromptDefinition(ctx, payload):
+    """Parse a single advanced JSON5 definition; editing/activation remain separate."""
+    payload = _requirePayload(payload, "text")
+    if set(payload) != {"text"} or type(payload["text"]) is not str:
+        raise ValueError("Only a JSON5 definition text may be passed.")
+    text = payload["text"]
+    if len(text) > _MAX_PROMPT_CHARS:
+        raise ValueError("JSON5 definition exceeds prompt configuration limits.")
+    try:
+        value = json5.loads(text, allow_duplicate_keys=False, consume_trailing=True)
+        json.dumps(value, allow_nan=False)
+    except (ValueError, TypeError) as error:
+        raise ValueError(f"Invalid JSON5 definition: {error}") from error
+    return {"value": value}
+
+
+def _requirePromptIdentity(active, expected):
+    identity = _promptIdentity(active)
+    if (not isinstance(expected, dict) or set(expected) != set(identity)
+            or any(type(expected[key]) is not type(value) or expected[key] != value for key, value in identity.items())):
+        raise ValueError("Active prompt configuration changed. Rebase or discard the draft and load active.")
+
+
+def _composerRequest(ctx, payload, *, preview=False):
+    payload = _requirePayload(payload, "expected", "overrides")
+    if set(payload) - ({"expected", "overrides", "workId"} if preview else {"expected", "overrides"}):
+        raise ValueError("Unexpected composer request fields.")
+    active = _promptBundle()
+    _requirePromptIdentity(active, payload["expected"])
+    return active, payload
 
 
 def describePromptConfiguration(ctx, payload):
@@ -2348,9 +2443,32 @@ def _establishPromptRevision(ctx, link):
     else:
         bundle.revision = previous["revision"] + (previous["configurationSha256"] != bundle.digest)
     bundle.applicationRunId = link.applicationRunId
+    marker = _promptMarker(link, bundle)
+    bundle.activationToken = marker["token"]
     transaction = ctx.memory.openTransaction()
-    transaction.set(_PROMPT_COMMITTED, _promptMarker(link, bundle))
+    transaction.set(_PROMPT_COMMITTED, marker)
     transaction.commit()
+
+
+def _stagePromptCandidate(ctx, candidate):
+    """Validate and stage only changes; HostLink resolves the outer Job commit."""
+    link = _LINKS[ctx.identity.codeEntryInstanceId]
+    old = link.promptBundle
+    _validatePromptCandidate(candidate)
+    if candidate.digest == old.digest and candidate.configurationSources == old.configurationSources:
+        return _describePromptBundle(old)
+    # candidate can be a previously accepted disk snapshot (reset); do not
+    # change its identity in place while it is still reachable from old.
+    candidate = copy.copy(candidate)
+    candidate.revision = old.revision + (candidate.digest != old.digest)
+    candidate.applicationRunId = link.applicationRunId
+    marker = _promptMarker(link, candidate)
+    candidate.activationToken = marker["token"]
+    transaction = ctx.memory.openTransaction()
+    transaction.set(_PROMPT_COMMITTED, marker)
+    transaction.commit()
+    link.pendingPrompt = (marker, candidate)
+    return _describePromptBundle(candidate)
 
 
 def reloadPromptConfiguration(ctx, payload):
@@ -2358,25 +2476,33 @@ def reloadPromptConfiguration(ctx, payload):
     if ctx.inspection:
         raise RuntimeError("Prompt reload requires a developer Job.")
     payload = {} if payload is None else _requirePayload(payload)
-    if set(payload) - {"editorEnabled"}:
-        raise ValueError("Only editorEnabled may be passed to prompt reload.")
-    link = _LINKS[ctx.identity.codeEntryInstanceId]
-    old = link.promptBundle
+    if set(payload) - {"editorEnabled", "discardComposer", "expected"}:
+        raise ValueError("Unexpected prompt reload fields.")
+    old = _promptBundle()
     editorEnabled = payload.get("editorEnabled", old.configurationSources["editorEnabled"])
-    if type(editorEnabled) is not bool:
-        raise ValueError("editorEnabled must be a bool")
-    candidate = _loadPromptBundle(ctx, editorEnabled=editorEnabled)
-    _validatePromptCandidate(candidate)
-    candidate.revision = old.revision + (candidate.digest != old.digest)
-    candidate.applicationRunId = link.applicationRunId
-    if candidate.digest == old.digest and candidate.configurationSources == old.configurationSources:
-        return _describePromptBundle(old)
-    marker = _promptMarker(link, candidate)
-    transaction = ctx.memory.openTransaction()
-    transaction.set(_PROMPT_COMMITTED, marker)
-    transaction.commit()
-    link.pendingPrompt = (marker, candidate)
-    return _describePromptBundle(candidate)
+    discard = payload.get("discardComposer", False)
+    if type(editorEnabled) is not bool or type(discard) is not bool:
+        raise ValueError("editorEnabled and discardComposer must be bools.")
+    if discard:
+        _requirePromptIdentity(old, payload.get("expected"))
+    elif "expected" in payload:
+        raise ValueError("expected is only used when explicitly discarding applied composer edits.")
+    disk = _loadPromptBundle(ctx, editorEnabled=editorEnabled)
+    candidate = _composePromptBundle(disk, {} if discard else old.composerOverrides)
+    return _stagePromptCandidate(ctx, candidate)
+
+
+def applyPromptComposer(ctx, payload):
+    """Apply a browser draft without writing any files; stale active/file identities refuse."""
+    if ctx.inspection:
+        raise RuntimeError("Prompt Composer Apply requires a developer Job.")
+    active, payload = _composerRequest(ctx, payload)
+    disk = _diskPromptBundle(active)
+    observed = _loadPromptBundle(ctx, editorEnabled=disk.configurationSources["editorEnabled"])
+    if observed.digest != disk.digest or observed.configurationSources != disk.configurationSources:
+        raise ValueError("Prompt files changed since the accepted disk snapshot. Reload disk before Apply.")
+    candidate = _composePromptBundle(observed, payload["overrides"])
+    return _stagePromptCandidate(ctx, candidate)
 
 
 @functools.lru_cache(maxsize=1)
@@ -2386,6 +2512,9 @@ def _standalonePromptBundle():
 
 
 def _promptBundle():
+    draft = _PROMPT_RENDER_OVERRIDE.get()
+    if draft is not None:
+        return draft
     ctx = _INVOCATION.get()
     link = None if ctx is None else _LINKS.get(ctx.identity.codeEntryInstanceId)
     return link.promptBundle if link is not None else _standalonePromptBundle()
@@ -3372,20 +3501,48 @@ def previewPrompt(ctx, payload):
     payload = {} if payload is None else _requirePayload(payload)
     if set(payload) - {"workId"}:
         raise ValueError("Only workId may be passed to prompt preview.")
-    workId = payload.get("workId")
+    return _previewPrompt(ctx, payload.get("workId"))
+
+
+def previewPromptComposer(ctx, payload):
+    """Validate a draft and freshly render actual committed context with it."""
+    active, payload = _composerRequest(ctx, payload, preview=True)
+    candidate = _composePromptBundle(_diskPromptBundle(active), payload["overrides"])
+    _validatePromptCandidate(candidate)
+    # Even an empty patch may point at a previously active disk bundle;
+    # the candidate is not the active identity and must not claim revision.
+    candidate = copy.copy(candidate)
+    candidate.revision = None
+    candidate.applicationRunId = None
+    candidate.activationToken = None
+    token = _PROMPT_RENDER_OVERRIDE.set(candidate)
+    try:
+        return _previewPrompt(ctx, payload.get("workId"), draft=candidate, active=active)
+    finally:
+        _PROMPT_RENDER_OVERRIDE.reset(token)
+
+
+def _previewWorkList(view):
+    return [{key: work[key] for key in ("id", "kind", "state", "purpose")} for work in _openWork(view)]
+
+
+def _previewPrompt(ctx, workId, *, draft=None, active=None):
     if workId is not None and (type(workId) is not str or not workId):
         raise ValueError("workId must identify open work.")
     view = ctx.memory
     now = _now({})
-    bundle = _promptBundle()
     workList = _openWork(view)
     base = {
         "observedAt": now,
-        "activeConfiguration": _describePromptBundle(bundle),
-        "openWork": [{key: work[key] for key in ("id", "kind", "state", "purpose")} for work in workList],
+        "activeConfiguration": _describePromptBundle(_promptBundle() if active is None else active),
+        "openWork": _previewWorkList(view),
         "modelTokens": None,
         "tokenCountStatus": "unavailable: preview does not call a model or tokenizer",
     }
+
+    if draft is not None:
+        base["draftConfiguration"] = _describePromptBundle(draft)
+        base["validation"] = "passed representative render probes"
 
     def textResult(prompt, rendering, **fields):
         return {**base, "available": True, **fields, "prompt": prompt,
@@ -3395,7 +3552,7 @@ def previewPrompt(ctx, payload):
     # instead asks what a hypothetical fresh rendering of that work looks like.
     if workId is None:
         last = _reofferedInference(view, now)
-        if last is not None:
+        if last is not None and draft is None:
             prompt = last.get("submittedPrompt", last["prompt"]) if last["state"] == "generated" else last["prompt"]
             return textResult(
                 prompt, last.get("rendering"), mode="frozen", workId=last["workId"], inferenceId=last["id"],
@@ -3406,8 +3563,7 @@ def previewPrompt(ctx, payload):
                      "That evidence describes the built prompt, not any developer edits. "
                      "Detailed composition trace is only available for fresh preview.",
             )
-        decision = evaluateSchedule(view, now)
-        workId = decision["selected"]
+        workId = last["workId"] if last is not None else evaluateSchedule(view, now)["selected"]
         if workId is None:
             return {**base, "available": False, "reason": "No eligible existing work to preview. "
                     "Preview does not establish periodic or proactive work."}
@@ -3431,7 +3587,8 @@ def previewPrompt(ctx, payload):
         rendered = _renderActiveStep(view, work, settings, now, _lifecycle(view), game, rulePlay, trace=True)
 
     prompt, rendering, inputs = rendered
-    return textResult(prompt, rendering, mode="fresh-current-state", inputs=inputs,
+    return textResult(prompt, rendering, mode="draft-current-state" if draft is not None else "fresh-current-state",
+                      inputs=inputs,
                       note="Hypothetical fresh rendering of committed state at observation time. "
                            "No scheduling transitions, rule seeding, notice or cursor consumption, "
                            "or new inference. Actual later preparation may differ.")
@@ -5813,6 +5970,10 @@ CAPABILITIES = {
     "aiBuddy.debug.prompt.describe@1": describePromptConfiguration,
     "aiBuddy.debug.prompt.preview@1": previewPrompt,
     "aiBuddy.debug.prompt.reload@1": reloadPromptConfiguration,
+    "aiBuddy.debug.prompt.composer.describe@1": describePromptComposer,
+    "aiBuddy.debug.prompt.composer.parse@1": parsePromptDefinition,
+    "aiBuddy.debug.prompt.composer.preview@1": previewPromptComposer,
+    "aiBuddy.debug.prompt.composer.apply@1": applyPromptComposer,
     "aiBuddy.debug.output.replace@1": replaceOutput,
     "aiBuddy.debug.record.describe@1": describeRecord,
     "aiBuddy.debug.status@1": describeStatus,

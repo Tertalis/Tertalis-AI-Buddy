@@ -1,5 +1,5 @@
 AI BUDDY - IMPLEMENTATION DESIGN
-Version 1.6 | 2026-12-17
+Version 1.7 | 2026-12-17
 
 PROACTIVE CONVERSATION ADDENDUM - 2026-12-03
 Typing follow-up: aiBuddy.composition maps to a serialized input.composition Job.
@@ -237,6 +237,17 @@ gaps, workflow state and defects are tracked in the coordination records.
        work is rendered afresh against committed state, not speculative
        scheduling changes. Ordered composition and omission evidence is
        collected for fresh previews only, not added to inference records.
+05.13. Prompt Composer edits per-page drafts of named whole-definition
+       replacements above the accepted disk snapshot. It validates and
+       previews with the actual renderer without assigning draft identity
+       or changing committed state. Apply compares active activation identity
+       and observed disk metadata, stages a candidate in a developer Job
+       and activates only on outer commitment. Ordinary reload retains
+       applied replacements; explicit reset discards them, and unsaved
+       applied definitions disappear on restart. The saved editor file
+       remains independent. Dirty drafts require explicit rebase/discard
+       after an active change. No prompt-file write or watcher in this
+       increment, and existing inference permissions remain frozen.
 
 
 06. MEMORY

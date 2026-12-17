@@ -544,3 +544,143 @@ def test_provenance_reload_outer_job_cancel_is_not_activated(makeHarness, tmp_pa
     assert accepted["revision"] == before["revision"]
     assert accepted["fileTextSha256"] != before["fileTextSha256"]
     assert h.read("aiBuddy.debug.prompt.describe@1") == accepted
+
+
+def _composer_snapshot(h):
+    return h.read("aiBuddy.debug.prompt.composer.describe@1")
+
+
+def _composer_payload(snapshot, **groups):
+    return {"expected": snapshot["identity"], "overrides": groups}
+
+
+def test_composer_preview_and_apply_keep_frozen_record_and_source_files(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"introduction": "Disk intro"})
+    path = Path(settings["promptOverrides"])
+    originalFile = path.read_bytes()
+    h = makeHarness([], settings=settings)
+    h.driver.setBreakBeforeInference(True)
+    h.run("sample input")
+    frozen = h.read("aiBuddy.debug.prompt.preview@1")
+    initial = _composer_snapshot(h)
+    request = _composer_payload(initial, parts={"introduction": "Draft intro", "action.say": []},
+                                phrases={"personality.heading": "Draft personality heading:"})
+    before = h.state.snapshot()
+    candidate = h.read("aiBuddy.debug.prompt.composer.preview@1", request)
+    assert candidate["mode"] == "draft-current-state"
+    assert candidate["workId"] == frozen["workId"]
+    assert "Draft intro" in candidate["prompt"] and "Draft personality heading:" in candidate["prompt"]
+    assert "say" not in candidate["rendering"]["offeredActions"]
+    assert "configurationRevision" not in candidate["rendering"]
+    assert candidate["draftConfiguration"]["revision"] is None
+    assert candidate["activeConfiguration"] == initial["activeConfiguration"]
+    assert _composer_snapshot(h) == initial and h.state.snapshot() == before
+    assert not h.providerPrompts() and path.read_bytes() == originalFile
+    activated = h.developer("aiBuddy.debug.prompt.composer.apply@1", request)
+    assert activated["revision"] == initial["identity"]["revision"] + 1
+    assert activated["configurationSha256"] == candidate["draftConfiguration"]["configurationSha256"]
+    assert activated["definitionSources"]["parts"]["introduction"] == "composer"
+    assert activated["composerMasks"]["parts"] == ["action.say", "introduction"]
+    assert _composer_snapshot(h)["diskDefinitions"]["parts"]["introduction"] == "Disk intro"
+    record = h.read("aiBuddy.debug.prompt.preview@1")
+    assert record["prompt"] == frozen["prompt"]
+    assert record["rendering"] == frozen["rendering"] and "say" in record["rendering"]["offeredActions"]
+    fresh = h.read("aiBuddy.debug.prompt.preview@1", {"workId": record["workId"]})
+    assert "Draft intro" in fresh["prompt"] and "say" not in fresh["rendering"]["offeredActions"]
+    assert path.read_bytes() == originalFile and not h.providerPrompts()
+
+
+def test_composer_stale_identity_disk_changes_reload_and_explicit_reset(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"introduction": "Disk intro"})
+    h = makeHarness([], settings=settings)
+    h.settle()
+    initial = _composer_snapshot(h)
+    request = _composer_payload(initial, parts={"introduction": "Disk intro"})
+    applied = h.developer("aiBuddy.debug.prompt.composer.apply@1", request)
+    assert applied["revision"] == initial["identity"]["revision"]
+    assert applied["configurationSha256"] == initial["identity"]["configurationSha256"]
+    assert applied["activationToken"] != initial["identity"]["activationToken"]
+    with pytest.raises(Exception, match="Active prompt configuration changed"):
+        h.developer("aiBuddy.debug.prompt.composer.apply@1", request)
+    current = _composer_snapshot(h)
+    path = Path(settings["promptOverrides"])
+    override(tmp_path, parts={"introduction": "New disk intro"})
+    updatedFile = path.read_bytes()
+    with pytest.raises(Exception, match="Prompt files changed"):
+        h.developer("aiBuddy.debug.prompt.composer.apply@1", _composer_payload(current))
+    assert _composer_snapshot(h) == current
+    reloaded = h.developer("aiBuddy.debug.prompt.reload@1", {"editorEnabled": False})
+    assert reloaded["revision"] == applied["revision"]
+    assert reloaded["editorEnabled"] is False
+    assert reloaded["activationToken"] != applied["activationToken"]
+    new = _composer_snapshot(h)
+    assert new["diskDefinitions"]["parts"]["introduction"] == "New disk intro"
+    assert new["appliedOverrides"]["parts"]["introduction"] == "Disk intro"
+    with pytest.raises(Exception, match="Active prompt configuration changed"):
+        h.developer("aiBuddy.debug.prompt.reload@1", {"discardComposer": True, "expected": current["identity"]})
+    reset = h.developer("aiBuddy.debug.prompt.reload@1", {"discardComposer": True, "expected": new["identity"]})
+    assert reset["revision"] == reloaded["revision"] + 1
+    assert reset["definitionSources"]["parts"]["introduction"] == "override"
+    assert not any(_composer_snapshot(h)["appliedOverrides"].values())
+    assert path.read_bytes() == updatedFile
+
+
+def test_composer_invalid_draft_isolated_and_apply_discarded_on_restart(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"introduction": "Disk intro"})
+    path = Path(settings["promptOverrides"])
+    fileBefore = path.read_bytes()
+    h = makeHarness([], settings=settings)
+    h.settle()
+    initial = _composer_snapshot(h)
+    stateBefore = h.state.snapshot()
+    assert h.read("aiBuddy.debug.prompt.composer.parse@1", {"text": '["x", // a comment\n]'}) == {"value": ["x"]}
+    with pytest.raises(Exception):
+        h.read("aiBuddy.debug.prompt.composer.parse@1", {"text": '{"x": 1, "x": 2}'})
+    invalid = _composer_payload(initial, templates={"active": ["missing mandatory context"]})
+    with pytest.raises(Exception):
+        h.read("aiBuddy.debug.prompt.composer.preview@1", invalid)
+    with pytest.raises(Exception):
+        h.developer("aiBuddy.debug.prompt.composer.apply@1", invalid)
+    assert _composer_snapshot(h) == initial and h.state.snapshot() == stateBefore
+    valid = _composer_payload(initial, parts={"introduction": "Run-only intro"})
+    applied = h.developer("aiBuddy.debug.prompt.composer.apply@1", valid)
+    appId = h.runtime.applicationRun.application.applicationId
+    h.driver.requestSave()
+    h.settle()
+    h.close()
+    h2 = makeHarness([], applicationId=appId, settings=settings)
+    h2.settle()
+    restored = _composer_snapshot(h2)
+    assert not any(restored["appliedOverrides"].values())
+    assert restored["identity"]["configurationSha256"] == initial["identity"]["configurationSha256"]
+    assert restored["identity"]["revision"] == applied["revision"] + 1
+    assert restored["identity"]["applicationRunId"] != applied["applicationRunId"]
+    assert path.read_bytes() == fileBefore
+
+
+def test_composer_apply_outer_job_cancel_is_not_activated(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"introduction": "Disk intro"})
+    h = makeHarness([], settings=settings)
+    h.settle()
+    initial = _composer_snapshot(h)
+    marker = h.state.load("aibuddy/host/prompt-committed")
+    cancelled = []
+    after = h.driver.link.sequence
+
+    def cancelReturned(batch):
+        if (batch["sequence"] > after and not cancelled
+                and batch.get("capabilityId") == "aiBuddy.debug.prompt.composer.apply@1"
+                and batch.get("outcome") == "returned"):
+            cancelled.append(batch["jobId"])
+            h.runtime.executor.cancel(batch["jobId"])
+
+    h.driver.link.attach(cancelReturned)
+    request = _composer_payload(initial, parts={"introduction": "Run-only intro"})
+    with pytest.raises(Exception):
+        h.developer("aiBuddy.debug.prompt.composer.apply@1", request)
+    assert cancelled
+    assert h.state.load("aibuddy/host/prompt-committed") == marker
+    assert _composer_snapshot(h) == initial
+    h.driver.link.detach(cancelReturned)
+    accepted = h.developer("aiBuddy.debug.prompt.composer.apply@1", request)
+    assert accepted["revision"] == initial["identity"]["revision"] + 1

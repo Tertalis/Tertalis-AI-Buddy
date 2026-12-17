@@ -1,6 +1,7 @@
-// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 5
+// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 6
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {sameDefinition, rebaseDraft, promptComposer} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/promptComposer.mjs';
 import {tools} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/tools.mjs';
 import {conversation} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/conversation.mjs';
 import {readFileSync, readdirSync} from 'node:fs';
@@ -247,5 +248,72 @@ test('preview controls request read-only current or specific work and expose fro
     await button.listeners.get('click')();
     assert.equal(text.textContent, '');
     assert.match(note.textContent, /\/prompt-preview w1/);
+  } finally { Object.assign(globalThis, saved); }
+});
+
+const composerFixture = (patch = {}, definitions = {}) => ({
+  identity: {configurationSha256: 'digest0123456789', revision: 1, applicationRunId: 'run', activationToken: 'token'},
+  diskDefinitions: {templates: {active: ['old text', {ref: 'p'}]}, parts: {p: 'original', q: 'q'}, phrases: {}, ...definitions},
+  diskConfiguration: {definitionSources: {templates: {active: 'template'}, parts: {p: 'parts', q: 'parts'}, phrases: {}}, files: {}},
+  activeConfiguration: {composerMasks: {templates: [], parts: [], phrases: []}},
+  appliedOverrides: {templates: {}, parts: {}, phrases: {}, ...patch},
+  facts: ['hasSteps'], dataSources: ['situation'], openWork: [],
+});
+
+test('composer rebase keeps unrelated active edits and discloses conflicting replacements and resets', () => {
+  const prior = composerFixture({parts: {p: 'old applied'}});
+  const local = {templates: {}, parts: {r: 'local addition'}, phrases: {}};
+  const latest = composerFixture({parts: {p: 'new applied', q: 'unrelated active'}});
+  const result = rebaseDraft(prior, local, latest);
+  assert.deepEqual(result.conflicts, ['parts.p']);
+  assert.deepEqual(result.merged.parts, {q: 'unrelated active', r: 'local addition'});
+  assert.equal(sameDefinition({a: 1, b: 2}, {b: 2, a: 1}), true);
+  assert.equal(sameDefinition(['a', 'b'], ['b', 'a']), false);
+  const ownName = JSON.parse('{"__proto__":"local"}');
+  const unusual = rebaseDraft(prior, {...prior.appliedOverrides, parts: ownName}, prior);
+  assert.equal(Object.hasOwn(unusual.merged.parts, '__proto__'), true);
+  assert.equal(unusual.merged.parts.__proto__, 'local');
+  assert.equal(Object.getPrototypeOf(unusual.merged.parts), Object.prototype);
+});
+
+test('composer typing then reordering preserves edited text and previews only the local patch', async () => {
+  const saved = Object.fromEntries(['document', 'Node'].map(key => [key, globalThis[key]]));
+  class Element {
+    constructor(tag) {
+      this.tag = tag; this.children = []; this.listeners = new Map(); this.attributes = {};
+      this.value = ''; this.disabled = false; this.textContent = '';
+    }
+    append(child) { this.children.push(child); }
+    replaceChildren() { this.children = []; }
+    addEventListener(name, callback) { this.listeners.set(name, callback); }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    querySelectorAll() { return this.all(e => ['input', 'textarea', 'select', 'button'].includes(e.tag)); }
+    all(predicate) {
+      return (predicate(this) ? [this] : []).concat(
+        this.children.flatMap(child => child instanceof Element ? child.all(predicate) : []));
+    }
+  }
+  Object.assign(globalThis, {Node: Element, document: {createElement: tag => new Element(tag), createTextNode: text => text}});
+  try {
+    const calls = [];
+    const fixture = composerFixture();
+    const session = {invoke: async (target, args) => {
+      calls.push([target, structuredClone(args)]);
+      if (args.capability.endsWith('describe@1')) return fixture;
+      if (args.capability.endsWith('preview@1')) return {available: false, reason: 'No existing work', openWork: []};
+      throw Error('Unexpected capability');
+    }};
+    const panel = promptComposer(session);
+    const byId = id => panel.all(e => e.attributes.id === id)[0];
+    const click = element => element.listeners.get('click')();
+    await click(byId('composer-load'));
+    const text = panel.all(e => e.tag === 'textarea' && e.attributes['aria-label'] === 'Text')[0];
+    text.listeners.get('input')({target: {value: 'edited before moving'}});
+    await click(panel.all(e => e.tag === 'button' && e.children.includes('Down'))[0]);
+    await click(byId('composer-preview'));
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], ['aiBuddy.read', {capability: 'aiBuddy.debug.prompt.composer.preview@1',
+      payload: {expected: fixture.identity, overrides: {templates: {active: [{ref: 'p'}, 'edited before moving']}, parts: {}, phrases: {}}}}]);
+    assert.deepEqual(fixture.diskDefinitions.templates.active, ['old text', {ref: 'p'}]);
   } finally { Object.assign(globalThis, saved); }
 });

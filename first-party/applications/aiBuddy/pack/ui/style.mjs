@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/style.mjs ; version: 3
+// file: first-party/applications/aiBuddy/pack/ui/style.mjs ; version: 4
 /** Styles as a constructed stylesheet (no inline style, no extra asset kind). */
 const CSS = `
 :root { color-scheme: light dark; --bg: Canvas; --fg: CanvasText; --line: color-mix(in srgb, CanvasText 18%, transparent);
@@ -48,6 +48,13 @@ button.ref { padding: 0 4px; border: none; color: var(--accent); text-decoration
 .viewer h3 { font-size: 12px; margin: 10px 0 4px; color: var(--muted); }
 .viewer dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 0; font-size: 12px; }
 .viewer dt { color: var(--muted); } .viewer dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
+.composer fieldset { border: 0; margin: 8px 0; padding: 0; min-width: 0; }
+.composer-node { border-left: 2px solid var(--line); margin: 6px 0; padding: 4px 0 4px 8px; }
+.composer-condition { border-left: 2px solid var(--accent); margin: 6px 0; padding-left: 8px; }
+.composer-text, .composer-json { width: 100%; box-sizing: border-box; resize: vertical; }
+.composer select { max-width: 100%; }
+.composer label input { display: block; width: 100%; box-sizing: border-box; }
+.composer pre { overflow-wrap: anywhere; }
 #tool-select, #tool-payload { display: block; width: 100%; box-sizing: border-box; margin-bottom: 6px; }
 @media (max-width: 800px) { .app { grid-template-columns: 1fr; height: auto; } }
 `;

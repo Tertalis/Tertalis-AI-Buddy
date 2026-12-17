@@ -60,8 +60,9 @@ their respective full defaults when present. Without an explicit
 an optional hand-edited partial override. Finally, the optional
 `pack/prompt-editor.local.json5` supplies a separate partial overlay. All four
 local names are ignored by Git. Explicit CLI/settings paths keep their previous
-meaning. The editor overlay is highest precedence; each named definition
-replaces its predecessor entirely. Nothing writes these files during reload.
+meaning. The editor overlay is the highest disk precedence; each named definition
+replaces its predecessor entirely. An applied Prompt Composer replacement sits
+above all disk layers for this run. Nothing writes these files during reload or Apply.
 
 Use the terminal `/prompt-config` command or the browser Developer tools
 **Inspect active** action to see which files supplied the active configuration,
@@ -70,8 +71,8 @@ source roles, and definitions masked by the editor overlay. In particular, reloa
 does not bypass an editor override. To reload without that layer, use
 `/prompt-reload off` or **Reload without editor overlay**; `on` enables it again.
 `--no-prompt-editor` (or `aiBuddy.promptEditorEnabled: false` in settings)
-disables the overlay at startup. The run-local toggle is not a permanent
-change to startup settings.
+disables the saved editor overlay at startup. The run-local toggle is not a permanent
+change to startup settings. Neither switch discards applied composer edits.
 
 Edit a file in VS Code, save, then use `/prompt-reload` or **Reload from disk**.
 The executor queues the developer Job without interrupting an inference.
@@ -99,7 +100,10 @@ restart. An older save without a marker starts at revision 1: past revision
 history is not reconstructed. If an old marker exists, that last recorded
 revision/digest is the migration baseline (previous erroneous increments and
 unrecorded startup changes cannot be reconstructed). A reload does not save
-the source files or persist the overlay enable/disable toggle itself.
+the source files or persist the overlay enable/disable toggle itself. Applied
+composer definitions are not persisted by a SaveBundle; only their active
+revision/digest marker is. Restart discards applied composer edits and compares
+the newly loaded disk configuration with that marker.
 Prepared/generated inferences keep their original prompt, configuration
 evidence and offered actions; processing-time diagnostic wording may use the
 new snapshot and does not change those permissions. Only newly prepared
@@ -141,8 +145,67 @@ large previews can exceed the existing browser transport's 256 KiB result
 limit (prompt plus evidence); use the terminal command for the full,
 untruncated result in that case.
 
-Visual editing, writing the editor overlay and automatic file watching
-remain subsequent increments.
+## Visual Prompt Composer
+
+Find **Prompt Composer** in the browser developer area and click **Load active**.
+Choose the templates group and one of the three roots to reorder, add or remove
+nodes, wrap a node in a condition, select an Application fact, edit literal text
+or follow a named reference to its definition. The parts and phrases groups
+allow changing named definitions and adding parts; a whole selected definition
+can also be edited as JSON5. Action tags, uncommon or deeper structures and
+other unsupported visual constructs remain editable there. **Use JSON5 in
+draft** parses the selected definition, but only Preview or Apply validates the
+complete configuration. The underlying accepted disk definition is displayed
+separately. **Reset this definition to disk** removes its draft replacement.
+
+There are three distinct states:
+- Accepted disk snapshot, including the saved editor overlay if enabled.
+- Applied unsaved composer replacements (named values, not deep merges), shared
+  by this running Buddy. These mask disk definitions and are tagged as
+  `composer` in source evidence, never assigned a fictitious file path.
+- Local draft in this browser page, based on the loaded active identity.
+  Navigation within the Composer is safe; refreshing/closing the page loses
+  local draft changes. Other pages cannot see a local draft.
+
+**Preview draft** validates the whole candidate and freshly renders the selected
+existing committed work using it, with the same renderer and omissions/actions
+evidence as read-only preview. Even if selected work has a frozen prompt, this is
+a hypothetical fresh rendering, not replacement of that prompt; the draft
+digest is distinct from active identity and has no assigned revision or run ID.
+No inference, new work or mutation occurs. If no suitable work exists,
+validation is reported but no prompt is fabricated.
+
+**Apply for this run** activates the validated replacement only when the
+developer Job commits. Existing prepared/generated inferences remain frozen.
+Apply rejects stale active identities (including source-only changes) and
+changes found by re-observing the selected disk files before activation.
+The comparison is an observation of files, not a filesystem lock: subsequent
+file edits require reload. **Discard draft / load active** forgets only local
+draft edits. **Rebase draft** merges locally edited named definitions onto the
+latest active layer, requiring confirmation for conflicting definitions.
+After a reload that changes the active identity, a dirty draft stays local and
+requires explicit rebase or discard, never automatic overwrite.
+
+**Reload disk (keep applied)** rereads and validates disk files, retaining
+applied composer replacements above the new disk snapshot; mask evidence and
+underlying definitions are updated. The terminal /prompt-reload and the existing
+reload controls behave the same way, including when enabling/disabling the saved
+editor layer. **Reset applied edits / reload** explicitly clears the run-local
+composer overlay and loads the selected disk files, subject to validation
+and a matching active identity. In the terminal use `/prompt-reload reset`.
+A dirty browser draft stays local until discarded/rebased. If disk or the
+resulting composition is invalid, activation fails and the previous active
+configuration remains.
+
+**Save (not available)** is deliberately disabled in this increment. Apply,
+reset and reload never write prompt files (including hand-edited local files
+and prompt-editor.local.json5). Copy definitions to files yourself if you want
+to preserve changes; otherwise applied edits are lost on restart. Writing the
+editor overlay and file watching remain subsequent increments. Existing browser
+transport limits are 64 KiB per invocation and 256 KiB per result; large
+configurations or previews may exceed those limits. Use files for larger
+configuration edits and terminal active preview for large rendered prompts.
+
 
 Definitions can be literal strings, arrays or nodes:
 

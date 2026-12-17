@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/run.py ; version: 16
+# file: first-party/applications/aiBuddy/run.py ; version: 17
 """Launcher for AI Buddy: terminal plus browser UI (materialization Checkpoints A-H).
 
 Starts a Tertalis RuntimeHost and creates or loads one AI Buddy Application.
@@ -74,7 +74,7 @@ Developer commands:
   /model            list the configured models (managed server); /model <name> switches
   /prompt-config    show active prompt revision, digest and source layers
   /prompt-preview [workId]  inspect selected prompt or freshly render specified open work (read only)
-  /prompt-reload [on|off]  reload prompt files; optionally enable/disable editor overlay
+  /prompt-reload [on|off|reset]  reload files; on/off: saved editor layer; reset: discard applied composer edits
   /raw              raw output, interpretation and timing of the last inference
   /record <id>      show a stored record (e.g. i000001, w000001, e000001)
   /memories <text>  run memory retrieval for <text> and show what is found
@@ -531,12 +531,21 @@ def main(argv=None) -> int:
                     except Exception as error:  # noqa: BLE001 - shown to the developer.
                         console.diagnostic(f"{type(error).__name__}: {error}")
                 elif command == "prompt-reload":
-                    if argument not in ("", "on", "off"):
-                        console.diagnostic("usage: /prompt-reload [on|off]")
+                    if argument not in ("", "on", "off", "reset"):
+                        console.diagnostic("usage: /prompt-reload [on|off|reset]")
                     else:
                         console.diagnostic("prompt reload requested; applies to future preparations after acceptance")
-                        intervene("aiBuddy.debug.prompt.reload@1",
-                                  {} if not argument else {"editorEnabled": argument == "on"})
+                        if argument == "reset":
+                            try:
+                                active = ask("aiBuddy.debug.prompt.describe@1")
+                                identity = {key: active[key] for key in
+                                            ("applicationRunId", "configurationSha256", "revision", "activationToken")}
+                                intervene("aiBuddy.debug.prompt.reload@1", {"discardComposer": True, "expected": identity})
+                            except Exception as error:  # noqa: BLE001 - shown to the developer.
+                                console.diagnostic(f"{type(error).__name__}: {error}")
+                        else:
+                            intervene("aiBuddy.debug.prompt.reload@1",
+                                      {} if not argument else {"editorEnabled": argument == "on"})
                 elif command == "raw":
                     console.showRecord(console.lastRecord)
                 elif command == "record":

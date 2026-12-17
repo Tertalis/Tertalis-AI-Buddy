@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 6
+# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 7
 """Connects the AI Buddy host adapter to the browser frontend channel (frontend.host@0.1.0).
 
 This is the only AI Buddy module that knows the channel API. It turns
@@ -30,7 +30,10 @@ from datetime import datetime, timezone
 __all__ = ["FrontendBridge", "READ_CAPABILITIES", "INTERVENTION_CAPABILITIES"]
 
 READ_CAPABILITIES = frozenset({
-    "aiBuddy.debug.prompt.describe@1", "aiBuddy.debug.prompt.preview@1", "aiBuddy.debug.status@1", "aiBuddy.debug.schedule@1", "aiBuddy.debug.record.describe@1",
+    "aiBuddy.debug.prompt.describe@1", "aiBuddy.debug.prompt.preview@1",
+    "aiBuddy.debug.prompt.composer.describe@1", "aiBuddy.debug.prompt.composer.parse@1",
+    "aiBuddy.debug.prompt.composer.preview@1",
+    "aiBuddy.debug.status@1", "aiBuddy.debug.schedule@1", "aiBuddy.debug.record.describe@1",
     "aiBuddy.debug.memory.search@1", "aiBuddy.debug.memory.provenance@1", "aiBuddy.debug.rule.list@1",
     "aiBuddy.debug.personality.describe@1", "aiBuddy.game.minesweeper.state@1", "aiBuddy.debug.llm.describe@1",
 })
@@ -39,6 +42,7 @@ INTERVENTION_CAPABILITIES = frozenset({
     "aiBuddy.debug.situation.change@1", "aiBuddy.debug.game.start@1", "aiBuddy.debug.lifecycle.change@1",
     "aiBuddy.debug.rule.add@1", "aiBuddy.debug.rule.change@1", "aiBuddy.debug.passive.start@1",
     "aiBuddy.debug.memory.inject@1", "aiBuddy.debug.llm.select@1", "aiBuddy.debug.prompt.reload@1",
+    "aiBuddy.debug.prompt.composer.apply@1",
 })
 MAX_TEXT = 64 * 1024
 INFERENCE_HISTORY = 200

@@ -263,6 +263,9 @@ Provider-private launch arguments and payloads are not included.
 Prompt order, wording and command descriptions are editable in the JSON5 files
 under `pack/`. See [Prompt configuration](prompt-configuration.md) for the format,
 overrides, paths and saved-instance compatibility. Reload at runtime or restart to apply changes.
+The browser developer **Prompt Composer** edits ordered roots and named
+definitions, previews a draft against committed work, and applies validated
+run-local changes. Apply never writes files; Save is not available yet.
 
 The browser's Inference section, recent history and record viewer show total
 provider duration, observed time to generation and generation tokens/second.
