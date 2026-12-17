@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shutil
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -161,10 +162,17 @@ class Harness:
             (packDir / "codeEntry.py").write_text(_STUB_PROVIDER, encoding="utf-8", newline="\n")
         self.log = tmp_path / "provider-log.jsonl"
         self.store = ApplicationStore(tmp_path / "saves")
-        self.managed = None if llama is None else managedModule.ManagedLlama(llama)
+        if promptPackRoot is None:
+            promptPackRoot = tmp_path / "default-buddy-pack"
+            if not promptPackRoot.exists():
+                # Saved developer settings must not change the default test contract.
+                # Reuse this copy across harness restarts within the same test.
+                shutil.copytree(APP_ROOT / "pack", promptPackRoot,
+                                ignore=shutil.ignore_patterns("*.local.*", "__pycache__"))
+        self.managed = None if llama is None else managedModule.ManagedLlama(llama, appPackRoot=promptPackRoot)
         self.manualClock = ManualClock(datetime(2026, 11, 24, 21, 0, 0, tzinfo=timezone(timedelta(hours=1))))
         self.host = RuntimeHost(applicationStore=self.store, clock=self.manualClock,
-                                packResolver=PackResolver(roots=(stubRoot, promptPackRoot or APP_ROOT / "pack", *FRONTEND_ROOTS, DRIVER_ROOT)),
+                                packResolver=PackResolver(roots=(stubRoot, promptPackRoot, *FRONTEND_ROOTS, DRIVER_ROOT)),
                                 **({} if self.managed is None else {"providerComposers": (self.managed.composer,)}))
         self.host.start()
         self.closed = False

@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -693,6 +694,22 @@ def _isolated_prompt_pack(engine, tmp_path):
     root = tmp_path / "buddy-pack"
     shutil.copytree(Path(engine.__file__).parent, root, ignore=shutil.ignore_patterns("*.local.*", "__pycache__"))
     return root
+
+
+def test_default_harness_ignores_developer_local_prompt_files(makeHarness, engine, tmp_path, monkeypatch):
+    sourceApp = tmp_path / "developer-app"
+    sourcePack = sourceApp / "pack"
+    shutil.copytree(Path(engine.__file__).parent, sourcePack,
+                    ignore=shutil.ignore_patterns("*.local.*", "__pycache__"))
+    for name in ("prompt-template", "prompt-parts", "prompt-overrides", "prompt-editor"):
+        (sourcePack / f"{name}.local.json5").write_text("invalid developer config", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[makeHarness.__module__], "APP_ROOT", sourceApp)
+    h = makeHarness(["<remember>A test memory.</remember><rule>A test rule.</rule>"])
+    h.run("hello")
+    assert h.state.load("aibuddy/memories/m000001")["text"] == "A test memory."
+    assert h.state.load("aibuddy/rules/r000002")["text"] == "A test rule."
+    assert all(path.read_text(encoding="utf-8") == "invalid developer config"
+               for path in sourcePack.glob("*.local.json5"))
 
 
 def _save_editor(h, identity, mode="save", **fields):
