@@ -194,8 +194,7 @@
     },
     "action.rule": {
       "action": "rule",
-      "text": "",
-      //"text": "<rule>text</rule> - establish a rule for future occasions ({ruleScope} rules)."
+      "text": "<rule>text</rule> - establish a rule for future occasions ({ruleScope} rules)."
     },
     "action.disregard": {
       "action": "disregard",
