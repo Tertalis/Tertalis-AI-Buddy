@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 22
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 24
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H, rule-based Minesweeper).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -81,6 +81,7 @@ from pathlib import Path
 
 import json5
 import math
+import sys
 import random
 import re
 import threading
@@ -4201,6 +4202,42 @@ def _applyRule(transaction, game: dict, text: str, shownRuleIds: list, *, now: s
                   "rule": parsed[0], "ruleId": rule["id"], "ruleName": definition["name"], "ruleMatched": matched}
 
 
+def _filterOfferedActions(inference, kind, interpretation, warnings):
+    """Apply the historical offer restrictions to a parsed result, without executing it."""
+    proactive = kind == "initiate-conversation"
+    if proactive:
+        for action in _ACTION_TAGS:
+            if action not in ("say", "remember", "recall", "continue", "rest") and interpretation[action]:
+                warnings.append(f"{action}-not-offered-ignored")
+                interpretation[action] = []
+        interpretation["gameMoves"] = []
+    rendering = inference.get("rendering")
+    if rendering is not None:
+        if rendering.get("contract") not in (RENDER_CONTRACT, LEGACY_RENDER_CONTRACT):
+            raise RuntimeError("Unsupported prompt rendering evidence contract.")
+        offered = set(rendering["offeredActions"])
+        passive = kind in _PASSIVE_INFERENCE
+        for action in _ACTION_TAGS:
+            # Preserve the passive handler's existing diagnostics for active-only tags.
+            if passive and action not in _PASSIVE_ALLOWED[kind]:
+                continue
+            if not passive and action in ("react", "candidate"):
+                continue  # existing active/passive check provides the precise warning
+            if action in ("recall", "continue") and not inference["inputs"].get("recallOffered", True):
+                continue  # retain unavailable-recall evidence and continuation-limit reason
+            key = {"say": "communications", "recall": "recalls"}.get(action, action)
+            if interpretation[key] and action not in offered:
+                warnings.append(f"{action}-not-offered-ignored")
+                interpretation[key] = []
+        if not passive:
+            rejected = [move for move in interpretation["gameMoves"] if move["op"] not in offered]
+            if rejected:
+                warnings.append("game-action-not-offered-ignored")
+                if not inference["inputs"].get("gameMovesAvailable"):
+                    warnings.append("game-action-not-available-ignored")
+            interpretation["gameMoves"] = [move for move in interpretation["gameMoves"] if move["op"] in offered]
+
+
 def processInference(ctx, payload):
     """Processes the raw output of a generated inference: the actions in it.
 
@@ -4241,37 +4278,8 @@ def processInference(ctx, payload):
     material = _memoryMaterial(transaction)
     warnings = list(interpretation["warnings"])
     proactive = work["kind"] == "initiate-conversation"
-    if proactive:
-        for action in _ACTION_TAGS:
-            if action not in ("say", "remember", "recall", "continue", "rest") and interpretation[action]:
-                warnings.append(f"{action}-not-offered-ignored")
-                interpretation[action] = []
-        interpretation["gameMoves"] = []
     rendering = inference.get("rendering")
-    if rendering is not None:
-        if rendering.get("contract") not in (RENDER_CONTRACT, LEGACY_RENDER_CONTRACT):
-            raise RuntimeError("Unsupported prompt rendering evidence contract.")
-        offered = set(rendering["offeredActions"])
-        passive = work["kind"] in _PASSIVE_INFERENCE
-        for action in _ACTION_TAGS:
-            # Preserve the passive handler's existing diagnostics for active-only tags.
-            if passive and action not in _PASSIVE_ALLOWED[work["kind"]]:
-                continue
-            if not passive and action in ("react", "candidate"):
-                continue  # existing active/passive check provides the precise warning
-            if action in ("recall", "continue") and not inference["inputs"].get("recallOffered", True):
-                continue  # retain unavailable-recall evidence and continuation-limit reason
-            key = {"say": "communications", "recall": "recalls"}.get(action, action)
-            if interpretation[key] and action not in offered:
-                warnings.append(f"{action}-not-offered-ignored")
-                interpretation[key] = []
-        if not passive:
-            rejected = [move for move in interpretation["gameMoves"] if move["op"] not in offered]
-            if rejected:
-                warnings.append("game-action-not-offered-ignored")
-                if not inference["inputs"].get("gameMovesAvailable"):
-                    warnings.append("game-action-not-available-ignored")
-            interpretation["gameMoves"] = [move for move in interpretation["gameMoves"] if move["op"] in offered]
+    _filterOfferedActions(inference, work["kind"], interpretation, warnings)
     if work["kind"] in _PASSIVE_INFERENCE:
         return _processPassive(
             transaction, address, inference, work, interpretation, warnings, settings, endedAt, durationNs
@@ -5676,18 +5684,134 @@ def confirmHost(ctx, payload):
 def _replayOptions(options):
     """Only store known generation controls in browser-visible records."""
     allowed = {"temperature", "maxTokens", "timeoutSeconds", "seed", "topP", "topK",
-               "minP", "stop", "reasoningFormat", "reasoningEffort", "chatTemplateKwargs"}
+               "minP", "repeatPenalty", "stop", "reasoningFormat", "reasoningEffort", "chatTemplateKwargs"}
     if options.keys() - allowed:
         return None
     return copy.deepcopy(options)
 
 
+_LAB_CONTROLS = frozenset({
+    "temperature", "maxTokens", "timeoutSeconds", "seed", "topP", "topK", "minP", "repeatPenalty",
+})
+
+
+def _labControls(options):
+    return {key: value for key, value in options.items() if key in _LAB_CONTROLS and type(value) in (int, float)}
+
+
+def laboratoryDefaults(ctx, payload):
+    """Expose only editable numeric settings for submissions without recorded options."""
+    return _labControls(_settings(ctx)["providerOptions"])
+
+
+def _experimentOptions(base, overrides):
+    if not isinstance(overrides, dict) or overrides.keys() - _LAB_CONTROLS:
+        raise ValueError("Expected an object containing only editable generation controls.")
+    options = copy.deepcopy(base)
+    for key, value in overrides.items():
+        if value is None:
+            options.pop(key, None)
+            continue
+        if key in ("seed", "maxTokens", "topK"):
+            valid = type(value) is int and abs(value) <= 2**53 - 1 and (key == "seed" or value > 0)
+        elif type(value) not in (int, float) or not -sys.float_info.max <= value <= sys.float_info.max:
+            valid = False
+        elif key in ("topP", "minP"):
+            valid = 0 <= value <= 1
+        else:
+            valid = value >= 0 if key == "temperature" else value > 0
+        if not valid:
+            raise ValueError(f"Invalid generation control: {key}.")
+        options[key] = value
+    return options
+
+
 def replayInference(ctx, payload):
-    """Generate once from a stored submission without entering the Buddy cycle."""
+    """Generate once using the unchanged submission and its original options when available."""
+    return _runLaboratory(ctx, payload, edited=False)
+
+
+def experimentInference(ctx, payload):
+    """Use a transient draft while retaining the historical submission as the identity check."""
+    return _runLaboratory(ctx, payload, edited=True)
+
+
+def _previewResult(record, output, kind):
+    """Parse a fresh generation. A historic developer override never waives format checks."""
+    contract = record.get("resultContract", LEGACY_RESULT_CONTRACT)
+    preview = {"contract": contract, "actions": [], "warnings": []}
+    try:
+        parsed = interpretResult(output, contract=contract)
+    except ThinkingFormatError as error:
+        return {**preview, "status": "invalid", "error": str(error)}
+    except ValueError as error:
+        return {**preview, "status": "unavailable", "error": str(error)}
+
+    warnings = preview["warnings"]
+    warnings.extend(parsed["warnings"])
+    preview.update(thinking=parsed["thinking"], nativeArtifacts=parsed.get("nativeReasoningArtifacts", False))
+    if not kind:
+        return {**preview, "status": "unavailable", "error": "Original work type unavailable."}
+    if record.get("rendering") is None:
+        warnings.append("No recorded action list. Using legacy restrictions.")
+    filtered = parsed.copy()  # The shared filter replaces groups, never edits their contents.
+    try:
+        _filterOfferedActions(record, kind, filtered, warnings)
+    except (RuntimeError, KeyError, TypeError, AttributeError) as error:
+        return {**preview, "status": "unavailable", "error": f"Cannot check recorded permissions: {error}"}
+
+    def add(tag, value, reason):
+        preview["actions"].append({"tag": tag, "value": value, "ignoredBecause": reason})
+
+    inputs = record.get("inputs") or {}
+    passive = kind in _PASSIVE_INFERENCE
+    for tag in _ACTION_TAGS:
+        key = {"say": "communications", "recall": "recalls"}.get(tag, tag)
+        if not parsed[key]:
+            continue
+        reason = None
+        if passive and tag not in _PASSIVE_ALLOWED[kind]:
+            reason = "Unavailable in this passive activity"
+        elif not filtered[key]:
+            reason = "Not offered"
+        elif not passive and tag in ("react", "candidate"):
+            reason = "Passive processing only"
+        elif tag in ("recall", "continue") and not inputs.get("recallOffered", True):
+            reason = "Continuation unavailable"
+        for value in parsed[key]:
+            add(tag, value, reason)
+    permittedMoves = {move["op"] for move in filtered["gameMoves"]}
+    for move in parsed["gameMoves"]:
+        reason = None
+        if passive or not inputs.get("gameMovesAvailable"):
+            reason = "Game moves unavailable"
+        elif move["op"] not in permittedMoves:
+            reason = "Not offered"
+        add(move["op"], move["cell"], reason)
+    return {**preview, "status": "parsed"}
+
+
+def _laboratoryUsage(metadata):
+    """Keep usage distinct from llama.cpp timing counts, especially with prompt caching."""
+    usage = metadata.get("usage") if isinstance(metadata, Mapping) else None
+    if not isinstance(usage, Mapping):
+        return {}
+    counts = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = usage.get(key)
+        if type(value) is int and 0 <= value <= 2**53 - 1:
+            counts[key] = value
+    return counts
+
+
+def _runLaboratory(ctx, payload, *, edited):
     identifier = _requirePayload(payload, "id")["id"]
     address = _addressOf(identifier)
-    if identifier[0] != "i" or set(payload) != {"id", "submittedPromptSha256"}:
-        raise ValueError("Replay requires an inference ID and submitted prompt digest.")
+    fields = {"id", "submittedPromptSha256"}
+    if edited:
+        fields.update(("prompt", "overrides"))
+    if identifier[0] != "i" or set(payload) != fields:
+        raise ValueError("Invalid Laboratory request fields or inference ID.")
     record = _load(ctx.memory, address) or {}
     prompt = record.get("submittedPrompt")
     if (not isinstance(prompt, str) or not isinstance(record.get("generatedOutput"), str)
@@ -5704,6 +5828,11 @@ def replayInference(ctx, payload):
         options = settings["providerOptions"]
     elif record.get("nativeReasoning", {}).get("policy") != settings["nativeReasoning"]:
         raise ValueError("Restore the original native reasoning policy before replaying.")
+    if edited:
+        prompt = payload["prompt"]
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Experimental prompt must contain text.")
+        options = _experimentOptions(options, payload["overrides"])
     managed = _managedModels(ctx) is not None
     if managed:
         llama = ctx.config["llamaCpp"]
@@ -5711,13 +5840,41 @@ def replayInference(ctx, payload):
         if settings["nativeReasoning"] == "off" and entry.get("serverReasoning", llama.get("serverReasoning")) == "on":
             raise ValueError("Selected model explicitly enables server reasoning.")
         _ensureModel(ctx, provider, model)
+
+    firstNs = firstKind = None
+
+    def observe(event):
+        # Record latency only. Never forward fragments to the HostLink or retain native reasoning.
+        nonlocal firstNs, firstKind
+        if firstNs is not None or event.eventType != "delta":
+            return
+        reasoning = event.metadata.get("llamaCppReasoning")
+        hasReasoning = isinstance(reasoning, Mapping) and bool(reasoning.get("content"))
+        if event.text or hasReasoning:
+            firstNs = max(0, time.monotonic_ns() - startedNs)
+            firstKind = "reasoning" if hasReasoning else "content"
+
+    startedNs = time.monotonic_ns()
     result = ctx.llm.run(
         providerName=provider, model=model, providerOptions=copy.deepcopy(options),
         query=LlmQuery(formatId="text/plain", payload=prompt),
-        streamObserver=lambda event: None,
+        streamObserver=observe,
         **({"context": FreshContext()} if managed else {}),
     )
+    kind = record.get("purpose")
+    if kind == "continuation" or not kind:
+        # Continuations may belong to proactive work. Only read the immutable work type.
+        workId = record.get("workId")
+        kind = None
+        if isinstance(workId, str) and re.fullmatch(r"w[0-9]{6}", workId):
+            work = _load(ctx.memory, _addressOf(workId)) or {}
+            kind = work.get("kind")
     return {"id": identifier, "provider": provider, "model": model,
+            "metrics": _inferenceMetrics(result.providerMetadata, firstNs, firstKind),
+            "usage": _laboratoryUsage(result.providerMetadata),
+            "originalPreview": _previewResult(record, record["generatedOutput"], kind),
+            "preview": _previewResult(record, result.rawText, kind),
+            "controls": _labControls(options),
             "optionsSource": "current" if record.get("replayOptions") is None else "recorded",
             "options": _replayOptions(options), "output": result.rawText}
 
@@ -6265,6 +6422,8 @@ CAPABILITIES = {
     "aiBuddy.outbox.acknowledge@1": acknowledgeOutbox,
     "aiBuddy.debug.prompt.replace@1": replacePrompt,
     "aiBuddy.debug.laboratory.replay@1": replayInference,
+    "aiBuddy.debug.laboratory.defaults@1": laboratoryDefaults,
+    "aiBuddy.debug.laboratory.experiment@1": experimentInference,
     "aiBuddy.debug.prompt.describe@1": describePromptConfiguration,
     "aiBuddy.debug.prompt.preview@1": previewPrompt,
     "aiBuddy.debug.prompt.reload@1": reloadPromptConfiguration,

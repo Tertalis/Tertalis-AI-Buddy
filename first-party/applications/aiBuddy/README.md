@@ -307,9 +307,80 @@ submitted prompt**. This sends the original submission, including developer
 edits, through the selected provider and model. The replay shares the executor
 and can delay other work. Its raw text (including explicit thinking) stays in
 the viewer. Closing the record discards the display without cancelling the
-request. Buddy never interprets the output or applies its actions.
+request. The Laboratory parses the response without applying any actions.
 
 New records capture supported request options. Older records and requests with
 unrecognized options show a warning before using current settings. A different
 provider or model selection blocks replay. An external server's default model,
 server settings and sampling can change, so outputs may differ.
+
+Choose **Edit experiment** to copy the submitted text and generation settings
+into a temporary draft. Change temperature, maximum tokens, seed, top P, top K,
+min P, repeat penalty or timeout, then choose **Run experiment**. Clearing a
+populated field removes that option for the run, leaving the provider default.
+The pinned llama.cpp driver does not accept stop sequences. Model selection
+and native reasoning settings remain protected by the replay checks.
+
+Each result shows the raw reply and a snapshot of the request. Unlisted
+custom options stay hidden. Provider defaults may be resolved on the server.
+Run again with the same draft, **Reset draft** to restore its starting values,
+or replay the original submission independently. Closing or switching records
+discards the draft and result. Experiments never save prompt overrides.
+
+Both replay and edited runs show **Parsed response** using Buddy's normal
+result parser and the source inference's result contract. Expand **Thinking**
+to inspect the parsed thought. A format error leaves the raw response visible
+without pausing Buddy. A past manual acceptance of malformed output does not
+carry over to new generations.
+
+Commands are grouped by tag. The preview checks the original prompt's
+offered actions, work type and recorded availability, even if an edited
+prompt asks for different actions. Older records without an offer list use
+legacy restrictions with a warning. Passing these checks does not predict
+state-dependent outcomes such as whether a game move is legal, a memory
+exists, or a rule can be changed. No action handler is called.
+
+### Comparing runs
+
+After a successful run, **Compare runs** starts with the original generation
+in A and the newest result in B. Choose either column to compare two replays
+or experiments. A stays selected across runs. Expand the paired sections for
+explicit thinking, raw responses, submitted prompts and settings. The original
+column uses the model's generated text, even if a developer later replaced
+the output. Its interpretation is a fresh preview under the recorded contract.
+
+Token usage comes from provider-reported prompt, completion and total counts.
+Generated tokens and speed use the same timing evidence as normal inferences.
+These counts can differ. A dash means unavailable, including for historical
+records without usage. First generation measures time from invocation to the
+first observed content or reasoning fragment. The viewer receives no private
+provider reasoning channel or live stream.
+
+Successful runs stay in this viewer until **Clear runs**, Close or another
+record is opened. Clear runs keeps the draft. A failed request leaves both
+columns intact. No comparison history is saved to Buddy.
+
+### Saved experiments and batches
+
+1. Open a generated inference and choose **Edit experiment**. Edit the
+   prompt and controls, then set **Runs** (1–50, initially 3).
+2. **Save experiment** downloads a JSON draft with the source ID, submission
+   digest, provider, model, prompt, editable settings and run count. Rename
+   the file to organize variants. **Load experiment** restores a draft on
+   the matching source record after validation. Loading never starts a run.
+   Settings outside the editable controls still follow replay rules.
+3. **Run batch** repeats one fixed draft sequentially. Every request goes
+   through the normal Laboratory checks and shares the executor. A fixed
+   seed can produce identical responses. **Stop batch** lets the outstanding
+   request finish. Closing or switching records prevents further submissions.
+   A request failure stops the batch without retrying. Completed runs remain
+   available in the open viewer. A malformed model response is a completed
+   generation with a format diagnostic.
+4. **Export results** downloads the original and all completed viewer runs
+   as a separate JSON report, including prompts, raw outputs, interpretation
+   and available measurements. Reports are for analysis. Load a saved draft
+   to repeat an experiment.
+
+These are plaintext browser downloads that can contain sensitive prompts
+and responses. The viewer does not automatically save files or write
+experiments into Buddy's memory, prompt configuration or work queue.

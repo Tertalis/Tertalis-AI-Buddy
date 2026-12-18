@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 10
+# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 11
 """Connects the AI Buddy host adapter to the browser frontend channel (frontend.host@0.1.0).
 
 This is the only AI Buddy module that knows the channel API. It turns
@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 __all__ = ["FrontendBridge", "READ_CAPABILITIES", "INTERVENTION_CAPABILITIES"]
 
 READ_CAPABILITIES = frozenset({
+    "aiBuddy.debug.laboratory.defaults@1",
     "aiBuddy.debug.prompt.describe@1", "aiBuddy.debug.prompt.preview@1",
     "aiBuddy.debug.prompt.composer.describe@1", "aiBuddy.debug.prompt.composer.parse@1",
     "aiBuddy.debug.prompt.composer.preview@1",
@@ -39,6 +40,7 @@ READ_CAPABILITIES = frozenset({
 })
 INTERVENTION_CAPABILITIES = frozenset({
     "aiBuddy.debug.laboratory.replay@1",
+    "aiBuddy.debug.laboratory.experiment@1",
     "aiBuddy.debug.work.add@1", "aiBuddy.debug.work.choose@1", "aiBuddy.debug.work.change@1",
     "aiBuddy.debug.situation.change@1", "aiBuddy.debug.game.start@1", "aiBuddy.debug.lifecycle.change@1",
     "aiBuddy.debug.rule.add@1", "aiBuddy.debug.rule.change@1", "aiBuddy.debug.passive.start@1",

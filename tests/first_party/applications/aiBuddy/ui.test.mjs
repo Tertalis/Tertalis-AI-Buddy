@@ -1,4 +1,5 @@
-// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 7
+// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 11
+import {recordViewer, validateExperiment} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/records.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sameDefinition, rebaseDraft, promptComposer} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/promptComposer.mjs';
@@ -278,7 +279,7 @@ test('composer rebase keeps unrelated active edits and discloses conflicting rep
   assert.equal(Object.getPrototypeOf(unusual.merged.parts), Object.prototype);
 });
 
-test('composer typing/reordering, applying and retrying reconciliation without rewriting', async () => {
+function installPanelDom() {
   const saved = Object.fromEntries(['document', 'Node', 'confirm'].map(key => [key, globalThis[key]]));
   class Element {
     constructor(tag) {
@@ -289,6 +290,8 @@ test('composer typing/reordering, applying and retrying reconciliation without r
     replaceChildren() { this.children = []; }
     addEventListener(name, callback) { this.listeners.set(name, callback); }
     setAttribute(name, value) { this.attributes[name] = value; }
+    get valueAsNumber() { return Number(this.value); }
+    checkValidity() { return true; }
     querySelectorAll() { return this.all(e => ['input', 'textarea', 'select', 'button'].includes(e.tag)); }
     all(predicate) {
       return (predicate(this) ? [this] : []).concat(
@@ -296,6 +299,11 @@ test('composer typing/reordering, applying and retrying reconciliation without r
     }
   }
   Object.assign(globalThis, {Node: Element, confirm: () => true, document: {createElement: tag => new Element(tag), createTextNode: text => text}});
+  return saved;
+}
+
+test('composer typing/reordering, applying and retrying reconciliation without rewriting', async () => {
+  const saved = installPanelDom();
   try {
     const calls = [];
     const fixture = composerFixture();
@@ -343,5 +351,134 @@ test('composer typing/reordering, applying and retrying reconciliation without r
     assert.equal(reconcileAttempts, 2);
     assert.match(byId('composer-note').textContent, /Saved editor file and active configuration reconciled/);
     assert.equal(byId('composer-reconcile-save'), undefined);
+  } finally { Object.assign(globalThis, saved); }
+});
+
+test('Laboratory drafts survive runs, reset to source and never modify ordinary replay', async () => {
+  const saved = installPanelDom();
+  try {
+    const record = {id: 'i000001', submittedPrompt: 'original', submittedPromptSha256: 'digest',
+      generatedOutput: 'source', replayOptions: {temperature: 0.6, seed: 42}};
+    const calls = [];
+    const viewer = recordViewer({invoke: async (target, args) => {
+      if (target === 'aiBuddy.read') return record;
+      calls.push(structuredClone(args));
+      if (calls.length === 4) throw Error('Provider failed');
+      return {output: 'raw ' + calls.length, optionsSource: 'recorded', options: {},
+        usage: {prompt_tokens: 0, completion_tokens: 9}, metrics: {tokensPerSecond: 12.5},
+        originalPreview: {status: 'parsed', contract: 'aibuddy.result.tags@7',
+          actions: [], warnings: [], thinking: 'original thought'}, preview: {
+        status: 'parsed', contract: 'aibuddy.result.tags@7', thinking: 'private draft', warnings: [],
+        actions: [{tag: 'say', value: 'sample', ignoredBecause: 'Not offered'}],
+      }};
+    }});
+    await viewer.open(record.id);
+    const find = tag => viewer.element.all(e => e.tag === tag);
+    const click = label => find('button').find(e => e.children.includes(label)).listeners.get('click')();
+    await click('Edit experiment');
+    const [prompt] = find('textarea');
+    const [temperature, , seed] = find('input');
+    assert.equal(prompt.value, 'original');
+    prompt.value = 'draft';
+    temperature.value = '0';
+    seed.value = '';
+    await click('Run experiment');
+    assert.ok(find('strong').some(e => e.children.includes('<say> · Ignored · Not offered')));
+    assert.ok(find('pre').some(e => e.children.includes('private draft')));
+    assert.ok(find('pre').some(e => e.children.includes('original thought')));
+    assert.ok(find('span').some(e => e.children.includes('12.50 tok/s')));
+    assert.ok(find('td').some(e => e.children.includes('0')));
+    assert.ok(find('td').some(e => e.children.includes('—')));
+    assert.equal(calls[0].capability, 'aiBuddy.debug.laboratory.experiment@1');
+    assert.deepEqual(calls[0].payload.overrides, {temperature: 0, seed: null});
+    assert.equal(calls[0].payload.prompt, 'draft');
+    await click('Replay submitted prompt');
+    assert.deepEqual(calls[1].payload, {id: record.id, submittedPromptSha256: 'digest'});
+    assert.equal(prompt.value, 'draft');
+    await click('Reset draft');
+    assert.equal(prompt.value, 'original');
+    assert.equal(seed.valueAsNumber, 42);
+    await click('Run experiment');
+    assert.deepEqual(calls[2].payload.overrides, {});
+    const [left, right] = find('select');
+    assert.equal(left.value, '0');
+    assert.equal(right.value, '3');
+    left.value = '1';
+    left.listeners.get('change')();
+    const visible = value => find('pre').some(e => e.children.includes(value));
+    assert.ok(visible('raw 1') && visible('raw 3') && visible('draft'));
+    assert.ok(!visible('raw 2'));
+    await click('Run experiment');
+    assert.ok(visible('raw 1') && visible('raw 3'));
+    await click('Clear runs');
+    assert.equal(find('select').length, 0);
+    assert.ok(!visible('raw 1'));
+    assert.equal(find('textarea')[0], prompt);
+    await click('Close');
+    assert.equal(find('textarea').length, 0);
+  } finally { Object.assign(globalThis, saved); }
+});
+
+test('Laboratory files are tied to the submission and contain only valid controls', () => {
+  const source = {id: 'i000001', submittedPromptSha256: 'digest', provider: 'llama', model: 'one'};
+  const data = {format: 'aiBuddy.experiment@1', source, prompt: 'draft', count: 2,
+    controls: {seed: 0, temperature: 0, topP: 1, topK: null, minP: 0, repeatPenalty: 1,
+      maxTokens: 42, timeoutSeconds: 30}};
+  validateExperiment(data, source);
+  for (const change of [{format: 'aiBuddy.results@1'}, {prompt: ' '}, {count: 0}, {count: 51}, {count: 2.5},
+    {source: {...source, model: 'two'}}, {source: {...source, submittedPromptSha256: 'other'}},
+    {controls: {...data.controls, topP: 2}}, {controls: {...data.controls, extra: true}}]) {
+    assert.throws(() => validateExperiment({...data, ...change}, source));
+  }
+});
+
+test('Laboratory loads without generating, runs serially and stops on failure, stop or close', async () => {
+  const saved = installPanelDom();
+  try {
+    const source = {id: 'i000001', submittedPromptSha256: 'digest', provider: 'llama', model: 'one'};
+    const record = {...source, submittedPrompt: 'original', generatedOutput: 'source', replayOptions: {seed: 22}};
+    const data = {format: 'aiBuddy.experiment@1', source, prompt: 'loaded', count: 3,
+      controls: {seed: null, temperature: 0, topP: null, topK: null, minP: null, repeatPenalty: null,
+        maxTokens: null, timeoutSeconds: null}};
+    const calls = [];
+    let finish;
+    const viewer = recordViewer({invoke: async (target, args) => {
+      if (target === 'aiBuddy.read') return record;
+      calls.push(structuredClone(args.payload));
+      if (calls.length === 5) throw Error('unavailable');
+      if (calls.length > 5) await new Promise(resolve => { finish = resolve; });
+      return {output: 'run ' + calls.length, options: {}, optionsSource: 'recorded'};
+    }});
+    await viewer.open(source.id);
+    const find = tag => viewer.element.all(e => e.tag === tag);
+    const click = label => find('button').find(e => e.children.includes(label)).listeners.get('click')();
+    await click('Edit experiment');
+    const file = find('input').find(e => e.attributes.type === 'file');
+    file.files = [{name: 'draft.json', text: async () => JSON.stringify(data)}];
+    await file.listeners.get('change')();
+    assert.equal(find('textarea')[0].value, 'loaded');
+    assert.equal(calls.length, 0);
+    await click('Run batch');
+    assert.equal(calls.length, 3);
+    for (const payload of calls) {
+      assert.equal(payload.prompt, 'loaded');
+      assert.deepEqual(payload.overrides, {seed: null, temperature: 0});
+    }
+    await click('Run batch');
+    assert.equal(calls.length, 5);
+    assert.equal(find('select')[1].value, '4');
+    const stopped = click('Run batch');
+    assert.equal(calls.length, 6);
+    await click('Stop batch');
+    finish();
+    await stopped;
+    assert.equal(calls.length, 6);
+    assert.equal(find('select')[1].value, '5');
+    const closed = click('Run batch');
+    await click('Close');
+    finish();
+    await closed;
+    assert.equal(calls.length, 7);
+    assert.equal(find('select').length, 0);
   } finally { Object.assign(globalThis, saved); }
 });

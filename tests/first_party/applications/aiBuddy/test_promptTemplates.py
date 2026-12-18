@@ -941,5 +941,125 @@ def test_laboratory_replays_submission_without_consuming_output_pause(makeHarnes
     assert h.providerPrompts() == ["DEVELOPER EDIT", "DEVELOPER EDIT"]
     assert replay["output"] == response and replay["optionsSource"] == "recorded"
     assert replay["options"]["temperature"] == 0.4
+    assert replay["metrics"]["contract"] == "aibuddy.inference-metrics@1"
+    assert replay["originalPreview"]["contract"] == record["resultContract"]
+    assert replay["preview"]["status"] == "parsed"
+    assert replay["preview"]["thinking"] == "experiment"
+    assert {action["tag"] for action in replay["preview"]["actions"]} == {"say", "remember"}
     assert h.state.snapshot() == before
     assert h.read("aiBuddy.debug.record.describe@1", {"id": identifier}) == record
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_laboratory_draft_is_transient_and_preserves_replay(makeHarness, legacy):
+    response = "<thinking>draft</thinking><say>ignored</say><remember>ignored</remember>"
+    base = {"temperature": 0.4, "seed": 12, "repeatPenalty": 1.1}
+    h = makeHarness(["<say>original</say>", response, response], settings={"providerOptions": base})
+    h.driver.setBreakBeforeInference(True)
+    h.run("hello")
+    h.driver.continueExecution()
+    h.settle()
+    identifier = h.outputPauses[-1]["inferenceId"]
+    record = h.read("aiBuddy.debug.record.describe@1", {"id": identifier})
+    if legacy:
+        record.pop("replayOptions")
+        _write_record(h, record)
+    before = h.state.snapshot()
+    assert h.read("aiBuddy.debug.laboratory.defaults@1", {}) == base
+    source = {"id": identifier, "submittedPromptSha256": record["submittedPromptSha256"]}
+    capability = "aiBuddy.debug.laboratory.experiment@1"
+    draft = {**source, "prompt": "  temporary\n", "overrides": {"temperature": 0, "seed": None, "maxTokens": 20}}
+    for invalid in ({"prompt": " "}, {"submittedPromptSha256": "stale"}, {"model": "other"}):
+        with pytest.raises(ValueError):
+            h.developer(capability, {**draft, **invalid})
+    for overrides in ({"topP": 1.1}, {"minP": -1}, {"topK": 0}, {"temperature": False}, {"seed": 1.2},
+                      {"timeoutSeconds": 0}, {"repeatPenalty": 0}, {"maxTokens": -1},
+                      {"chatTemplateKwargs": {}}, {"reasoningEffort": "high"}, {"stop": ["end"]}):
+        with pytest.raises(ValueError):
+            h.developer(capability, {**draft, "overrides": overrides})
+    replay = "aiBuddy.debug.laboratory.replay@1"
+    with pytest.raises(ValueError):
+        h.developer(replay, draft)
+    result = h.developer(capability, draft)
+    assert result["output"] == response
+    assert result["optionsSource"] == ("current" if legacy else "recorded")
+    assert result["preview"]["status"] == "parsed"
+    assert result["controls"] == {"temperature": 0, "maxTokens": 20, "repeatPenalty": 1.1}
+    assert h.developer(replay, source)["controls"] == base
+    assert h.providerPrompts() == [record["submittedPrompt"], draft["prompt"], record["submittedPrompt"]]
+    assert not h.spoken
+    assert h.state.snapshot() == before
+    assert h.read("aiBuddy.debug.record.describe@1", {"id": identifier}) == record
+
+
+def test_laboratory_preview_uses_historical_offers_without_application(makeHarness, tmp_path):
+    settings = override(tmp_path, parts={"action.say": []})
+    output = "<thinking>draft</thinking><say>hidden</say><remember>temporary</remember>"
+    h = makeHarness(["<remember>source</remember>", output], settings=settings)
+    h.driver.setBreakBeforeInference(True)
+    h.run("hello")
+    h.driver.continueExecution()
+    h.settle()
+    identifier = h.outputPauses[-1]["inferenceId"]
+    record = h.read("aiBuddy.debug.record.describe@1", {"id": identifier})
+    before = h.state.snapshot()
+    result = h.developer("aiBuddy.debug.laboratory.experiment@1", {
+        "id": identifier, "submittedPromptSha256": record["submittedPromptSha256"],
+        "prompt": "Please use <say>.", "overrides": {},
+    })
+    preview = result["preview"]
+    assert result["output"] == output
+    assert "say-not-offered-ignored" in preview["warnings"]
+    actions = {action["tag"]: action for action in preview["actions"]}
+    assert actions["say"]["ignoredBecause"] == "Not offered"
+    assert actions["remember"]["ignoredBecause"] is None
+    assert not h.spoken and h.state.snapshot() == before
+
+
+def test_laboratory_preview_parser_contract_and_invalid_output(engine):
+    record = {"resultContract": engine.RESULT_CONTRACT, "acceptedUnchecked": True}
+    invalid = engine._previewResult(record, "<say>invalid</say>", "task")
+    assert invalid["status"] == "invalid" and not invalid["actions"]
+    assert "thinking" in invalid["error"]
+    legacy = engine._previewResult({}, "<say>legacy</say><remember>", "task")
+    assert legacy["contract"] == engine.LEGACY_RESULT_CONTRACT
+    assert legacy["actions"] == [{"tag": "say", "value": "legacy", "ignoredBecause": None}]
+    assert "unclosed-remember-ignored" in legacy["warnings"]
+    unavailable = engine._previewResult({"resultContract": "future"}, "raw", "task")
+    assert unavailable["status"] == "unavailable" and not unavailable["actions"]
+
+
+def test_laboratory_preview_restricts_passive_proactive_and_game_actions(engine):
+    record = {"resultContract": engine.RESULT_CONTRACT,
+              "rendering": {"contract": engine.RENDER_CONTRACT, "offeredActions": ["react", "stop", "flag"]},
+              "inputs": {"recallOffered": False, "gameMovesAvailable": True}}
+    output = ("<thinking><say>not an action</say></thinking><react>idea</react><stop/>"
+              "<flag>A1</flag><reveal>B1</reveal><continue/>")
+
+    def reasons(kind):
+        result = engine._previewResult(record, output, kind)
+        assert result["status"] == "parsed"
+        return {action["tag"]: action["ignoredBecause"] for action in result["actions"]}
+
+    active = reasons("task")
+    assert "say" not in active and active["flag"] is None and active["reveal"]
+    assert active["react"] and active["continue"] and active["stop"] is None
+    passive = reasons("memory-processing")
+    assert passive["react"] is None and passive["stop"] and passive["flag"]
+    proactive = reasons("initiate-conversation")
+    assert proactive["stop"] and proactive["flag"]
+
+
+def test_laboratory_counts_are_reported_separately_and_exclude_private_metadata(engine):
+    metadata = {
+        "usage": {"prompt_tokens": 0, "completion_tokens": 8, "total_tokens": 8, "extra": "hidden"},
+        "timings": {"predicted_n": 7, "predicted_ms": 500},
+        "llamaCppReasoning": {"content": "private"},
+    }
+    assert engine._laboratoryUsage(metadata) == {"prompt_tokens": 0, "completion_tokens": 8, "total_tokens": 8}
+    metrics = engine._inferenceMetrics(metadata, 0, "reasoning")
+    assert metrics["firstGenerationNs"] == 0 and metrics["tokensPerSecond"] == 14
+    assert metrics["generatedTokens"] == 7 and "private" not in repr(metrics)
+    for usage in (None, [], {"prompt_tokens": False, "completion_tokens": -1, "total_tokens": 1.5},
+                  {"total_tokens": 2**53}):
+        assert engine._laboratoryUsage({"usage": usage}) == {}
