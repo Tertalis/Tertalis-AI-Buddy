@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/panels/records.mjs ; version: 6
+// file: first-party/applications/aiBuddy/pack/ui/panels/records.mjs ; version: 7
 import {h, replace} from '../dom.mjs';
 import {inferencePerformance, pretty, recordView} from '../model.mjs';
 import {act} from './common.mjs';
@@ -52,9 +52,33 @@ export function validateExperiment(data, record) {
   if (typeof data.prompt !== 'string' || !data.prompt.trim()) throw new Error('Experiment prompt is empty.');
   validateControls(data.controls);
   validateCount(data.count);
+  if (data.experimentalModel !== undefined && (typeof data.experimentalModel !== 'string'
+      || !data.experimentalModel.trim())) throw new Error('Invalid experiment model.');
 }
 
-function experimentEditor(record, base, run, batch, stop, status, busy) {
+function experimentEditor(session, record, base, run, batch, stop, status, busy) {
+  const model = h('select', {title: 'Experimental model'});
+  const modelRow = h('div', {});
+  let names = [];
+  function choose(name) {
+    const models = name && !names.includes(name) ? [name, ...names] : names;
+    replace(model, h('option', {value: ''}, 'Original model'),
+      ...models.map(value => h('option', {value}, value)));
+    model.value = name || '';
+    replace(modelRow, models.length ? h('label', {}, 'Model ', model) : null,
+      models.length ? h('div', {class: 'note'},
+        'Another model reloads the shared server. The selected profile is restored after each run.') : null);
+  }
+  const listModels = h('button', {onClick: async () => {
+    busy(true);
+    try {
+      const info = await act(session, status, 'aiBuddy.read', {capability: 'aiBuddy.debug.llm.describe@1'});
+      names = info.models.map(item => item.name);
+      choose(model.value);
+      if (!names.length) status.textContent = 'Model selection requires a managed llama.cpp catalog.';
+    } catch { /* The read reports errors in the editor. */ }
+    finally { busy(false); }
+  }}, 'List models');
   const prompt = h('textarea', {class: 'code', rows: 10, spellcheck: false,
     style: 'display:block;width:100%;box-sizing:border-box'});
   const inputs = controls.map(([key, label, min, max, integer]) => {
@@ -64,7 +88,8 @@ function experimentEditor(record, base, run, batch, stop, status, busy) {
   });
   const count = h('input', {type: 'number', min: 1, max: maxRuns, step: 1, style: 'width:5em'});
   let sourceText;
-  function populate(text, values, repeats) {
+  function populate(text, values, repeats, target) {
+    choose(target);
     sourceText = text;
     prompt.value = text;
     count.value = repeats;
@@ -72,6 +97,8 @@ function experimentEditor(record, base, run, batch, stop, status, busy) {
   }
   const reset = () => populate(record.submittedPrompt, base, 3);
   reset();
+  if (record.savedCount) count.value = record.savedCount;
+  if (record.experimentalModel) choose(record.experimentalModel);
   function snapshot() {
     if (!prompt.value.trim()) throw new Error('Enter a prompt before running.');
     const values = {};
@@ -81,15 +108,16 @@ function experimentEditor(record, base, run, batch, stop, status, busy) {
     }
     validateControls(values);
     const text = prompt.value === sourceText.replace(/\r\n?/g, '\n') ? sourceText : prompt.value;
-    return {format: 'aiBuddy.experiment@1', source: sourceOf(record), prompt: text, controls: values};
+    return {format: 'aiBuddy.experiment@1', source: sourceOf(record), prompt: text, controls: values,
+      snapshot: record.snapshot, experimentalModel: model.value || undefined};
   }
   function draft() {
     const data = snapshot();
     const overrides = {};
     for (const [key, value] of Object.entries(data.controls)) {
-      if (value !== (base[key] ?? null)) overrides[key] = value;
+      if (record.snapshot || value !== (base[key] ?? null)) overrides[key] = value;
     }
-    return {prompt: data.prompt, overrides};
+    return {prompt: data.prompt, overrides, ...(data.experimentalModel ? {experimentalModel: data.experimentalModel} : {})};
   }
   const repetitions = () => validateCount(count.valueAsNumber);
   const file = h('input', {type: 'file', accept: '.json,application/json', hidden: true});
@@ -109,7 +137,7 @@ function experimentEditor(record, base, run, batch, stop, status, busy) {
     try {
       const data = JSON.parse(await selected.text());
       validateExperiment(data, record);
-      populate(data.prompt, data.controls, data.count);
+      populate(data.prompt, data.controls, data.count, data.experimentalModel);
       status.className = 'note'; status.textContent = 'Loaded ' + selected.name + '. Review before running.';
     } catch (error) { status.className = 'error'; status.textContent = error.message; }
     finally { busy(false); }
@@ -118,11 +146,12 @@ function experimentEditor(record, base, run, batch, stop, status, busy) {
     h('label', {}, 'Experimental prompt', prompt),
     h('div', {class: 'row'}, ...inputs.map(({label, field}) => h('label', {}, label, field))),
     h('div', {class: 'note'}, 'Blank uses the provider default. Repeat penalty and timeout must be positive.'),
+    h('div', {class: 'row'}, listModels, modelRow),
     h('div', {class: 'row'}, run, resetButton, save, load, file),
     h('div', {class: 'row'}, h('label', {}, 'Runs (1-50) ', count), batch, stop),
     h('div', {class: 'note'}, 'Files contain plain text. Stop waits for the current request to finish.'));
   function lock(value) {
-    for (const field of [prompt, count, save, load, resetButton, ...inputs.map(input => input.field)]) {
+    for (const field of [prompt, count, save, load, model, listModels, resetButton, ...inputs.map(input => input.field)]) {
       field.disabled = value;
     }
   }
@@ -138,7 +167,7 @@ function interpretation(preview) {
     h('h3', {}, heading + ' \u00b7 ' + contract),
     error ? h('div', {class: 'error'}, error) : null,
     status === 'parsed' ? h('div', {class: 'note'},
-      'Uses the original inference permissions, even for edited prompts. No actions run. ',
+      'Uses captured permissions, even for edited prompts. No actions run. ',
       'Passing this check does not guarantee execution. State and resource limits still apply.') : null,
     preview.nativeArtifacts ? h('div', {class: 'note'}, 'Native reasoning artifacts detected.') : null,
     status === 'parsed' && !actions.length ? h('div', {}, 'No commands found.') : null,
@@ -150,15 +179,15 @@ function interpretation(preview) {
 
 function comparison(record) {
   const element = h('div', {});
-  const original = {name: 'Original generation', prompt: record.submittedPrompt, output: record.generatedOutput,
+  const original = {model: record.model, name: 'Original generation', prompt: record.submittedPrompt, output: record.generatedOutput,
     metrics: record.metrics, options: record.replayOptions, optionsSource: 'recorded'};
-  const runs = [original];
+  const runs = record.snapshot ? [] : [original];
   const expanded = new Set(['Raw responses']);
   let left = 0;
   let right = 0;
 
   function clear() {
-    runs.length = 1;
+    runs.length = record.snapshot ? 0 : 1;
     left = right = 0;
     delete original.preview;
     replace(element);
@@ -173,18 +202,19 @@ function comparison(record) {
 
   function exportResults() {
     try {
-      download(record.id + '-results.json', {format: 'aiBuddy.results@1', source: sourceOf(record), runs});
+      download(record.id + '-results.json', {format: 'aiBuddy.results@1', source: sourceOf(record), snapshot: record.snapshot, runs});
       exportStatus.className = 'note'; exportStatus.textContent = 'Results download requested.';
     } catch (error) { exportStatus.className = 'error'; exportStatus.textContent = error.message; }
   }
   const exportStatus = h('span', {class: 'note', role: 'status'});
   function render() {
     exportStatus.textContent = '';
-    const pair = [runs[left], runs[right]];
+    const pair = runs.length === 1 ? [runs[0]] : [runs[left], runs[right]];
     const count = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : '\u2014';
     const row = (label, read) => h('tr', {}, h('th', {scope: 'row'}, label), ...pair.map(run => h('td', {}, read(run))));
     const text = value => h('pre', {style: 'overflow-wrap:anywhere'}, value ?? '\u2014');
-    const columns = read => h('div', {style: 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px'},
+    const columns = read => h('div', {
+      style: 'display:grid;grid-template-columns:repeat(' + pair.length + ',minmax(0,1fr));gap:12px'},
       ...pair.map(run => h('div', {style: 'min-width:0;overflow-wrap:anywhere'}, read(run))));
     const section = (name, read) => {
       const details = h('details', {open: expanded.has(name)}, h('summary', {}, name), columns(read));
@@ -195,14 +225,15 @@ function comparison(record) {
       return details;
     };
     replace(element,
-      h('h3', {}, 'Compare runs'),
+      h('h3', {}, pair.length === 1 ? 'First run' : 'Compare runs'),
       h('div', {class: 'row'}, picker('A', left, index => { left = index; }),
-        picker('B', right, index => { right = index; }), h('button', {onClick: exportResults}, 'Export results'),
+        pair.length > 1 ? picker('B', right, index => { right = index; }) : null, h('button', {onClick: exportResults}, 'Export results'),
         h('button', {onClick: clear}, 'Clear runs'), exportStatus),
       h('div', {style: 'overflow-x:auto'}, h('table', {},
         h('thead', {}, h('tr', {}, h('th', {}, 'Metric'), h('th', {}, 'A \u00b7 ' + pair[0].name),
-          h('th', {}, 'B \u00b7 ' + pair[1].name))),
+          pair[1] ? h('th', {}, 'B \u00b7 ' + pair[1].name) : null)),
         h('tbody', {},
+          row('Model', run => run.model ?? 'Server default'),
           row('Prompt tokens', run => count(run.usage?.prompt_tokens)),
           row('Completion tokens', run => count(run.usage?.completion_tokens)),
           row('Total tokens', run => count(run.usage?.total_tokens)),
@@ -224,14 +255,14 @@ function comparison(record) {
     const {originalPreview, ...run} = response;
     original.preview = originalPreview;
     right = runs.length;
-    runs.push({...run, prompt, name: (edited ? 'Experiment ' : 'Replay ') + right});
+    runs.push({...run, prompt, name: (edited ? 'Experiment ' : 'Replay ') + (record.snapshot ? right + 1 : right)});
     render();
   }
   return {element, add};
 }
 
 function laboratory(session, record, current) {
-  if (record.id?.[0] !== 'i' || typeof record.generatedOutput !== 'string'
+  if ((!record.snapshot && (record.id?.[0] !== 'i' || typeof record.generatedOutput !== 'string'))
       || typeof record.submittedPrompt !== 'string' || !record.submittedPromptSha256) return null;
   const replay = h('button', {}, 'Replay submitted prompt');
   const edit = h('button', {}, 'Edit experiment');
@@ -261,14 +292,16 @@ function laboratory(session, record, current) {
     const active = () => current() && (!attached || editor.isConnected);
     try {
       const total = repetitions ? repetitions() : 1;
-      const payload = {id: record.id, submittedPromptSha256: record.submittedPromptSha256};
+      const payload = record.snapshot ? {snapshot: record.snapshot}
+        : {id: record.id, submittedPromptSha256: record.submittedPromptSha256};
       if (draft) Object.assign(payload, draft());
       stop.hidden = total === 1;
       stop.disabled = false;
       while (active() && !stopping && completed < total) {
         status.textContent = 'Running ' + (completed + 1) + ' of ' + total + '...';
         const response = await act(session, null, 'aiBuddy.intervene', {
-          capability: draft ? 'aiBuddy.debug.laboratory.experiment@1' : 'aiBuddy.debug.laboratory.replay@1',
+          capability: record.snapshot ? 'aiBuddy.debug.laboratory.runSnapshot@1'
+            : draft ? 'aiBuddy.debug.laboratory.experiment@1' : 'aiBuddy.debug.laboratory.replay@1',
           payload,
         });
         if (!active()) return;
@@ -284,14 +317,14 @@ function laboratory(session, record, current) {
     } finally { stop.hidden = true; busy(false); }
   }
   replay.addEventListener('click', () => generate(null));
-  edit.addEventListener('click', async () => {
+  async function startEditor() {
     busy(true);
     try {
       const base = record.replayOptions ?? await act(session, status, 'aiBuddy.read', {
         capability: 'aiBuddy.debug.laboratory.defaults@1', payload: {},
       });
       if (!current()) return;
-      fields = experimentEditor(record, base, run, batch, stop, status, busy);
+      fields = experimentEditor(session, record, base, run, batch, stop, status, busy);
       const {element, draft, repetitions} = fields;
       batch.addEventListener('click', () => generate(draft, repetitions));
       run.addEventListener('click', () => generate(draft));
@@ -299,14 +332,103 @@ function laboratory(session, record, current) {
       edit.hidden = true;
     } catch { /* The status reports the failed read. Allow retry. */ }
     finally { busy(false); }
-  });
-  return h('div', {}, h('h3', {}, 'Inference Laboratory'),
+  }
+  edit.addEventListener('click', startEditor);
+  if (record.snapshot) startEditor();
+  return h('div', {}, h('h3', {}, record.snapshot ? 'Captured experiment' : 'Inference Laboratory'),
     h('div', {}, record.provider + ' / ' + (record.model ?? 'external server default')),
-    h('div', {class: 'note'}, record.replayOptions == null
+    h('div', {class: 'note'}, record.snapshot
+      ? 'Captured prompt and permissions. Later changes to Buddy do not refresh this draft.'
+      : record.replayOptions == null
       ? 'Recorded options unavailable. Replay and experiments start from current settings.'
       : 'Replay and experiments start from recorded settings.'),
-    h('div', {class: 'note'}, 'Responses are parsed only. Closing the record discards the draft and all runs.'),
-    h('div', {class: 'row'}, replay, edit), editor, status, results.element);
+    h('div', {class: 'note'}, 'Responses are parsed only. Closing discards the draft and all runs.'),
+    record.snapshot ? null : h('div', {class: 'row'}, replay, edit), editor, status, results.element);
+}
+
+function snapshotRecord(snapshot, prompt, values, savedCount) {
+  return {id: 'snapshot', snapshot, submittedPrompt: prompt, submittedPromptSha256: snapshot.digest,
+    provider: snapshot.provider, model: snapshot.model, replayOptions: values, savedCount};
+}
+
+export function laboratoryPanel(session, readDraft) {
+  const composer = h('input', {type: 'checkbox'});
+  const note = h('div', {class: 'note', role: 'status'});
+  const work = h('select', {}, h('option', {value: ''}, 'Current selection'));
+  const message = h('textarea', {rows: 3, placeholder: 'Hypothetical message to Buddy',
+    style: 'width:100%;box-sizing:border-box'});
+  const body = h('div', {});
+  const file = h('input', {type: 'file', accept: '.json,application/json', hidden: true});
+  let revision = 0;
+  let pending = false;
+  const refresh = h('button', {onClick: () => inspect({})}, 'List open work');
+  const capture = h('button', {onClick: () => inspect({workId: work.value || null})}, 'Preview work');
+  const simulate = h('button', {onClick: () => inspect({text: message.value})}, 'Preview message');
+  const load = h('button', {onClick: () => file.click()}, 'Open saved snapshot');
+  const close = h('button', {onClick: () => {
+    revision++;
+    replace(body);
+    close.hidden = true;
+    note.textContent = '';
+    lock(false);
+  }}, 'Close experiment');
+  close.hidden = true;
+  function lock(value) {
+    for (const control of [refresh, capture, simulate, load, work, message, composer]) control.disabled = value;
+  }
+  function show(record, label, evidence) {
+    const mine = ++revision;
+    close.hidden = false;
+    note.className = 'note';
+    note.textContent = label;
+    replace(body, evidence ? h('details', {}, h('summary', {}, 'Retrieval and composition evidence'),
+      h('pre', {}, pretty(evidence))) : null, laboratory(session, record, () => revision === mine));
+  }
+  async function inspect(payload) {
+    if (pending || !close.hidden) return;
+    pending = true;
+    lock(true);
+    try {
+      if (composer.checked && Object.keys(payload).length) payload.composer = readDraft();
+      const data = await act(session, note, 'aiBuddy.read', {capability: 'aiBuddy.debug.laboratory.source@1', payload});
+      if (data.openWork) {
+        replace(work, h('option', {value: ''}, 'Current selection'), ...data.openWork.map(item =>
+          h('option', {value: item.id}, item.id + ' / ' + item.kind + ' / ' + (item.purpose || item.state))));
+        note.textContent = data.openWork.length + ' open work items.';
+      } else if (!data.available) note.textContent = data.reason;
+      else show(snapshotRecord(data.snapshot, data.prompt, data.controls),
+        (data.workId || 'Hypothetical input') + ' / ' + data.observedAt
+          + (data.snapshot.composerDraft ? ' / Composer draft' : ' / Active configuration'),
+        {configurationSha256: data.configurationSha256, inputs: data.inputs, rendering: data.rendering});
+    } catch (error) { note.className = 'error'; note.textContent = error.message || error.code; }
+    finally { pending = false; lock(!close.hidden); }
+  }
+  file.addEventListener('change', async () => {
+    const selected = file.files?.[0];
+    file.value = '';
+    if (!selected || pending || !close.hidden) return;
+    pending = true;
+    lock(true);
+    try {
+      const data = JSON.parse(await selected.text());
+      if (typeof data?.snapshot?.digest !== 'string' || !/^[a-f0-9]{64}$/.test(data.snapshot.digest)
+          || typeof data.snapshot.provider !== 'string' || !Array.isArray(data.snapshot.offered)
+          || typeof data.snapshot.kind !== 'string' || typeof data.snapshot.recall !== 'boolean'
+          || typeof data.snapshot.moves !== 'boolean') {
+        throw new Error('Choose a saved snapshot experiment. Historical drafts open in their original record.');
+      }
+      const record = snapshotRecord(data.snapshot, data.prompt, data.controls, data.count);
+      validateExperiment(data, record);
+      record.experimentalModel = data.experimentalModel;
+      show(record, 'Saved snapshot / ' + selected.name + ' / permissions from file', data.snapshot);
+    } catch (error) { note.className = 'error'; note.textContent = error.message; }
+    finally { pending = false; lock(!close.hidden); }
+  });
+  return h('section', {}, h('h2', {}, 'Inference Laboratory'),
+    h('div', {class: 'note'}, 'Preview fresh work or try a message without sending it. Preview never calls a model.'),
+    readDraft ? h('label', {}, composer, ' Use unapplied Prompt Composer draft') : null,
+    h('div', {class: 'row'}, refresh, work, capture), message,
+    h('div', {class: 'row'}, simulate, load, file, close), note, body);
 }
 
 /**

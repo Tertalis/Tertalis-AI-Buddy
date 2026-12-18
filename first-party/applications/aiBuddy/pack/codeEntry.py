@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 24
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 25
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H, rule-based Minesweeper).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -3739,6 +3739,10 @@ def previewPrompt(ctx, payload):
 
 def previewPromptComposer(ctx, payload):
     """Validate a draft and freshly render actual committed context with it."""
+    return _previewComposerRequest(ctx, payload)
+
+
+def _previewComposerRequest(ctx, payload, *, hypothetical=None):
     active, payload = _composerRequest(ctx, payload, preview=True)
     candidate = _composePromptBundle(_diskPromptBundle(active), payload["overrides"])
     _validatePromptCandidate(candidate)
@@ -3750,7 +3754,8 @@ def previewPromptComposer(ctx, payload):
     candidate.activationToken = None
     token = _PROMPT_RENDER_OVERRIDE.set(candidate)
     try:
-        return _previewPrompt(ctx, payload.get("workId"), draft=candidate, active=active)
+        return _previewPrompt(ctx, payload.get("workId"), draft=candidate, active=active,
+                              hypothetical=hypothetical)
     finally:
         _PROMPT_RENDER_OVERRIDE.reset(token)
 
@@ -3759,11 +3764,47 @@ def _previewWorkList(view):
     return [{key: work[key] for key in ("id", "kind", "state", "purpose")} for work in _openWork(view)]
 
 
-def _previewPrompt(ctx, workId, *, draft=None, active=None):
+class _InputPreview:
+    """Overlay one hypothetical experience and its work on a read-only committed view."""
+
+    def __init__(self, view, text, now):
+        self._view = view
+        self._values = {}
+        sequence = _SEQUENCES["experience"][0]
+        number = _load(view, sequence, 0) + 1
+        identifier, address = _itemAddress("experience", number)
+        self._values[sequence] = number
+        self._values[address] = {"id": identifier, "kind": "user-message", "text": text,
+                                 "receivedAt": now, "source": "laboratory"}
+        work = next((item for item in _openWork(view) if item["category"] == "user-input"
+                     and item["state"] in ("pending", "in-progress")), None)
+        if work is None:
+            sequence = _SEQUENCES["work"][0]
+            number = _load(view, sequence, 0) + 1
+            workId, _ = _itemAddress("work", number)
+            self._values[sequence] = number
+            self._values[_WORK_OPEN] = [*_load(view, _WORK_OPEN, []), workId]
+            work = _workDefaults({"id": workId, "kind": "process-user-input", "state": "pending", "createdAt": now})
+        else:
+            work = {**work, "amendments": [*work["amendments"],
+                    {"experienceId": identifier, "at": now, "afterStart": bool(work["steps"])}]}
+        self.workId = work["id"]
+        self._values[_addressOf(self.workId)] = {**work, "inputExperienceIds": [*work["inputExperienceIds"], identifier]}
+
+    def load(self, address):
+        if address in self._values:
+            return self._values[address]
+        return self._view.load(address)
+
+
+def _previewPrompt(ctx, workId, *, draft=None, active=None, hypothetical=None, fresh=False):
     if workId is not None and (type(workId) is not str or not workId):
         raise ValueError("workId must identify open work.")
     view = ctx.memory
     now = _now({})
+    if hypothetical is not None:
+        view = _InputPreview(view, hypothetical, now)
+        workId = view.workId
     workList = _openWork(view)
     base = {
         "observedAt": now,
@@ -3785,7 +3826,7 @@ def _previewPrompt(ctx, workId, *, draft=None, active=None):
     # instead asks what a hypothetical fresh rendering of that work looks like.
     if workId is None:
         last = _reofferedInference(view, now)
-        if last is not None and draft is None:
+        if last is not None and draft is None and not fresh:
             prompt = last.get("submittedPrompt", last["prompt"]) if last["state"] == "generated" else last["prompt"]
             return textResult(
                 prompt, last.get("rendering"), mode="frozen", workId=last["workId"], inferenceId=last["id"],
@@ -5804,12 +5845,70 @@ def _laboratoryUsage(metadata):
     return counts
 
 
+def laboratorySource(ctx, payload):
+    """List actual work or capture one fresh rendering without reserving any state."""
+    _requirePayload(payload)
+    if not payload:
+        return {"openWork": _previewWorkList(ctx.memory)}
+    if set(payload) - {"composer"} not in ({"workId"}, {"text"}):
+        raise ValueError("Select work or provide one hypothetical message.")
+    text = payload.get("text")
+    if "text" in payload and (type(text) is not str or not text.strip()):
+        raise ValueError("Enter a hypothetical message.")
+    if "composer" in payload:
+        composer = _requirePayload(payload["composer"], "expected", "overrides")
+        if set(composer) != {"expected", "overrides"}:
+            raise ValueError("Unexpected Laboratory composer fields.")
+        preview = _previewComposerRequest(ctx, {**composer, "workId": payload.get("workId")}, hypothetical=text)
+    else:
+        preview = _previewPrompt(ctx, payload.get("workId"), hypothetical=text, fresh=True)
+    if not preview["available"]:
+        return {"available": False, "reason": preview["reason"]}
+    settings = _settings(ctx)
+    configuration = preview.get("draftConfiguration", preview["activeConfiguration"])
+    inputs = preview["inputs"]
+    rendering = preview["rendering"]
+    # Only the parser's historical evidence crosses back into a generation request.
+    evidence = {"kind": preview["workKind"], "offered": rendering["offeredActions"],
+                "recall": inputs.get("recallOffered", True), "moves": inputs.get("gameMovesAvailable", False),
+                "provider": settings["providerName"], "model": _selectedModel(ctx, ctx.memory),
+                "policy": settings["nativeReasoning"], "contract": RESULT_CONTRACT,
+                "composerDraft": "composer" in payload, "digest": preview["promptSha256"], "observedAt": preview["observedAt"],
+                "workId": preview["workId"] if text is None else None,
+                "configurationSha256": configuration["configurationSha256"]}
+    return {"available": True, "prompt": preview["prompt"], "snapshot": evidence,
+            "controls": _labControls(settings["providerOptions"]), "observedAt": preview["observedAt"],
+            "workId": preview["workId"] if text is None else None, "inputs": inputs, "rendering": rendering,
+            "configurationSha256": configuration["configurationSha256"]}
+
+
+def runLaboratorySnapshot(ctx, payload):
+    """Browser-supplied evidence affects preview labels only, never provider configuration or actions."""
+    snapshot = _requirePayload(payload, "snapshot", "prompt", "overrides")["snapshot"]
+    if set(payload) - {"experimentalModel"} != {"snapshot", "prompt", "overrides"} or not isinstance(snapshot, dict):
+        raise ValueError("Invalid snapshot request.")
+    offered = snapshot.get("offered")
+    if (not isinstance(snapshot.get("digest"), str) or not re.fullmatch(r"[a-f0-9]{64}", snapshot["digest"])
+            or snapshot.get("contract") != RESULT_CONTRACT or type(snapshot.get("kind")) is not str
+            or snapshot["kind"] not in ACTIVITIES or not isinstance(offered, list)
+            or not all(type(tag) is str for tag in offered)
+            or type(snapshot.get("recall")) is not bool or type(snapshot.get("moves")) is not bool
+            or "model" not in snapshot or snapshot.get("policy") != _settings(ctx)["nativeReasoning"]):
+        raise ValueError("Invalid or incompatible Laboratory snapshot. Capture a new prompt.")
+    record = {"provider": snapshot.get("provider"), "model": snapshot["model"], "purpose": snapshot["kind"],
+              "resultContract": RESULT_CONTRACT, "rendering": {"contract": RENDER_CONTRACT, "offeredActions": offered},
+              "inputs": {"recallOffered": snapshot["recall"], "gameMovesAvailable": snapshot["moves"]}}
+    return _generateLaboratory(ctx, record, payload, edited=True)
+
+
 def _runLaboratory(ctx, payload, *, edited):
     identifier = _requirePayload(payload, "id")["id"]
     address = _addressOf(identifier)
     fields = {"id", "submittedPromptSha256"}
     if edited:
         fields.update(("prompt", "overrides"))
+        if "experimentalModel" in payload:
+            fields.add("experimentalModel")
     if identifier[0] != "i" or set(payload) != fields:
         raise ValueError("Invalid Laboratory request fields or inference ID.")
     record = _load(ctx.memory, address) or {}
@@ -5818,10 +5917,24 @@ def _runLaboratory(ctx, payload, *, edited):
             or record.get("submittedPromptSha256") != _sha256(prompt)
             or payload["submittedPromptSha256"] != record["submittedPromptSha256"]):
         raise ValueError("Submission unavailable or changed. Reopen the inference.")
+    return _generateLaboratory(ctx, record, payload, edited=edited)
+
+
+def _generateLaboratory(ctx, record, payload, *, edited):
+    prompt = record.get("submittedPrompt")
     settings = _settings(ctx)
     provider = settings["providerName"]
-    model = _selectedModel(ctx, ctx.memory)
-    if record.get("provider") != provider or "model" not in record or record["model"] != model:
+    selected = _selectedModel(ctx, ctx.memory)
+    catalog = _managedModels(ctx)
+    managed = catalog is not None
+    if record.get("provider") != provider or "model" not in record:
+        raise ValueError("Select the original provider before replaying.")
+    model = selected
+    if edited and "experimentalModel" in payload:
+        model = payload["experimentalModel"]
+        if not managed or type(model) is not str or model not in catalog:
+            raise ValueError("Select a model from the managed catalog.")
+    elif record["model"] != selected:
         raise ValueError("Select the original provider and model before replaying.")
     options = record.get("replayOptions")
     if options is None:
@@ -5833,13 +5946,11 @@ def _runLaboratory(ctx, payload, *, edited):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Experimental prompt must contain text.")
         options = _experimentOptions(options, payload["overrides"])
-    managed = _managedModels(ctx) is not None
     if managed:
         llama = ctx.config["llamaCpp"]
         entry = llama["models"][model]
         if settings["nativeReasoning"] == "off" and entry.get("serverReasoning", llama.get("serverReasoning")) == "on":
             raise ValueError("Selected model explicitly enables server reasoning.")
-        _ensureModel(ctx, provider, model)
 
     firstNs = firstKind = None
 
@@ -5854,13 +5965,22 @@ def _runLaboratory(ctx, payload, *, edited):
             firstNs = max(0, time.monotonic_ns() - startedNs)
             firstKind = "reasoning" if hasReasoning else "content"
 
-    startedNs = time.monotonic_ns()
-    result = ctx.llm.run(
-        providerName=provider, model=model, providerOptions=copy.deepcopy(options),
-        query=LlmQuery(formatId="text/plain", payload=prompt),
-        streamObserver=observe,
-        **({"context": FreshContext()} if managed else {}),
-    )
+    try:
+        if managed:
+            _ensureModel(ctx, provider, model)
+        startedNs = time.monotonic_ns()
+        result = ctx.llm.run(
+            providerName=provider, model=model, providerOptions=copy.deepcopy(options),
+            query=LlmQuery(formatId="text/plain", payload=prompt),
+            streamObserver=observe,
+            **({"context": FreshContext()} if managed else {}),
+        )
+    finally:
+        if managed and model != selected:
+            try:
+                _ensureModel(ctx, provider, selected)
+            except Exception as error:
+                raise RuntimeError(f"Could not restore Buddy's managed model {selected!r}: {error}") from error
     kind = record.get("purpose")
     if kind == "continuation" or not kind:
         # Continuations may belong to proactive work. Only read the immutable work type.
@@ -5869,10 +5989,10 @@ def _runLaboratory(ctx, payload, *, edited):
         if isinstance(workId, str) and re.fullmatch(r"w[0-9]{6}", workId):
             work = _load(ctx.memory, _addressOf(workId)) or {}
             kind = work.get("kind")
-    return {"id": identifier, "provider": provider, "model": model,
+    return {"id": record.get("id"), "provider": provider, "model": model,
             "metrics": _inferenceMetrics(result.providerMetadata, firstNs, firstKind),
             "usage": _laboratoryUsage(result.providerMetadata),
-            "originalPreview": _previewResult(record, record["generatedOutput"], kind),
+            "originalPreview": _previewResult(record, record["generatedOutput"], kind) if "id" in record else None,
             "preview": _previewResult(record, result.rawText, kind),
             "controls": _labControls(options),
             "optionsSource": "current" if record.get("replayOptions") is None else "recorded",
@@ -6423,6 +6543,8 @@ CAPABILITIES = {
     "aiBuddy.debug.prompt.replace@1": replacePrompt,
     "aiBuddy.debug.laboratory.replay@1": replayInference,
     "aiBuddy.debug.laboratory.defaults@1": laboratoryDefaults,
+    "aiBuddy.debug.laboratory.source@1": laboratorySource,
+    "aiBuddy.debug.laboratory.runSnapshot@1": runLaboratorySnapshot,
     "aiBuddy.debug.laboratory.experiment@1": experimentInference,
     "aiBuddy.debug.prompt.describe@1": describePromptConfiguration,
     "aiBuddy.debug.prompt.preview@1": previewPrompt,

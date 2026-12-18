@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/panels/promptComposer.mjs ; version: 2
+// file: first-party/applications/aiBuddy/pack/ui/panels/promptComposer.mjs ; version: 3
 import {h, replace} from '../dom.mjs';
 import {pretty} from '../model.mjs';
 import {act} from './common.mjs';
@@ -60,7 +60,7 @@ const activeIdentity = value => Object.fromEntries(
   ['applicationRunId', 'configurationSha256', 'revision', 'activationToken'].map(key => [key, value[key]]));
 
 /** The draft lives in this page only. Nothing writes files; only Apply is a Job. */
-export function promptComposer(session) {
+export function promptComposer(session, provideDraft) {
   let snapshot = null, draft = null, group = 'templates', name = 'active';
   let busy = false, stale = false, rawDirty = false, rawText = '', rawInput = null, visual = null;
   let workId = '', workList = [], sourceInfo = null, resetButton = null;
@@ -429,6 +429,12 @@ export function promptComposer(session) {
     if (busy) for (const control of body.querySelectorAll('input, textarea, select, button')) control.disabled = true;
     updateSummary();
   }
+  provideDraft?.(() => {
+    if (!snapshot) throw new Error('Load active definitions in Prompt Composer first.');
+    if (busy || pendingSave || stale) throw new Error('Finish or rebase the Composer draft first.');
+    if (rawDirty) throw new Error('Use JSON5 in draft or discard the unparsed text first.');
+    return structuredClone({expected: snapshot.identity, overrides: draft});
+  });
   draw();
   return root;
 }

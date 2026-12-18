@@ -384,3 +384,44 @@ columns intact. No comparison history is saved to Buddy.
 These are plaintext browser downloads that can contain sensitive prompts
 and responses. The viewer does not automatically save files or write
 experiments into Buddy's memory, prompt configuration or work queue.
+
+### Starting from current state
+
+The **Inference Laboratory** panel works without a historical inference.
+Use **Preview work** for a fresh rendering of the current selection, or
+**List open work** to choose a specific item. Deterministic work and work
+with no material to process may have no prompt. Preview does not create
+scheduled work, prepare an inference or consume a pause.
+
+**Preview message** renders a hypothetical user message with the actual
+retrieval and prompt builder. If user-input work is already open, the
+message joins that work in a temporary view. Preview does not send the
+message or simulate scheduling and lifecycle changes. Temporary identifiers
+in the evidence do not refer to newly committed records.
+
+To experiment with definitions, load and edit **Prompt Composer**, then
+check **Use unapplied Prompt Composer draft** before previewing. Finish
+parsing raw JSON5 edits first. The preview checks the draft against the
+active configuration and does not apply or save it. Expand **Retrieval and
+composition evidence** to inspect the inputs and configuration digest.
+
+Preview never calls the model. The first generation becomes comparison A.
+Edit and rerun against the same captured context, or close and capture again
+to refresh it. **Open saved snapshot** loads a downloaded experiment without
+requiring the original work to remain open. It restores the edited text,
+controls and captured permission evidence, not the underlying memory or
+Composer definitions. Evidence from a file describes that file only.
+
+### Trying a different model
+
+In either experiment editor, **List models** reads the managed llama.cpp
+catalog. Choose a model before starting a run or batch. Ordinary historical
+replay still uses the original selection. External servers retain their
+configured model. The Laboratory never writes Buddy's model selection.
+
+A different model can require two server reloads per run, including each
+batch iteration. The shared executor can delay Buddy. The Laboratory tries
+to restore the selected profile before returning, including on failure.
+A restoration failure stops the batch and reports an error. An unknown
+server state may require restarting the application. Generation latency
+excludes these reloads.

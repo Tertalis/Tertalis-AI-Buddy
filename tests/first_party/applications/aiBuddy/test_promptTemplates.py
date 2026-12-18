@@ -1063,3 +1063,105 @@ def test_laboratory_counts_are_reported_separately_and_exclude_private_metadata(
     for usage in (None, [], {"prompt_tokens": False, "completion_tokens": -1, "total_tokens": 1.5},
                   {"total_tokens": 2**53}):
         assert engine._laboratoryUsage({"usage": usage}) == {}
+
+
+@pytest.mark.parametrize("kind", ["task", "memory-processing", "salient-subjects"])
+def test_laboratory_fresh_source_matches_explicit_preview(makeHarness, engine, kind):
+    h = makeHarness([])
+    h.settle()
+    h.developer("aiBuddy.debug.memory.inject@1", {"text": "Remember the garden."})
+    workId = _establish_while_paused(h, engine, kind, purpose="Inspect garden")
+    before = h.state.snapshot()
+    source = "aiBuddy.debug.laboratory.source@1"
+    assert workId in [work["id"] for work in h.read(source, {})["openWork"]]
+    result = h.read(source, {"workId": workId})
+    expected = h.read("aiBuddy.debug.prompt.preview@1", {"workId": workId})
+    assert result["prompt"] == expected["prompt"]
+    assert result["snapshot"]["digest"] == expected["promptSha256"]
+    assert result["snapshot"]["offered"] == expected["rendering"]["offeredActions"]
+    assert result["inputs"] == expected["inputs"]
+    assert not h.providerPrompts() and h.state.snapshot() == before
+
+
+def test_laboratory_hypothetical_message_and_snapshot_are_isolated(makeHarness):
+    h = makeHarness(["<thinking>consider</thinking><say>hidden</say><remember>ignore</remember>"])
+    h.settle()
+    h.developer("aiBuddy.debug.memory.inject@1", {"text": "The garden contains lavender."})
+    source = "aiBuddy.debug.laboratory.source@1"
+    run = "aiBuddy.debug.laboratory.runSnapshot@1"
+    before = h.state.snapshot()
+    assert not h.read(source, {"workId": None})["available"]
+    result = h.read(source, {"text": "What is in the garden?"})
+    assert "What is in the garden?" in result["prompt"]
+    assert result["workId"] is None and result["snapshot"]["kind"] == "process-user-input"
+    assert result["inputs"]["automaticRetrieval"]["results"]
+    assert h.state.snapshot() == before and not h.providerPrompts()
+    payload = {"snapshot": result["snapshot"], "prompt": result["prompt"], "overrides": {}}
+    with pytest.raises(ValueError):
+        h.developer(run, {**payload, "snapshot": {**result["snapshot"], "model": "wrong"}})
+    with pytest.raises(ValueError):
+        h.developer(run, {**payload, "overrides": {"reasoningEffort": "high"}})
+    response = h.developer(run, payload)
+    assert response["preview"]["status"] == "parsed" and response["originalPreview"] is None
+    assert h.providerPrompts() == [result["prompt"]]
+    assert not h.spoken and h.state.snapshot() == before
+
+
+def test_laboratory_hypothetical_amendment_preserves_prepared_pause(makeHarness):
+    h = makeHarness([])
+    h.driver.setBreakBeforeInference(True)
+    h.run("existing message")
+    before = h.state.snapshot()
+    frozen = h.read("aiBuddy.debug.prompt.preview@1")
+    assert frozen["mode"] == "frozen"
+    result = h.read("aiBuddy.debug.laboratory.source@1", {"text": "additional hypothetical message"})
+    assert "existing message" in result["prompt"] and "additional hypothetical message" in result["prompt"]
+    assert h.read("aiBuddy.debug.prompt.preview@1") == frozen
+    assert h.state.snapshot() == before and not h.providerPrompts()
+
+
+def test_laboratory_composer_snapshot_keeps_active_configuration(makeHarness):
+    h = makeHarness([])
+    h.settle()
+    initial = _composer_snapshot(h)
+    before = h.state.snapshot()
+    request = _composer_payload(initial, parts={"introduction": "Unapplied laboratory intro", "action.say": []})
+    source = "aiBuddy.debug.laboratory.source@1"
+    result = h.read(source, {"text": "hypothetical", "composer": request})
+    assert "Unapplied laboratory intro" in result["prompt"]
+    assert result["snapshot"]["composerDraft"] and "say" not in result["snapshot"]["offered"]
+    assert result["configurationSha256"] != initial["identity"]["configurationSha256"]
+    active = h.read(source, {"text": "hypothetical"})
+    assert "Unapplied laboratory intro" not in active["prompt"]
+    assert active["configurationSha256"] == initial["identity"]["configurationSha256"]
+    assert _composer_snapshot(h) == initial and h.state.snapshot() == before and not h.providerPrompts()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_laboratory_model_override_restores_managed_profile(engine, monkeypatch, failure):
+    transitions = []
+    config = {"llamaCpp": {"manageServer": True, "models": {"buddy": {}, "trial": {}}, "defaultModel": "buddy"}}
+    memory = SimpleNamespace(load=lambda address: engine.MISSING)
+
+    def generate(**request):
+        assert request["model"] == "trial"
+        if failure:
+            raise RuntimeError("scripted failure")
+        return SimpleNamespace(rawText="<thinking>check</thinking><say>trial</say>", providerMetadata={})
+
+    ctx = SimpleNamespace(config=config, memory=memory, llm=SimpleNamespace(run=generate))
+    monkeypatch.setattr(engine, "_ensureModel", lambda ctx, provider, model: transitions.append(model))
+    settings = {"providerName": "llama.cpp", "nativeReasoning": "off", "providerOptions": {}}
+    monkeypatch.setattr(engine, "_settings", lambda ctx: settings)
+    record = {"provider": "llama.cpp", "model": "buddy", "purpose": "task", "resultContract": engine.RESULT_CONTRACT}
+    payload = {"prompt": "draft", "overrides": {}, "experimentalModel": "trial"}
+    with pytest.raises(ValueError, match="catalog"):
+        engine._generateLaboratory(ctx, record, {**payload, "experimentalModel": "unknown"}, edited=True)
+    assert not transitions
+    if failure:
+        with pytest.raises(RuntimeError, match="scripted failure"):
+            engine._generateLaboratory(ctx, record, payload, edited=True)
+    else:
+        assert engine._generateLaboratory(ctx, record, payload, edited=True)["model"] == "trial"
+    assert transitions == ["trial", "buddy"]
+    assert engine._selectedModel(ctx, memory) == "buddy"

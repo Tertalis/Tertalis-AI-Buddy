@@ -1,5 +1,5 @@
-// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 11
-import {recordViewer, validateExperiment} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/records.mjs';
+// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 12
+import {laboratoryPanel, recordViewer, validateExperiment} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/records.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sameDefinition, rebaseDraft, promptComposer} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/promptComposer.mjs';
@@ -480,5 +480,64 @@ test('Laboratory loads without generating, runs serially and stops on failure, s
     await closed;
     assert.equal(calls.length, 7);
     assert.equal(find('select').length, 0);
+  } finally { Object.assign(globalThis, saved); }
+});
+
+test('fresh Laboratory snapshots are inspected before running and compare only real generations', async () => {
+  const saved = installPanelDom();
+  try {
+    const calls = [];
+    const snapshot = {model: 'one', provider: 'llama', digest: 'a'.repeat(64), offered: ['say'],
+      kind: 'process-user-input', recall: true, moves: false};
+    const panel = laboratoryPanel({invoke: async (target, args) => {
+      calls.push([target, structuredClone(args)]);
+      if (target === 'aiBuddy.read') return {available: true, prompt: 'captured', snapshot, controls: {seed: 5}};
+      return {output: 'trial', options: {}, optionsSource: 'current'};
+    }});
+    const find = tag => panel.all(e => e.tag === tag);
+    const click = label => find('button').find(e => e.children.includes(label)).listeners.get('click')();
+    find('textarea')[0].value = 'hypothetical';
+    await click('Preview message');
+    assert.deepEqual(calls, [['aiBuddy.read', {capability: 'aiBuddy.debug.laboratory.source@1',
+      payload: {text: 'hypothetical'}}]]);
+    assert.equal(find('textarea')[1].value, 'captured');
+    find('textarea')[1].value = 'edited';
+    await click('Run experiment');
+    assert.equal(calls[1][1].capability, 'aiBuddy.debug.laboratory.runSnapshot@1');
+    assert.equal(calls[1][1].payload.prompt, 'edited');
+    assert.deepEqual(calls[1][1].payload.snapshot, snapshot);
+    assert.equal(calls[1][1].payload.overrides.seed, 5);
+    assert.equal(find('select').length, 2);
+    await click('Run experiment');
+    assert.equal(find('select').length, 3);
+    await click('Close experiment');
+    assert.equal(find('textarea').length, 1);
+  } finally { Object.assign(globalThis, saved); }
+});
+
+test('Laboratory passes a Composer draft only to preview and a managed selector only to generation', async () => {
+  const saved = installPanelDom();
+  try {
+    const calls = [];
+    const composer = {expected: {revision: 1}, overrides: {parts: {introduction: 'temporary'}}};
+    const panel = laboratoryPanel({invoke: async (target, args) => {
+      calls.push([target, structuredClone(args)]);
+      if (args.capability.endsWith('llm.describe@1')) return {models: [{name: 'trial'}]};
+      if (target === 'aiBuddy.read') return {available: true, prompt: 'temporary', controls: {},
+        snapshot: {provider: 'llama', model: 'buddy', digest: 'a'.repeat(64), composerDraft: true}};
+      return {model: 'trial', output: 'raw', options: {}, optionsSource: 'current'};
+    }}, () => composer);
+    const find = tag => panel.all(e => e.tag === tag);
+    const click = label => find('button').find(e => e.children.includes(label)).listeners.get('click')();
+    find('input')[0].checked = true;
+    await click('Preview work');
+    assert.deepEqual(calls[0][1].payload, {workId: null, composer});
+    await click('List models');
+    find('select')[1].value = 'trial';
+    await click('Run experiment');
+    assert.equal(calls[2][1].payload.experimentalModel, 'trial');
+    assert.equal(calls[2][1].payload.snapshot.model, 'buddy');
+    assert.equal(calls[2][1].payload.composer, undefined);
+    assert.deepEqual(calls.map(([target]) => target), ['aiBuddy.read', 'aiBuddy.read', 'aiBuddy.intervene']);
   } finally { Object.assign(globalThis, saved); }
 });
