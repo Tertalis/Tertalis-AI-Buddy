@@ -254,13 +254,13 @@
     "reflection.material": {
       "items": "material",
       "format": "- {text}",
-      "heading": "Memories you have not reflected on yet, oldest first:",
+      "heading": "Material for this review, oldest first within each kind:",
       "empty": []
     },
     "reflection.associated": {
       "items": "associated",
       "format": "- {text}",
-      "heading": "Older memories that may be related:",
+      "heading": "Other material that may be related:",
       "empty": []
     },
     "reflection.instructions": [
@@ -342,7 +342,7 @@
     "conversation.context": "You are active and otherwise idle. This is unanswered conversational initiation {p0} of at most {p1}; the user has not joined this episode.",
     "conversation.guidance": "First consider your latest experiences and the user's absence. Offer one brief, natural conversational opening or follow-up grounded in your personality, experiences or memories. Do not invent a user reply. Avoid repeating invitations, guilt or pressure. Once you say something, this turn ends; the engine waits before another initiation. You may instead rest early if there is nothing useful to say.",
     "conversation.previous": "Earlier unanswered initiation (your own speech, not a user message): {p0}",
-    "conversation.undelivered": "{p0}: Proactive speech with delivery {p1}; do not assume the user received it: {p2}",
+    "conversation.undelivered": "{p0}: Speech with delivery {p1}; do not assume the user received it: {p2}",
     "conversation.closing": "This is the final initiation. Assume the user is unavailable or does not want to participate. Briefly and kindly give them space, without another question or invitation requiring a reply. Use the complete <say>text</say> command for the closing, for example: <say>I'll leave you some quiet. I'm here whenever you feel like talking.</say>. Never wrap bare speech in angle brackets. Then rest; the engine enforces rest after delivery, even without a rest command.",
     "personality.heading": "About you:",
     "personality.characteristics": "Stable characteristics:",

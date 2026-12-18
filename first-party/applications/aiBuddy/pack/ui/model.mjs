@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/model.mjs ; version: 6
+// file: first-party/applications/aiBuddy/pack/ui/model.mjs ; version: 10
 /** Pure view-model functions from track values (DOM-free, Node-testable). */
 export const TRACKS = {
   loop: 'aibuddy.loop', status: 'aibuddy.status', breakpoint: 'aibuddy.breakpoint', inference: 'aibuddy.inference',
@@ -11,7 +11,11 @@ export const READS = [
   ['aiBuddy.debug.schedule@1', 'Schedule', null],
   ['aiBuddy.debug.record.describe@1', 'Record', {id: 'w000001'}],
   ['aiBuddy.debug.memory.search@1', 'Memory search', {query: ''}],
+  ['aiBuddy.debug.memory.stance@1', 'Understanding and revision history', {id: 'm000001'}],
   ['aiBuddy.debug.memory.provenance@1', 'Memory provenance', {id: 'm000001'}],
+  ['aiBuddy.debug.budget@1', 'Operating budget and saves', null],
+  ['aiBuddy.debug.trail@1', 'Decision trail', {id: 'i000001', targetId: null, recall: 0}],
+  ['aiBuddy.debug.passive.coverage@1', 'Passive coverage and gap preview', null],
   ['aiBuddy.debug.rule.list@1', 'Rules', {includeRetired: false}],
   ['aiBuddy.debug.personality.describe@1', 'Personality', null],
   ['aiBuddy.game.minesweeper.state@1', 'Game (developer view)', {showMines: true}],
@@ -26,7 +30,9 @@ export const INTERVENTIONS = [
   ['aiBuddy.debug.lifecycle.change@1', 'Lifecycle', {action: 'rest'}],
   ['aiBuddy.debug.rule.add@1', 'Add rule', {scope: 'general', text: '', editable: false}],
   ['aiBuddy.debug.rule.change@1', 'Change rule', {ruleId: 'r000001', action: 'retire'}],
-  ['aiBuddy.debug.passive.start@1', 'Passive processing', {activity: 'memory-processing'}],
+  ['aiBuddy.debug.passive.start@1', 'Passive processing', {activity: 'memory-processing', backfill: false}],
+  ['aiBuddy.debug.memory.revise@1', 'Revise understanding', {id: 'm000001', expectedRevision: 1,
+    operation: 'correct', text: '', reason: '', sourceIds: []}],
   ['aiBuddy.debug.memory.inject@1', 'Inject memory', {text: ''}],
   ['aiBuddy.debug.llm.select@1', 'Select model', {model: ''}],
   ['aiBuddy.debug.prompt.reload@1', 'Reload prompt configuration', {}],
@@ -118,7 +124,7 @@ export function inferencePerformance(record) {
       + 'Speed: provider-reported generation timing. ' + (metrics.throughputSource ?? 'Speed unavailable.')};
 }
 /** Record ids as written in diagnostics and records (e.g. i000012, w000003, m000001). */
-export const RECORD_ID = /\b[a-z]\d{6}\b/g;
+export const RECORD_ID = /\b[a-z](?:\d{6}|[1-9]\d{6,})\b/g;
 /** Splits text into plain parts and record-id parts, for clickable references. */
 export function splitRecordIds(text) {
   const parts = []; let last = 0;
@@ -135,10 +141,10 @@ export function recordView(record) {
   if (typeof record.id !== 'string' || record.id[0] !== 'i') return {kind: 'record', sections: [], meta: [], json: record};
   const sent = record.submittedPrompt ?? record.prompt ?? null;
   const sections = [];
-  if (sent !== null) sections.push({title: record.submittedPrompt ? 'Sent to the model' : 'Prompt (not sent yet)', text: sent});
+  if (sent !== null) sections.push({title: record.submittedPrompt ? (record.generatedOutput == null ? 'Recorded submission (receipt unknown)' : 'Sent to the model') : 'Prompt (not sent yet)', text: sent});
   if (record.builtPrompt && sent !== null && record.builtPrompt !== sent) sections.push({title: 'Built prompt (before developer edit)', text: record.builtPrompt});
   if (record.generatedOutput !== undefined) sections.push({title: 'Received from the model', text: record.generatedOutput});
-  if (record.rawOutput !== undefined && record.rawOutput !== record.generatedOutput) sections.push({title: 'Acted on (developer-replaced response)', text: record.rawOutput});
+  if (record.rawOutput !== undefined && record.rawOutput !== record.generatedOutput) sections.push({title: 'Final recorded response (check committed effects)', text: record.rawOutput});
   if (record.error) sections.push({title: 'Error', text: String(record.error)});
   if (record.formatError) sections.push({title: 'Response format error (no actions applied)', text: record.formatError});
   if (record.interpretation?.contract === 'aibuddy.result.tags@7') {

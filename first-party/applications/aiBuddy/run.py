@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/run.py ; version: 18
+# file: first-party/applications/aiBuddy/run.py ; version: 23
 """Launcher for AI Buddy: terminal plus browser UI (materialization Checkpoints A-H).
 
 Starts a Tertalis RuntimeHost and creates or loads one AI Buddy Application.
@@ -45,7 +45,6 @@ sys.path.insert(0, str(REPO_ROOT))
 from backend.packs.runtime import ManualActivationPlan, PackResolver  # noqa: E402
 from backend.runtime import RuntimeHost  # noqa: E402
 from backend.runtime.runtimeHost import RuntimeHostStopIncomplete  # noqa: E402
-from backend.save import ApplicationStore  # noqa: E402
 
 APP_PACK_ID = "aiBuddy"
 PLAN = ManualActivationPlan(packIds=("llmDrivers.llamaCpp", APP_PACK_ID))
@@ -79,6 +78,10 @@ Developer commands:
   /raw              raw output, interpretation and timing of the last inference
   /record <id>      show a stored record (e.g. i000001, w000001, e000001)
   /memories <text>  run memory retrieval for <text> and show what is found
+  /trail <id> [target] [recall number]  trace a decision or explain a selection
+  /stance <mId> [JSON]  inspect history with optional knownAt, knownThrough or effectiveAt
+  /revise <JSON>    revise one memory using its expectedRevision and reason
+  /review <wId> <JSON>  acknowledge exact reviewRequired revisions for pending work
   /why <id>         provenance of a memory or experience (e.g. m000001)
   /inject <text>    developer intervention: add a memory marked as developer-provided
   /schedule         eligibility and selection as decided now
@@ -108,10 +111,13 @@ Developer commands:
                     between its lines, e.g. name: x\naction: flag\npattern:\n.1M
   /revise-rule <rId> <text>, /retire-rule <rId>, /order-rule <rId> <number>
   /protect <rId>, /unprotect <rId>   change whether AI Buddy may edit a rule
+  /coverage         preview passive review and historical gaps
+  /backfill         review one batch of gaps with all actions suppressed
   /reflect          passive memory processing now (may run while inactive)
   /salience         passive salient-subject generation now (spontaneous candidates)
   /status           AI Buddy state summary
   /personality      authoritative personality
+  /budget           inspect disk reserve, activity, save rates and failures
   /save             save now
   /ui               print the browser UI link again
   /help             this help
@@ -155,6 +161,8 @@ def _parseArgs(argv):
     parser.add_argument("--memory", type=json.loads, default=None, metavar="JSON",
                         help='Memory settings, e.g. \'{"recentLimit": 4, "automaticLimit": 5, '
                              '"recallLimit": 5, "maxContinuations": 4}\'.')
+    parser.add_argument("--reserve-mib", type=int, default=None,
+                        help="Hold optional work at this free space plus one observed bundle (0 disables).")
     parser.add_argument("--settings", type=json.loads, default=None, metavar="JSON",
                         help='Further aiBuddy settings, e.g. \'{"periodic": [{"name": "heartbeat", '
                              '"everySeconds": 10}], "intentionLifetimeSeconds": 86400}\'.')
@@ -209,6 +217,10 @@ def _config(args, managedLlama=None) -> dict:
                "ruleBreakpointsAtStart": bool(getattr(args, "ruleBreakAtStart", True))}
     if args.settings is not None:
         aiBuddy.update(args.settings)
+    if getattr(args, "reserve_mib", None) is not None:
+        aiBuddy["reserveBytes"] = args.reserve_mib * 1024**2
+    if hasattr(args, "saves"):
+        aiBuddy["saveVolume"] = str(Path(args.saves).resolve())
     if args.memory is not None:
         aiBuddy["memory"] = args.memory
     if getattr(args, "native_reasoning", None) is not None:
@@ -327,8 +339,9 @@ def main(argv=None) -> int:
         except Exception as error:  # noqa: BLE001 - shown to the user before anything starts.
             print(f"Cannot use {llamaPath}: {type(error).__name__}: {error}")
             return 2
+    store = loopModule.ObservedStore(args.saves)
     host = RuntimeHost(
-        applicationStore=ApplicationStore(args.saves),
+        applicationStore=store,
         packResolver=PackResolver(roots=(REPO_ROOT / "first-party" / "llmDrivers", APP_ROOT / "pack",
                                          REPO_ROOT / "first-party" / "frontendKit", REPO_ROOT / "first-party" / "frontendHost")),
         **({"providerComposers": (managedLlama.composer,)} if managedLlama is not None else {}),
@@ -343,6 +356,10 @@ def main(argv=None) -> int:
             runtime = host.loadApplication(appPackId=APP_PACK_ID, applicationId=applicationId,
                                            plan=plan, config=config)
             print(f"Loaded AI Buddy instance {applicationId}")
+            loaded = store.loadEvidence
+            if loaded and loaded["loadedGeneration"] < loaded["occupiedThroughAtLoad"]:
+                print(f"Loaded generation {loaded['loadedGeneration']}, occupied through "
+                      f"{loaded['occupiedThroughAtLoad']}. See /budget for recovery evidence.")
         else:
             runtime = host.createApplication(appPackId=APP_PACK_ID, plan=plan, config=config)
             print(f"Created AI Buddy instance {runtime.applicationRun.application.applicationId}")
@@ -363,7 +380,8 @@ def main(argv=None) -> int:
         driver = loopModule.BuddyLoop(runtime, events=loopModule.DriverEvents(
             speak=console.speak, diagnostic=console.diagnostic,
             paused=console.paused, inferenceFinished=console.finished), interruptPolicy=args.interrupt_policy,
-            start=False)
+            start=False, loadEvidence=store.loadEvidence, saveDirectory=store.applicationPath(
+                appPackId=APP_PACK_ID, applicationId=runtime.applicationRun.application.applicationId))
         stop = threading.Event()
         uiLink = None
         if args.ui:
@@ -397,7 +415,7 @@ def main(argv=None) -> int:
 
             Returns None (after telling the developer why) when it cannot.
             """
-            if token.lower() == "game" or re.fullmatch(r"g\d{6}", token):
+            if token.lower() == "game" or re.fullmatch(r"g(?:[0-9]{6}|[1-9][0-9]{6,})", token):
                 payload = {} if token.lower() == "game" else {"gameId": token}
                 try:
                     game = ask("aiBuddy.game.minesweeper.state@1", payload)
@@ -419,7 +437,7 @@ def main(argv=None) -> int:
                 console.diagnostic(f"game {game['id']} is saved in progress but no undertaking is playing it"
                                    f"{ended}. /game resumes it.")
                 return None
-            if re.fullmatch(r"w\d{6}", token):
+            if re.fullmatch(r"w(?:[0-9]{6}|[1-9][0-9]{6,})", token):
                 return token
             console.diagnostic(f"usage: {usage}")
             openWork = ask("aiBuddy.debug.status@1")["openWork"]
@@ -445,7 +463,7 @@ def main(argv=None) -> int:
                 if not line.strip():
                     continue
                 if not line.startswith("/"):
-                    driver.submitInput(line)
+                    driver.submitInput(line, source="terminal")
                     continue
                 command, _, argument = line[1:].strip().partition(" ")
                 argument = argument.strip()
@@ -561,6 +579,30 @@ def main(argv=None) -> int:
                         console.diagnostic(f"{type(error).__name__}: {error}")
                 elif command == "memories":
                     console.showRecord(ask("aiBuddy.debug.memory.search@1", {"query": argument}))
+                elif command == "trail":
+                    try:
+                        args = argument.split()
+                        if not 1 <= len(args) <= 3:
+                            raise ValueError("Usage /trail <id> [target] [recall number]")
+                        console.showRecord(ask("aiBuddy.debug.trail@1", {
+                            "id": args[0], "targetId": args[1] if len(args) > 1 else None,
+                            "recall": int(args[2]) if len(args) == 3 else 0,
+                        }))
+                    except Exception as error:
+                        console.diagnostic(f"{type(error).__name__}: {error}")
+                elif command in ("stance", "revise", "review"):
+                    try:
+                        key, _, options = argument.partition(" ")
+                        if command == "stance":
+                            console.showRecord(ask("aiBuddy.debug.memory.stance@1",
+                                                   {**json.loads(options or "{}"), "id": key}))
+                        elif command == "review":
+                            intervene("aiBuddy.debug.work.change@1", {
+                                "workId": key, "action": "review", "revisions": json.loads(options)})
+                        else:
+                            intervene("aiBuddy.debug.memory.revise@1", json.loads(argument))
+                    except Exception as error:
+                        console.diagnostic(f"{type(error).__name__}: {error}")
                 elif command == "why":
                     try:
                         console.showRecord(ask("aiBuddy.debug.memory.provenance@1", {"id": argument}))
@@ -678,7 +720,7 @@ def main(argv=None) -> int:
                                   {"scope": scope, "text": text.replace("\\n", "\n"), "editable": command == "rule+"})
                 elif command in ("revise-rule", "retire-rule", "order-rule", "protect", "unprotect"):
                     ruleId, _, rest = argument.partition(" ")
-                    if not re.fullmatch(r"r\d{6}", ruleId):
+                    if not re.fullmatch(r"r(?:[0-9]{6}|[1-9][0-9]{6,})", ruleId):
                         console.diagnostic(f"usage: /{command} <rId> ...   (ids from /rules)")
                     elif command == "revise-rule":
                         intervene("aiBuddy.debug.rule.change@1",
@@ -695,6 +737,10 @@ def main(argv=None) -> int:
                     else:
                         intervene("aiBuddy.debug.rule.change@1",
                                   {"ruleId": ruleId, "action": "editable", "value": command == "unprotect"})
+                elif command == "coverage":
+                    console.showRecord(ask("aiBuddy.debug.passive.coverage@1"))
+                elif command == "backfill":
+                    intervene("aiBuddy.debug.passive.start@1", {"activity": "memory-processing", "backfill": True})
                 elif command in ("reflect", "salience"):
                     activity = "memory-processing" if command == "reflect" else "salient-subjects"
                     intervene("aiBuddy.debug.passive.start@1", {"activity": activity})
@@ -702,6 +748,8 @@ def main(argv=None) -> int:
                     console.showRecord(ask("aiBuddy.debug.status@1"))
                 elif command == "personality":
                     console.showRecord(ask("aiBuddy.debug.personality.describe@1"))
+                elif command == "budget":
+                    console.showRecord(ask("aiBuddy.debug.budget@1"))
                 elif command == "save":
                     driver.requestSave()
                 else:

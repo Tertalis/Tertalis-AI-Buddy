@@ -963,6 +963,7 @@ def test_laboratory_draft_is_transient_and_preserves_replay(makeHarness, legacy)
     record = h.read("aiBuddy.debug.record.describe@1", {"id": identifier})
     if legacy:
         record.pop("replayOptions")
+        record["inputs"].pop("selectionReceipt", None)
         _write_record(h, record)
     before = h.state.snapshot()
     assert h.read("aiBuddy.debug.laboratory.defaults@1", {}) == base
@@ -1165,3 +1166,18 @@ def test_laboratory_model_override_restores_managed_profile(engine, monkeypatch,
         assert engine._generateLaboratory(ctx, record, payload, edited=True)["model"] == "trial"
     assert transitions == ["trial", "buddy"]
     assert engine._selectedModel(ctx, memory) == "buddy"
+
+
+@pytest.mark.parametrize("hide", [False, True])
+def test_decision_trail_separates_selected_sections_from_rendered_sections(makeHarness, tmp_path, hide):
+    settings = override(tmp_path, parts={"importantState": [], "memories": []}) if hide else {}
+    h = makeHarness(["quiet"], settings=settings, memory={"recentLimit": 0})
+    h.developer("aiBuddy.debug.situation.change@1", {"action": "add", "important": True, "text": "meeting"})
+    h.developer("aiBuddy.debug.memory.inject@1", {"text": "garden roses"})
+    h.run("garden")
+    evidence = h.read("aiBuddy.debug.trail@1", {"id": "i000001", "targetId": "m000001"})
+    assert evidence["lookup"]["reason"] == "selected"
+    assert evidence["lookup"]["literalInSubmission"] is not hide
+    for name in ("importantState", "memories"):
+        assert evidence["exposure"]["selected"][name]
+        assert (name in evidence["exposure"]["omittedFromSection"]) is hide

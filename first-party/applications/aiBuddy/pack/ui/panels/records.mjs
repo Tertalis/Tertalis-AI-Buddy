@@ -1,4 +1,4 @@
-// file: first-party/applications/aiBuddy/pack/ui/panels/records.mjs ; version: 7
+// file: first-party/applications/aiBuddy/pack/ui/panels/records.mjs ; version: 11
 import {h, replace} from '../dom.mjs';
 import {inferencePerformance, pretty, recordView} from '../model.mjs';
 import {act} from './common.mjs';
@@ -351,7 +351,111 @@ function snapshotRecord(snapshot, prompt, values, savedCount) {
     provider: snapshot.provider, model: snapshot.model, replayOptions: values, savedCount};
 }
 
+function retrievalComparison(session, data, current) {
+  const report = data.comparison;
+  const ids = list => list.join(', ') || '-';
+  const hitIds = part => ids(part.rankedSelection.map(hit => hit.id));
+  const rows = [
+    ['Selected before budget', hitIds],
+    ['Removed for budget', part => ids(part.omittedForBudget)],
+    ['Omitted by composer', part => ids(part.notRenderedByComposer)],
+    ['In memories section', part => ids(part.renderedMemories)],
+    ['Revision notices', part => ids(part.revisionNotices)],
+    ['Characters', part => part.characters],
+  ];
+  if (report.options.targetId) rows.push(
+    ['Target before budget', part => part.target.reason],
+    ['All target routes', part => ids(part.targetRoutes)]);
+  const context = report.context;
+  const budget = report.tokenBudget;
+  if (budget) rows.push(['Estimated input tokens', part => part.inputTokens],
+    ['Input tokens left', part => part.remainingInput]);
+  const table = h('table', {},
+    h('thead', {}, h('tr', {}, ...['Evidence', 'Current', context ? 'Context' : 'Unicode + cues'].map(t => h('th', {}, t)))),
+    h('tbody', {}, ...rows.map(([label, value]) => h('tr', {},
+      h('th', {}, label), h('td', {}, value(report.baseline)), h('td', {}, value(report.challenger))))));
+  function capture(title, item) {
+    if (!item) return h('div', {class: 'error'},
+      'Required context exceeds the challenger budget even with automatic hits removed.');
+    const editor = h('div');
+    const open = h('button', {onClick: () => {
+      open.disabled = true;
+      replace(editor, laboratory(session, snapshotRecord(item.snapshot, item.prompt, item.controls), current));
+    }}, 'Open ' + title + ' experiment');
+    if (budget && title === 'Current' && !report.baseline.fitsTokens) {
+      open.disabled = true;
+      open.textContent = 'Current prompt exceeds the input budget';
+    }
+    return h('details', {}, h('summary', {}, title + ' prompt and experiment'),
+      h('pre', {}, item.prompt),
+      h('details', {}, h('summary', {}, 'Composition evidence'),
+        h('pre', {}, pretty({inputs: item.inputs, rendering: item.rendering}))), open, editor);
+  }
+  function paths(row) {
+    return row.paths.map(path => {
+      if (path.channel === 'association') return path.edge + ' from ' + path.from;
+      if (path.channel === 'work') return ids(path.workIds) + ' (' + ids(path.terms) + ')';
+      return 'Query #' + path.rank;
+    }).join(' / ');
+  }
+  const routeTable = context && h('details', {open: true},
+    h('summary', {}, 'Candidate paths in final order'),
+    h('p', {class: 'note'}, 'Paths show possible relevance. Shared sources can defer a result. '
+      + 'A shared subject or source does not establish agreement.'),
+    h('table', {}, h('thead', {}, h('tr', {}, ...['ID', 'Routes', 'Age boost', 'Shared roots deferred']
+      .map(t => h('th', {}, t)))),
+    h('tbody', {}, ...context.candidates.map(row => h('tr', {},
+      h('td', {}, row.id), h('td', {}, paths(row)),
+      h('td', {}, (100 * row.recencyBoost).toFixed(1) + '%'),
+      h('td', {}, row.deferredForSharedRoots ? ids(row.rootsConsidered) : '-'))))));
+  const packing = budget && h('div', {},
+    h('p', {}, (budget.model || budget.provider + ' default') + ' / ' + budget.contextTokens
+      + ' context - ' + budget.outputTokens + ' output - ' + budget.marginTokens
+      + ' margin = ' + budget.inputLimit + ' input tokens'),
+    h('p', {class: 'note'}, 'Provider estimates apply to the captured prompt and model. '
+      + 'Pack again after changes. Estimator calls: ' + budget.estimatorCalls),
+    budget.skippedPrefixes ? h('p', {class: 'note'}, 'Skipped ' + budget.skippedPrefixes
+      + ' intermediate sizes to limit provider calls.') : null,
+    h('details', {}, h('summary', {}, 'Packing attempts and revision notices'), h('pre', {}, pretty(budget.attempts))));
+  return h('div', {}, packing, table, routeTable,
+    h('div', {class: 'note'}, 'Lexical index matched the full scan. Added terms: ' + ids(report.expandedTerms)
+      + '. Character counts include revision notices. ' + (report.tokenCountStatus || '')),
+    h('details', {}, h('summary', {}, 'Scores, exclusions and cold index costs'), h('pre', {}, pretty(report))),
+    capture('Current', data), capture('Challenger', data.challenger));
+}
+
+
 export function laboratoryPanel(session, readDraft) {
+  const compare = h('input', {type: 'checkbox'});
+  const aliases = h('input', {type: 'text', placeholder: '{"vet":"Miso cat"}', 'aria-label': 'Alias JSON'});
+  const cue = h('input', {placeholder: 'Optional context cue', 'aria-label': 'Context cue'});
+  const target = h('input', {placeholder: 'Example m000001', 'aria-label': 'Target ID'});
+  const cap = h('input', {type: 'number', min: 1, placeholder: 'Character budget', 'aria-label': 'Challenger character budget'});
+  const switches = [
+    ['workCues', 'Use eligible work purposes'],
+    ['associations', 'Follow one association'],
+    ['recency', 'Favor recent records'],
+    ['diversity', 'Defer repeated sources'],
+  ].map(([name, label]) => ({name, label, input: h('input', {type: 'checkbox', 'aria-label': label})}));
+  const tokenField = (label, value, min) => h('input', {type: 'number', min, step: 1, value,
+    'aria-label': label, style: 'width:7em'});
+  const windowSize = tokenField('Context tokens', '', 1);
+  const output = tokenField('Output tokens', '1536', 1);
+  const margin = tokenField('Margin tokens', '512', 0);
+  const packWork = h('button', {onClick: () => inspect({workId: work.value || null}, true)}, 'Pack work');
+  const packMessage = h('button', {onClick: () => inspect({text: message.value}, true)}, 'Pack message');
+  const options = h('div', {hidden: true},
+    h('div', {class: 'row'}, ...switches.map(({label, input}) => h('label', {}, input, ' ' + label))),
+    h('div', {class: 'note'}, 'Any switch enables context ranking with up to 20 matches per channel.'),
+    h('div', {class: 'note'}, 'Compare automatic retrieval for active work or a message. '
+      + 'Each alias expands one query term. Cues always apply. Only the challenger uses these settings.'),
+    h('label', {}, 'Aliases (JSON) ', aliases), h('div', {class: 'row'}, cue, target, cap),
+    h('details', {}, h('summary', {}, 'Pack with the selected model tokenizer'),
+      h('p', {class: 'note'}, 'Pack sends full prompts to the configured provider for token estimates. '
+        + 'It can load the selected model. No response is generated. Leave context blank for the configured limit.'),
+      h('div', {class: 'row'}, h('label', {}, 'Context ', windowSize), h('label', {}, 'Output ', output),
+        h('label', {}, 'Margin ', margin), packWork, packMessage)));
+  compare.addEventListener('change', () => { options.hidden = !compare.checked; });
   const composer = h('input', {type: 'checkbox'});
   const note = h('div', {class: 'note', role: 'status'});
   const work = h('select', {}, h('option', {value: ''}, 'Current selection'));
@@ -374,7 +478,8 @@ export function laboratoryPanel(session, readDraft) {
   }}, 'Close experiment');
   close.hidden = true;
   function lock(value) {
-    for (const control of [refresh, capture, simulate, load, work, message, composer]) control.disabled = value;
+    for (const control of [refresh, capture, simulate, load, work, message, composer, compare, aliases, cue, target, cap,
+      windowSize, output, margin, packWork, packMessage, ...switches.map(s => s.input)]) control.disabled = value;
   }
   function show(record, label, evidence) {
     const mine = ++revision;
@@ -384,19 +489,37 @@ export function laboratoryPanel(session, readDraft) {
     replace(body, evidence ? h('details', {}, h('summary', {}, 'Retrieval and composition evidence'),
       h('pre', {}, pretty(evidence))) : null, laboratory(session, record, () => revision === mine));
   }
-  async function inspect(payload) {
+  async function inspect(payload, pack = false) {
     if (pending || !close.hidden) return;
     pending = true;
     lock(true);
     try {
+      if (compare.checked && Object.keys(payload).length) {
+        payload.comparison = {aliases: JSON.parse(aliases.value.trim() || '{}'), cue: cue.value};
+        if (target.value.trim()) payload.comparison.targetId = target.value.trim();
+        if (cap.value) payload.comparison.maxCharacters = Number(cap.value);
+        for (const {name, input} of switches) if (input.checked) payload.comparison[name] = true;
+      }
       if (composer.checked && Object.keys(payload).length) payload.composer = readDraft();
-      const data = await act(session, note, 'aiBuddy.read', {capability: 'aiBuddy.debug.laboratory.source@1', payload});
+      if (pack) {
+        if (!output.value || !margin.value) throw new Error('Enter output and margin token counts.');
+        payload.budget = {outputTokens: Number(output.value), marginTokens: Number(margin.value)};
+        if (windowSize.value) payload.budget.contextTokens = Number(windowSize.value);
+      }
+      const data = await act(session, note, pack ? 'aiBuddy.intervene' : 'aiBuddy.read', {
+        capability: pack ? 'aiBuddy.debug.laboratory.pack@1' : 'aiBuddy.debug.laboratory.source@1', payload});
       if (data.openWork) {
         replace(work, h('option', {value: ''}, 'Current selection'), ...data.openWork.map(item =>
           h('option', {value: item.id}, item.id + ' / ' + item.kind + ' / ' + (item.purpose || item.state))));
         note.textContent = data.openWork.length + ' open work items.';
       } else if (!data.available) note.textContent = data.reason;
-      else show(snapshotRecord(data.snapshot, data.prompt, data.controls),
+      else if (data.comparison) {
+        const mine = ++revision;
+        close.hidden = false;
+        note.textContent = (data.workId || 'Hypothetical input') + ' / ' + data.observedAt
+          + (data.snapshot.composerDraft ? ' / Composer draft' : ' / Active configuration');
+        replace(body, retrievalComparison(session, data, () => mine === revision));
+      } else show(snapshotRecord(data.snapshot, data.prompt, data.controls),
         (data.workId || 'Hypothetical input') + ' / ' + data.observedAt
           + (data.snapshot.composerDraft ? ' / Composer draft' : ' / Active configuration'),
         {configurationSha256: data.configurationSha256, inputs: data.inputs, rendering: data.rendering});
@@ -427,8 +550,56 @@ export function laboratoryPanel(session, readDraft) {
   return h('section', {}, h('h2', {}, 'Inference Laboratory'),
     h('div', {class: 'note'}, 'Preview fresh work or try a message without sending it. Preview never calls a model.'),
     readDraft ? h('label', {}, composer, ' Use unapplied Prompt Composer draft') : null,
+    h('label', {}, compare, ' Compare retrieval'), options,
     h('div', {class: 'row'}, refresh, work, capture), message,
     h('div', {class: 'row'}, simulate, load, file, close), note, body);
+}
+
+/** Only read on request, and ignore completions belonging to a closed viewer. */
+function decisionTrail(session, id, current, open) {
+  const target = h('input', {'aria-label': 'Memory or experience ID', placeholder: 'Optional m000001 or e000001'});
+  const request = h('input', {type: 'number', min: 0, step: 1, value: '0', 'aria-label': 'Recall number'});
+  const note = h('span', {class: 'note'});
+  const result = h('div');
+  const inspect = h('button', {onclick: async () => {
+    const payload = {id, targetId: target.value.trim() || null, recall: Number(request.value)};
+    inspect.disabled = true;
+    replace(result);
+    try {
+      const trail = await act(session, note, 'aiBuddy.read', {capability: 'aiBuddy.debug.trail@1', payload});
+      if (!current()) return;
+      const link = key => h('button', {onclick: () => open(key)}, key);
+      const links = new Set([trail.inferenceId, trail.workId, trail.workOrigin?.inferenceId,
+        trail.previousWorkAttempt, trail.nextWorkAttempt, ...(trail.workAttempts || []), ...(trail.workOrigin?.sourceIds || []),
+        ...(trail.recordOrigin?.sourceIds || []), ...(trail.recordOrigin?.sourceExperienceIds || []),
+        ...(Array.isArray(trail.primaryMaterialIds) ? trail.primaryMaterialIds : []),
+        ...(Array.isArray(trail.frozenInputs) ? trail.frozenInputs : []),
+        ...(Array.isArray(trail.delivery) ? trail.delivery.map(row => row.experienceId) : [])]);
+      links.delete(id);
+      const lookup = trail.lookup;
+      const summary = lookup ? [lookup.targetId, lookup.basis, lookup.reason,
+        lookup.eligibleRank ? 'rank ' + lookup.eligibleRank : null].filter(Boolean).join(' | ') : trail.reason;
+      replace(result,
+        h('p', {}, [trail.inferenceId, trail.state, trail.workKind, summary].filter(Boolean).join(' | ')),
+        h('div', {class: 'row'}, ...[...links].filter(Boolean).slice(0, 24).map(link)),
+        lookup ? h('pre', {}, pretty(lookup)) : null,
+        ...[['Work and frozen inputs', ['recordOrigin', 'workOrigin', 'workPurposeNow', 'frozenInputs', 'primaryMaterialIds', 'additionalInputsNow', 'times', 'supersededBy']],
+            ['Selection and rendering', ['preparation', 'recordedAutomaticHits', 'exposure', 'coverage', 'targetRoutes']],
+            ['Submission and response', ['built', 'submitted', 'submissionEdited', 'generated', 'finalOutput', 'outputEdited', 'interventions', 'thinkingSource', 'interpretedThinking']],
+            ['Recall after generation', ['recallReceipt', 'recallsAfterGeneration']],
+            ['Effects, delivery and save', ['committedEffects', 'delivery', 'save']]]
+          .map(([label, fields]) => h('details', {}, h('summary', {}, label),
+            h('pre', {}, pretty(Object.fromEntries(fields.map(key => [key, trail[key]])))))),
+        h('p', {class: 'note'}, trail.limits),
+        h('details', {}, h('summary', {}, 'Full decision trail'), h('pre', {}, pretty(trail))));
+    } catch (error) {
+      if (current() && !note.textContent) note.textContent = error.message || 'Trail unavailable';
+    }
+    finally { inspect.disabled = false; }
+  }}, 'Inspect decision');
+  return h('details', {}, h('summary', {}, 'Decision trail and missing memories'),
+    h('p', {class: 'note'}, 'Enter a target ID to explain selection. Use 0 for preparation or 1 for the first recall.'),
+    h('div', {class: 'row'}, target, request, inspect, note), result);
 }
 
 /**
@@ -461,6 +632,7 @@ export function recordViewer(session) {
       view.meta.length ? h('dl', {}, ...view.meta.flatMap(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])) : null,
       ...view.sections.map(section => [h('h3', {}, section.title), h('pre', {}, section.text)]),
       laboratory(session, record, () => mine === request),
+      decisionTrail(session, id, () => mine === request, open),
       h('details', {}, h('summary', {}, 'Full record (JSON)'), h('pre', {}, pretty(view.json))));
   }
   return {element, open};

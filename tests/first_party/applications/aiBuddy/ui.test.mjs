@@ -1,4 +1,4 @@
-// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 12
+// file: tests/first_party/applications/aiBuddy/ui.test.mjs ; version: 17
 import {laboratoryPanel, recordViewer, validateExperiment} from '../../../../first-party/applications/aiBuddy/pack/ui/panels/records.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -284,6 +284,7 @@ function installPanelDom() {
   class Element {
     constructor(tag) {
       this.tag = tag; this.children = []; this.listeners = new Map(); this.attributes = {};
+      this.classList = {add() {}, remove() {}};
       this.value = ''; this.disabled = false; this.textContent = '';
     }
     append(child) { this.children.push(child); }
@@ -539,5 +540,91 @@ test('Laboratory passes a Composer draft only to preview and a managed selector 
     assert.equal(calls[2][1].payload.snapshot.model, 'buddy');
     assert.equal(calls[2][1].payload.composer, undefined);
     assert.deepEqual(calls.map(([target]) => target), ['aiBuddy.read', 'aiBuddy.read', 'aiBuddy.intervene']);
+  } finally { Object.assign(globalThis, saved); }
+});
+
+test('decision trail requests a historical recall through read-only inspection', async () => {
+  const saved = installPanelDom();
+  try {
+    const calls = [];
+    const viewer = recordViewer({invoke: async (target, args) => {
+      calls.push([target, structuredClone(args)]);
+      if (args.capability.endsWith('record.describe@1')) return {id: 'e000002', inferenceId: 'i000001'};
+      return {inferenceId: 'i000001', workId: 'w000001', lookup: {targetId: 'm000001', reason: 'earlier-shown'}};
+    }});
+    await viewer.open('e000002');
+    const fields = viewer.element.all(e => e.tag === 'input');
+    fields.find(e => e.attributes['aria-label'] === 'Memory or experience ID').value = 'm000001';
+    fields.find(e => e.attributes['aria-label'] === 'Recall number').value = '2';
+    await viewer.element.all(e => e.children.includes('Inspect decision'))[0].listeners.get('click')();
+    assert.deepEqual(calls[1], ['aiBuddy.read', {capability: 'aiBuddy.debug.trail@1',
+      payload: {id: 'e000002', targetId: 'm000001', recall: 2}}]);
+    assert.ok(viewer.element.all(e => e.tag === 'button' && e.children.includes('i000001')).length);
+  } finally { Object.assign(globalThis, saved); }
+});
+
+
+test('record links preserve minimum width and larger application IDs', () => {
+  for (const prefix of 'emswiogr') {
+    for (const number of ['999999', '1000000']) {
+      const id = prefix + number;
+      assert.deepEqual(splitRecordIds(id), [{id}]);
+    }
+  }
+  assert.deepEqual(splitRecordIds('i0100000'), [{text: 'i0100000'}]);
+});
+
+test('retrieval comparison keeps previews read only and opens the requested capture', async () => {
+  const saved = installPanelDom();
+  try {
+    const calls = [];
+    const part = {rankedSelection: [], omittedForBudget: [], notRenderedByComposer: [],
+      renderedMemories: [], revisionNotices: [], characters: 7};
+    const capture = {snapshot: {provider: 'llama', digest: 'a'.repeat(64)}, controls: {}, prompt: 'current'};
+    const panel = laboratoryPanel({invoke: async (method, args) => {
+      calls.push([method, args.payload]);
+      return {...capture, available: true, challenger: {...capture, prompt: 'alternative'},
+        comparison: {baseline: part, challenger: part, expandedTerms: ['miso'], options: {},
+          context: {candidates: [{id: 'm000001', recencyBoost: 0,
+            paths: [{channel: 'association', edge: 'source', from: 'm000002'}]}]}}};
+    }});
+    const find = tag => panel.all(e => e.tag === tag);
+    const click = label => find('button').find(e => e.children.includes(label)).listeners.get('click')();
+    find('input')[0].checked = true;
+    find('input')[0].listeners.get('change')();
+    find('input').find(e => e.attributes['aria-label'] === 'Alias JSON').value = '{"vet":"miso"}';
+    find('input').find(e => e.attributes['aria-label'] === 'Follow one association').checked = true;
+    find('textarea')[0].value = 'vet';
+    await click('Preview message');
+    assert.deepEqual(calls, [['aiBuddy.read', {text: 'vet', comparison: {aliases: {vet: 'miso'}, cue: '', associations: true}}]]);
+    assert.ok(find('td').some(cell => cell.children.includes('source from m000002')));
+    await click('Open Challenger experiment');
+    assert.equal(find('textarea')[1].value, 'alternative');
+    await click('Close experiment');
+    assert.equal(find('textarea').length, 1);
+  } finally { Object.assign(globalThis, saved); }
+});
+
+test('only explicit packing submits the token budget as a Laboratory job', async () => {
+  const saved = installPanelDom();
+  try {
+    const calls = [];
+    const panel = laboratoryPanel({invoke: async (target, args) => {
+      calls.push([target, structuredClone(args)]);
+      return {available: false, reason: 'No work'};
+    }});
+    const find = tag => panel.all(e => e.tag === tag);
+    const click = label => find('button').find(e => e.children.includes(label)).listeners.get('click')();
+    find('input')[0].checked = true;
+    find('input')[0].listeners.get('change')();
+    find('input').find(e => e.attributes['aria-label'] === 'Context tokens').value = '8192';
+    find('textarea')[0].value = 'hello';
+    await click('Preview message');
+    await click('Pack message');
+    assert.equal(calls[0][0], 'aiBuddy.read');
+    assert.equal(calls[0][1].payload.budget, undefined);
+    assert.deepEqual(calls[1], ['aiBuddy.intervene', {capability: 'aiBuddy.debug.laboratory.pack@1',
+      payload: {text: 'hello', comparison: {aliases: {}, cue: ''},
+        budget: {contextTokens: 8192, outputTokens: 1536, marginTokens: 512}}}]);
   } finally { Object.assign(globalThis, saved); }
 });

@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointG.py ; version: 5
+# file: tests/first_party/applications/aiBuddy/test_checkpointG.py ; version: 6
 """Checkpoint G: browser frontend - the bridge maps Invocations to the loop and loop events to tracks.
 
 HTTP and browser behaviour of frontend.host/frontend.kit are platform-tested;
@@ -69,6 +69,7 @@ def test_messages_from_the_browser_reach_ai_buddy_and_the_conversation_track(mak
     said = invoke(h, "aiBuddy.say", {"text": "Hi there"})
     assert outcome(h, said) == {"role": "result", "invocationId": said, "value": {"queued": True}}
     drain(h)
+    assert h.state.load("aibuddy/experiences/e000001")["source"] == "browser"
     conversation = track(h, "aibuddy.conversation")
     assert [(item["from"], item["text"]) for item in conversation] == [("user", "Hi there"), ("buddy", "Hello from Buddy")]
     assert h.spoken == ["Hello from Buddy"], "terminal events still fire"

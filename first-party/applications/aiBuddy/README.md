@@ -111,9 +111,26 @@ The Situation panel and status inspection include the episode state/count.
   Queue (`/task`), Important (`/task!`, `/important`), Interrupt (`/now`) and
   Choice (`/choose`). AI Buddy can set itself later work with `<intend>` and
   keep thinking with `<continue>`.
-- New user input amends an open input undertaking. `--interrupt-policy cancel`
-  stops a running inference for new input and keeps its partial output as an
-  incomplete step; the default `finish` lets it complete first.
+- New messages join pending or in-progress input work. With `finish`, generation
+  can finish first. If receipt commits before action processing, the old output
+  stays inspectable as superseded and Buddy prepares again with both messages.
+  With `--interrupt-policy cancel`, successful cancellation retains an incomplete
+  step. Already committed actions stand. The ordering boundary is the application
+  Job, so sending a message cannot retract speech already in dispatch.
+- To inspect a correction, use `/break on`, send a message, then `/continue` to
+  the output pause. Send the correction before accepting the response. Compare
+  the old and new inference records with `/record` or browser Inspect. Look at
+  `inputs.experienceIds`, `amendmentSequence`, `supersededBy`, and the work
+  record's `inputDispositions`. Processed means a result was handled. It can
+  be silent, and cannot prove attention. `/why` reports the source basis and
+  recorded channel. Historical channel evidence can be unknown.
+- Suspending work parks its current attempt. Abandonment ends it. A purpose
+  edit requests a fresh attempt. Explicit inactivity holds ordinary active
+  phases and unsent speech until activation. Passive work may still run.
+  A format error still needs explicit repair or acknowledgement.
+- Save diagnostics include generation, elapsed time including runtime wait,
+  file size when available and requests combined during the save. They are
+  observations of adapter saves. The launcher final save is separate.
 - Prompts show elapsed and active thinking time, with configurable pressure
   to conclude based on active time only (debugger pauses are not counted).
 
@@ -171,6 +188,23 @@ The Situation panel and status inspection include the episode state/count.
   `--settings '{"periodic": [{"name": "reflect", "everySeconds": 1800, "establishes": "memory-processing"}, {"name": "ideas", "everySeconds": 86400, "establishes": "salient-subjects"}], "passive": {"maxCandidates": 3, "candidateLifetimeSeconds": 86400}}'`.
   Nothing passive runs by default.
 
+  Use `/coverage` or **Tools → Passive coverage and gap preview** to inspect
+  the two confirmed prefixes, the positions reached by normal selection
+  (`through`), and the next normal and repair batches. The preview reads
+  committed state. A paused prompt can already contain one of those batches.
+  For example, with a batch size of one, a note related to the current
+  experience may appear as an association and still be next for review.
+
+  Older saves and edited prompts may leave gaps. `/backfill` runs one batch
+  of those gaps with the ordinary prompt and records the result for inspection.
+  It updates coverage and work history but suppresses all proposed actions,
+  including new memories and reactions. In browser Tools use **Passive
+  processing** with `{"activity":"memory-processing","backfill":true}`.
+  Finish any open normal review first. Inspect the completed inference's
+  `inputs`, `rendering`, `submittedPrompt` and `coverage` to compare selection,
+  associations, confirmed primary rows and exempt outputs. A confirmed row
+  establishes a processing opportunity. Model attention remains unknown.
+
 - Browser UI (Checkpoint G): `run.bat` prints a `Browser UI:` link (add
   `--open` to open it). Open it in any local browser, in one or more tabs:
   conversation with an input box, live inference output with Stop, the
@@ -183,6 +217,153 @@ The Situation panel and status inspection include the episode state/count.
   private access token after `#`; it changes every start. F5 / Ctrl+F5 keep
   working in that tab; a new tab needs the link (`/ui` prints it again).
   `--no-ui` runs terminal only; `--ui-port` fixes the port.
+
+## Revising understanding
+
+Use **Inspect → Understanding and revision history** or `/stance m000001`.
+Read the original contribution, revisions, possible source roots and effects
+on work. Use the actual memory ID and current revision in **Intervene →
+Revise understanding** or the terminal. Here is a sequence for a new note
+that originally placed Ada in Brno.
+
+```text
+/stance m000001
+/revise {"id":"m000001","expectedRevision":1,"operation":"identify","subject":"cat:Ada","relation":"home","reason":"The cat is a separate referent"}
+/revise {"id":"m000001","expectedRevision":2,"operation":"change","effectiveAt":"2026-12-15T10:00:00Z","text":"Ada lives in Prague","reason":"Moved on December 15"}
+/stance m000001 {"effectiveAt":"2026-12-14T12:00:00Z"}
+/revise {"id":"m000001","expectedRevision":3,"operation":"correct","text":"Ada has always lived in Prague","reason":"The Brno address belonged to the person"}
+/stance m000001 {"effectiveAt":"2026-12-14T12:00:00Z"}
+```
+
+The first historical lookup returns the original address. The second applies
+the retroactive correction. Add `knownAt` (ISO time) or `knownThrough`
+(the knowledge sequence on an inference) to restrict either lookup to what
+Buddy knew then. Read `asOf` for the selected position. History includes
+all revisions within the knowledge cutoff. Legacy notes start at revision 0.
+
+Use `dispute` with competing text, `resolve` with the reviewed position, or
+`withdraw` with a reason to retire a claim. Optional `sourceIds` can link
+local experiences and notes. A shared name never links two subjects.
+Historical records, delivered replies and old prompts stay intact. Future
+prompts mark affected material. Each revision scans memory and inference
+history and supersedes outstanding prepared or generated attempts, even
+when unrelated, because selection may change. Inspect held work before
+releasing it. In **Change work**, use action `review` with the exact
+`revisions` map from `reviewRequired`, or for example
+`/review w000002 {"m000001":4}`. Review does not rewrite a plan.
+
+Plain `<remember>` remains available. To offer model proposals use
+`--settings '{"stanceProposals":true}'`. The prompt supplies the current
+scope and eligible IDs when there is room. The reserved `@stance/1 ` prefix
+inside remember requests a classified note. An optional target and reason
+open a dispute only for a matching subject and relation. The developer
+chooses how to resolve it. Inspect the inference's `memoryDecisions` for
+rejections. Edited prompts cannot authorize citations. Valid citations
+establish source identity and visibility. Semantic support remains unassessed.
+
+## Indexed retrieval trial
+
+The default remains the full lexical scan. To try the index on a disposable
+instance, choose one of these startup settings.
+
+| Setting | Active preparation and explicit recall |
+| --- | --- |
+| `--settings '{"indexedRetrieval":"verify"}'` | Use both paths. Compare the corpus, rendered active prompt, selected hits and recall results. On disagreement use the scan and discard the index. |
+| `--settings '{"indexedRetrieval":true}'` | Use indexed lexical search without the comparison scan. |
+| `--settings '{"indexedRetrieval":false}'` | Use the original scan. |
+
+Start with **verify**. Try a conversation, a correction and a recall after
+a paused prompt. Open the full decision trail. Look for `retrievalIndex`
+at preparation and `recallIndex` for eligible recall after generation.
+A `matched` result applies only to that observation. A `scan-fallback`
+indicates a disagreement. Keep that inference ID for investigation.
+Verification performs extra reads and rendering without another model call.
+
+The first active lookup builds postings from the current save. Subsequent
+lookups can reuse them or extend them with new records. A revision, rollback
+or divergent history forces a rebuild. The trial stores small integrity
+markers in Buddy state. Postings stay in memory and disappear at restart.
+Inspect `mode`, `rowsRead` (index maintenance only), `directRows` (distinct
+render lookups), `postingsVisited` and `terms` (vocabulary size). Use the
+operating budget for broader read counts. Measure performance with verification
+off. Cold builds and common queries can still be expensive.
+
+This switch preserves the live lexical scoring policy. The Laboratory's
+Unicode and alias experiments remain isolated. Passive processing, developer
+search and historical reconstruction still use scans.
+
+## Operating budget and recovery
+
+**Copy an important instance before the first load with this version.**
+Loading upgrades the state envelope to `aibuddy.state@7` and can immediately
+publish a save. Older Buddy builds cannot read the new envelope. Existing
+addresses and historical inference records remain valid. Use `/record`
+or the browser record viewer for expanded text, including retries and edits.
+
+Open **Tools → Operating budget and saves** or run `/budget`. The report
+combines application counters with a host observation taken just after the
+inspection. Directory totals are sampled only on request. Large directories
+can make this read slow. The observations can span a concurrent save.
+
+| Field | How to use it |
+|---|---|
+| `activity` | Compare two readings in the same run for logical reads, UTF-8 material text read and compact inference JSON staged. Repeated reads and writes count each time. |
+| `load` | Compare the generation selected at load with the highest number reserved at that point. A non-empty `fallbackFrom` identifies the pointer generation the store could not use. |
+| `acceptedGeneration` | Last generation the runtime accepted. A subsequent failed save can leave newer work only in memory. |
+| `inventory` | Count full bundle files, their logical bytes and numbers above the pointer. Names and the pointer alone cannot validate recovery. |
+| `running`, `followUpQueued`, `mergedPending` | Distinguish an active save from the coalesced request waiting behind it. |
+| `lastOutcome`, `lastFailure`, `lastSuccessfulSave` | A later success retains the earlier error for inspection. Queue and lane waits have separate clocks. |
+| `forecast` | Estimate remaining full saves and seconds at recent adapter cadence. A short burst, another instance or changed usage can make this inaccurate. |
+
+For a reserve of 16 GiB, for example, launch with `--reserve-mib 16384`.
+The default is **0**, preserving existing behaviour. A positive setting
+holds optional work, non-important periodic checks and proactive starts
+when free space falls to the configured amount plus the last observed
+bundle size, or when free space is unavailable. Already generated results
+can finish. User work, important work, manual Laboratory requests and saves
+can still consume disk. The reserve is a scheduling threshold, with no
+filesystem allocation or guarantee that a final save will fit. Recheck
+occurs on new activity and within 60 seconds of idle time. No generation
+is removed and the save policy is unchanged.
+
+Before enabling more frequent autonomous activity, capture two budget
+reports from a representative Windows session on a disposable copy.
+Record elapsed time, workload and other instances on the same volume.
+Compare the change in generation bytes per hour with free space, save
+waits and the forecast window. Include quiet time and conversation bursts.
+If saves fail or occupied files exceed the pointer, preserve the full
+directory and inspect the error before restarting. A restart can abandon
+unsaved state. The report performs no repair.
+
+## Following a decision
+
+Open an inference or communication and expand **Decision trail and missing
+memories**. Click **Inspect decision**. The links open the work, its
+triggering inference, nearby attempts and source records. Tools also offers
+**Decision trail** by ID. Terminal examples use the same read-only inspection.
+
+| Command | Question |
+|---|---|
+| `/trail e000004` | Which inference produced this communication, what actions committed and was delivery acknowledged? |
+| `/trail i000003 m000001` | Was this memory eligible at preparation, where did it rank and which sections rendered it? |
+| `/trail i000003 m000001 1` | How did the first explicit recall treat it after generation? |
+| `/record i000003` | What exact text and interventions survive? |
+| `/why m000001` | Which source experiences and memories belong to this note? |
+
+For a reaction, follow the work origin to the earlier passive inference.
+A question about a cat can come directly from queued work. Check whether
+the cat's name was independently selected, rendered or present in an edit.
+A recall result can appear in the next prompt. It cannot explain text
+already generated by that call. A section omission applies only to that
+section. Other routes may carry the same words.
+
+The trail labels reconstructed selections and unavailable evidence. A lookup
+can read the full historical prefix and waits for the application lane.
+The save field reports the last successful adapter save seen this run.
+A positive ordering observation places processing before that request.
+It does not verify bundle contents. Acknowledgement cannot establish human
+receipt. Model-reported thoughts and text matches cannot establish causality.
+The Laboratory can replay the stored submission independently of trail data.
 
 ## Layout
 
@@ -398,6 +579,104 @@ retrieval and prompt builder. If user-input work is already open, the
 message joins that work in a temporary view. Preview does not send the
 message or simulate scheduling and lifecycle changes. Temporary identifiers
 in the evidence do not refer to newly committed records.
+
+### Compare retrieval
+
+Enable **Compare retrieval** before **Preview message** or **Preview work**
+for active work. Both prompts use the same observation time, memory,
+work and Composer configuration. The current column uses Buddy's actual
+automatic retrieval. The challenger uses Unicode terms and optional
+experiment inputs. Neither preview runs a model or schedules work.
+
+For example, with a note about Miso sleeping upstairs, try “Call the vet”
+and enter `{"vet":"Miso"}` in **Aliases**. Enter the note's ID as the
+target. Check which term matched and whether the note reached either
+prompt. A supplied alias tests the value of an association. Buddy has
+not learned that association. A context cue always contributes terms.
+Aliases expand matching original query terms once.
+
+- Inspect the top 20 matches before filtering, filter counts, the first
+  eligible hit beyond the cutoff and the target's rank or exclusion reason.
+- Compare selection with what the template rendered. A target can appear
+  through another route, such as recent experience.
+- Set an optional challenger character budget. The challenger removes
+  whole hits from the end and renders again, preserving revision notices.
+  If required context alone exceeds the budget, no challenger experiment
+  opens. A character limit cannot establish model token fit.
+- Expand either prompt and open its experiment to edit or generate with
+  the existing Laboratory controls. Opening a preview never applies a
+  retrieval policy to Buddy.
+
+Each comparison builds disposable indexes and checks lexical ranking
+against a fresh full scan. Timings include separate cold construction
+and lookup costs. Large histories can make inspection expensive. The
+read counts cover the full comparison including both prompt paths.
+
+### Packing prompts with a token budget
+
+In **Inference Laboratory**, enable **Compare retrieval**, then expand
+**Pack with the selected model tokenizer**. Select active work or type a
+hypothetical message. Use **Pack work** or **Pack message** to measure a
+fresh comparison. Ordinary Preview buttons continue to run locally without
+provider access.
+
+Packing sends complete rendered prompts to the configured provider for
+token estimates. It can load the currently selected managed model and
+delay Buddy on the shared executor. It generates no reply and applies no
+actions. An external provider receives the prompt text, including memories.
+
+- Leave **Context** blank to use the configured allowance. Managed mode
+  divides the configured context by parallel slots, rounding down.
+  Enter a smaller per-request ceiling if needed. If the context size is
+  unknown, supply it explicitly. Use the actual per-slot limit for an
+  external server.
+- **Output** defaults to 1,536 tokens and becomes the experiment's initial
+  maximum generation length. **Margin** defaults to 512 tokens. With
+  8,192 context tokens this leaves 6,144 for the complete input.
+- Inspect the input estimates and **Packing attempts and revision notices**.
+  The current prompt remains intact for comparison. The challenger removes
+  whole automatic hits in reverse ranking order and renders again. Other
+  context, including earlier steps and applicable corrections, stays intact.
+  If that context alone exceeds the allowance, no challenger opens.
+- The provider call limit is 16 distinct estimates per job. If necessary,
+  packing skips intermediate sizes and tries the required context alone.
+  The report shows how many sizes were skipped. An unsupported estimator
+  or provider error stops packing.
+
+Estimates apply to the captured prompt and model. Editing or changing
+models can invalidate the fit. For a different managed model, the estimate
+still describes the original selection. Packing leaves Buddy's live
+retrieval and generation settings unchanged.
+
+### Trying context and associations
+
+Under **Compare retrieval**, try “How did it go?” with a saved note
+about Miso's appointment and an eligible open task to call about Miso.
+First preview with all switches off. Enable **Use eligible work purposes**
+and preview again. In **Candidate paths**, look for the task ID and the
+matched word. Check the actual prompt for the appointment. An appointment
+alone cannot tell Buddy whether the visit happened.
+
+| Challenger switch | What it does |
+| --- | --- |
+| Use eligible work purposes | Search using the three newest eligible other activities with meaningful purposes. Exclude passive and review-held work. |
+| Follow one association | Expand up to five leading matches through source references, reverse references or an explicitly identified shared subject. Retain up to four newest neighbours per seed. |
+| Favor recent records | Boost matches by up to 20%, halving the boost each day since recording. This measures record age, independently of when the event occurred. |
+| Defer repeated sources | Move candidates whose known roots are already represented behind the first group. They can still fill remaining slots. Unknown ancestry and contested notes receive no such penalty. |
+
+Any switch enables experimental rank fusion. The query and work channels
+each contribute up to 20 eligible hits. Each channel contributes once per
+candidate, using the reciprocal of 60 plus its rank. The association
+channel adds at most 20 paths. Scores are comparable within this experiment.
+Check the final order after source deferral. Select a target ID to distinguish
+a missing match, shortlist or association limit, final cutoff, character
+budget and template omission. A source route can reflect shared context
+without proving a claim. This experiment makes no changes to live ranking.
+
+The limits bound candidate expansion. The comparison still reads the corpus,
+and associations may inspect every memory's current revision.
+
+### Using a Composer draft
 
 To experiment with definitions, load and edit **Prompt Composer**, then
 check **Use unapplied Prompt Composer draft** before previewing. Finish

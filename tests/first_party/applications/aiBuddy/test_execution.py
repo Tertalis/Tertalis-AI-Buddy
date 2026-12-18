@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_execution.py ; version: 3
+# file: tests/first_party/applications/aiBuddy/test_execution.py ; version: 4
 """Application execution (step 6): AI Buddy's declared step under the platform executor.
 
 Step outcomes, due-time sleep, breakpoints and developer holds as idle,
@@ -85,6 +85,9 @@ def test_pending_saves_are_coalesced_and_drained_even_after_failure(makeHarness,
         release.set()
         h.settle()
     assert len(attempts) == 2, "requests arriving during one save need only one follow-up save"
+    assert any("requests folded into follow-up=0" in text for text in h.diagnostics)
+    if not failFirst:
+        assert any("requests folded into follow-up=20" in text for text in h.diagnostics)
     assert all(name.startswith("aiBuddySave") for name in attempts)
     assert any("test save failure" in text for text in h.diagnostics) is failFirst
 

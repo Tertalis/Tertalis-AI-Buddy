@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointA.py ; version: 6
+# file: tests/first_party/applications/aiBuddy/test_checkpointA.py ; version: 7
 """Checkpoint A runtime contracts with a deterministic stub provider.
 
 These tests verify orchestration, state and persistence mechanics. They do
@@ -47,7 +47,7 @@ def test_hello_breakpoint_edit_continue_and_exact_submitted_prompt(makeHarness, 
         harness.continueRun()
 
         assert harness.providerPrompts() == [edited]
-        record = harness.state.load(f"aibuddy/inferences/{paused['inferenceId']}")
+        record = harness.read("aiBuddy.debug.record.describe@1", {"id": paused["inferenceId"]})
         assert record["state"] == "completed"
         assert record["builtPrompt"] == built
         assert record["submittedPrompt"] == edited
@@ -142,7 +142,7 @@ def test_interrupting_a_running_inference_leaves_it_prepared_and_uncommitted(mak
         assert not worker.is_alive()
 
         paused = harness.pauses[-1]
-        record = harness.state.load(f"aibuddy/inferences/{paused['inferenceId']}")
+        record = harness.read("aiBuddy.debug.record.describe@1", {"id": paused["inferenceId"]})
         assert record["state"] == "prepared"
         assert harness.spoken == []
         assert harness.driver.lastPartialOutput == "partial thought"
@@ -221,7 +221,7 @@ def test_breakpoint_mode_pauses_after_the_response_before_acting_on_it(makeHarne
     harness.driver.continueExecution()
     harness.settle()
     assert harness.spoken == ["Edited hi."]
-    record = harness.state.load(f"aibuddy/inferences/{paused['inferenceId']}")
+    record = harness.read("aiBuddy.debug.record.describe@1", {"id": paused["inferenceId"]})
     assert record["state"] == "completed"
     assert record["generatedOutput"] == scriptResponse("Greeting back. <say>Hi.</say>")
     assert record["rawOutput"] == scriptResponse("Greeting back. <say>Edited hi.</say>")

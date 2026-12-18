@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/conftest.py ; version: 10
+# file: tests/first_party/applications/aiBuddy/conftest.py ; version: 11
 """Shared AI Buddy test harness: RuntimeHost with a ManualClock, AI Buddy and a scripted stub provider.
 
 AI Buddy runs executor-driven: the platform executor runs its step and the
@@ -37,9 +37,14 @@ class StubProvider:
     def __init__(self, config):
         self.responses = list(config.get("responses", []))
         self.log = config["log"]
+        self.measure = config.get("measure", False)
+
+    def estimateInputTokens(self, query):
+        # Synthetic model with per-request framing for packing fixtures.
+        return 17 + len(query.payload.encode("utf-8"))
 
     def getExecutionProfile(self, *, model, providerOptions):
-        return LlmExecutionProfile(contextWindowTokens=8192)
+        return LlmExecutionProfile(contextWindowTokens=8192, tokenEstimator=self if self.measure else None)
 
     def stream(self, request):
         with open(self.log, "a", encoding="utf-8") as handle:
@@ -149,7 +154,7 @@ class Harness:
     def __init__(self, tmp_path: Path, responses, *, applicationId: str | None = None,
                  memory: dict | None = None, settings: dict | None = None,
                  interruptPolicy: str = "finish", frontend: bool = False, llama: dict | None = None,
-                 promptPackRoot: Path | None = None) -> None:
+                 promptPackRoot: Path | None = None, measure: bool = False) -> None:
         """llama: a managed llama.cpp catalog; the platform-managed server replaces the stub provider
         (process and HTTP must then be faked by the test, see test_checkpointH.py)."""
         stubRoot = tmp_path / "stub"
@@ -188,7 +193,7 @@ class Harness:
                 response = {**response, "text": _scriptedResponse(response["text"])}
             scripted.append(response)
         config = {"aiBuddy": aiBuddy,
-                  "stubProvider": {"responses": scripted, "log": str(self.log)}}
+                  "stubProvider": {"responses": scripted, "log": str(self.log), "measure": measure}}
         plan = FRONTEND_PLAN if frontend else PLAN
         if llama is not None:
             plan = ManualActivationPlan(packIds=("llmDrivers.llamaCpp", *plan.packIds[1:]))

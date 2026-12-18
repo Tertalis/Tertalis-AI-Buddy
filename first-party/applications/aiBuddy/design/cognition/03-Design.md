@@ -1,0 +1,98 @@
+# A memory Buddy can reconsider
+
+Proposal for the application only. The first useful change is to let Buddy say “I thought Miso was yours because you were taking her to the vet. You later explained you were looking after her.” That requires preserving both what was said and what Buddy made of it. Better nearest neighbours alone cannot supply the distinction.
+
+## Architecture choice
+
+| Approach | Accuracy and audit | Runtime and failure cost | Adoption and replacement |
+|---|---|---|---|
+| Keep flat notes, improve wording | Cheap orientation, no durable answer to which version is current | More contradictory text consumes context, repeated scans and saves persist | Useful control condition. Easy rollback. |
+| Mutable profile as truth | Fast current answers when edits are right, conflates uncertainty and loses past positions | Cheap lookup, one bad merge spreads, rollback needs separate history | Use only as a derived view. |
+| Full event sourcing and external graph as authority | Powerful temporal joins if all decisions and reducers are captured | Second storage authority, difficult cross-store restart and version replay. Graph links still need adjudication | Reject as first migration. The existing app already has transactions and addresses. |
+| **Application evidence, revision records and disposable indexes** | Explicit time, attribution, competing accounts and historical explanations. Still depends on extraction quality | Extra writes and consistency checks, full saves still grow. Can serve direct lookups during rebuild | Additive, opt-in shadow reads, replace retrieval components independently. Recommended. |
+| Model-managed notebook or recurrent summary | Fluent compression, weak attribution and unpredictable omission | Recurring inference, cumulative distortion and prompt competition | Useful experimental reading aid tied to originals. Reject as sole continuity store. |
+
+Keep the current declared step, application executor, Value System, application save/load hooks, managed provider, prompt rendering, debugger and outbox. Inside the AppPack separate evidence validation, claim revision, retrieval, prompt allocation and deliberation policy behind small inputs and outputs. A policy receives a read view, time, work, frozen permissions and limits. It returns decisions and proposed effects. Only the phase owner validates and commits those effects. A renderer or index cannot mutate cognition. Use language-neutral records and explicit versions so a different implementation can replay decisions. Avoid creating a parallel scheduler or a second global memory API. Check Pack loading and registration constraints before choosing Python module boundaries.
+
+## What should be authoritative?
+
+| Question | Proposed record and interpretation |
+|---|---|
+| What happened? | Record only the event the application can establish. Receiving a report, committing a move, observing a visible result and dispatching speech are different events. External reality can remain unknown. Hidden board data stays outside cognitive access. |
+| What did Buddy observe? | Separate incoming event from information selected, represented in submitted text or exposed by another capability. A delivered prompt proves availability at the application boundary. Attention remains unknown. |
+| Who said what? | Preserve exact source, actor, channel or unknown, capture and event time, scope and optional span. “Alex says Jo saw X” is attributed testimony with a chain, never two confirmations. |
+| What was inferred or suspected? | A proposition with subject identity candidates, predicate, object, qualifiers, polarity, time interval, derivation kind, cited support and counterevidence. Allow tentative hypotheses without a resolved subject. |
+| What does Buddy believe? | A dated stance revision such as undecided, suspected, provisionally accepted, disputed or withdrawn. Store rationale, authority, predecessor and reason for change. A latest-view pointer accelerates lookup. Evidence and stance may disagree. |
+| What is remembered? | A particular retrieval or reconstruction, scoped to a call and policy. Retrieval isn't endorsement. A failed search is an outcome of that search. |
+| Forgotten, mistaken or corrected? | Track accessibility separately. A reconstructive retelling can disagree with the source. Store the retelling with its derivation, a discrepancy and any later adjudication. Correction changes the applicable interpretation, retaining the mistake and its consequences. |
+
+These axes are independent. “Processed” says how a note arose. “Inferred” describes the basis for a claim. “Disputed” describes a stance. “Hard to recall” describes access. Store only fields that are known. Allow free text for memories that do not reduce to assertions, including impressions, plans and episodes. Preserve original language. A note may contain several claims with different support. An intention without accepted work creates no obligation. A belief about personality or tool access cannot rewrite stable traits or authorize actions.
+
+### Proposed record relationships
+
+All keys scoped to instance and history lineage. Retain old e, m, w, i, rule, game and outbox IDs. Use separate versioned addresses for contributions, stance revisions, links, inquiry state and compact selection receipts. Preserve every committed interpretation that affects behaviour. The following example illustrates how the history would evolve.
+
+| Record | Content | Why it matters |
+|---|---|---|
+| e1, Mon | “I'm taking Miso to the vet.” | Direct evidence of a report of a plan. Visit and ownership unknown. |
+| m1, i1 | “Miso is probably the user's cat.” | Free interpretation, cited span in e1. Root e1. |
+| c1 revision 1 | Owns(user,Miso), suspected, basis m1 | Does not collapse carer and owner. No independent support from Buddy repeating it. |
+| e8, Wed | “Miso is my sister's cat. I was only helping.” | New attributed report about the same interval. |
+| c1 revision 2, c2 revision 1 | Withdraw earlier assumption, provisionally accept attributed sister ownership. Retain carer possibility. | Link to e8 and prior version. Queue dependent conclusions for re-evaluation. |
+| inquiry q1 | “Should I still ask about that visit?” | A pending question may survive withdrawal of an assumption. Check the original plan before asking. |
+
+Record **effective time** separately from **time learned**. Query “what did I believe on Tuesday?” with a knowledge cutoff. Query “who owned Miso then, given what I know now?” with today's cutoff and Tuesday's effective interval. Unknown interval stays unknown. “She moved in today” can end a prior interval. “She never lived here” challenges that interval. A new source does not automatically win. Do not equate name matching with identity. Preserve alternative referents until the context resolves them.
+
+### Formation and correction procedure
+
+1. Always capture the input and accepted effects through their existing paths. Attach source links from the frozen attempt, role and edit trail. Record **available**, **cited**, **validated as referring to a real source**, and **supports the proposition** separately. Text offsets refer to a digest and Unicode code-point offsets in the original text. A real span may still contradict its citation.
+2. Keep the existing remember action working. Offer an optional structured proposal on a versioned contract, or enrich a selected legacy note through a bounded later pass. Accept unclassified notes. A direct request to remember or correct something should produce a traceable disposition, including uncertainty or refusal. Avoid relying on a generated remember tag as the sole route. Provide a deterministic developer correction path by target ID, with actor and reason.
+3. Match a potential correction against subject, relationship, scope and time. Explicit target and unambiguous owner self-report can revise the owner's stated preference. Third-party reports, hypotheticals, jokes and inferred corrections normally create candidates. On ambiguity, mark conflict, qualify the answer or ask only when the distinction affects the task. Source reliability is contextual, e.g. a direct game result outranks a guess about a move. An operator edit establishes that someone intervened. Its content can still be wrong.
+4. Commit new stance, evidence links, prior pointer and re-evaluation obligations together after checking expected revisions. Guard stale derivatives at read time immediately, including summaries and pending work. A background reverse-link walk can then reconsider them without blocking the correction. Preserve independent support if one basis is withdrawn. Do not retract a delivered utterance from history. Consider a separate clarification if it matters.
+5. Count independent origins. Track derivation roots and shared testimony, treating unknown dependence conservatively. A reflection quoting a reply derived from the same observation adds no support. Repeated independent encounters can strengthen access. Rehearsal and frequency of retrieval must never silently raise confidence. Do not infer independence from different record IDs. Bound traversal, reject derivation cycles and label incomplete ancestry.
+6. Keep forgetting off as a simulated policy initially. Later compare reduced spontaneous availability by age, disuse and salience with baseline. Explicit recall may search more widely. A reconstruction should expose uncertainty and allow source checks. Keep authoritative developer lookup independent. Suppression must cover aliases, summaries, indexes and future prompt routes, including recent and previous-step context, within its declared scope. Physical erasure across saves, exports and experiments is a separate unresolved request.
+
+## Retrieval choices under one test
+
+Compare correct source coverage, stale leakage, inspectability, latency, context, build cost and local resource contention on the same histories and prompts.
+
+| Candidate | What it recovers and what it misses | Audit and operational cost |
+|---|---|---|
+| Existing rarity score | Exact terms and names, poor on inflection, Czech and paraphrase. Negation can disappear. | Simple reference baseline. Full scans, timestamp ties, corpus-dependent scores. |
+| Unicode lexical postings with optional BM25 and character n-grams | Names, morphology, typos and exact quotes. Still weak on unrelated wording. | Explain matched terms, preserve negation and original spans. Postings need revisions, n-grams raise size. |
+| Temporal, work and associative expansion | “How did it go?” can follow a pending appointment, linked pet, participant or recent episode without overlap. Ambiguous links can spread mistakes. | Explicit paths and time filters are reviewable. Bound hops, fan-out and relation types. No full graph service needed. |
+| Dense embeddings | “Animal hospital” may find “vet” without a link. May conflate owners, polarity, dates and similar pets. | Model, version, normalization and text boundaries matter. Reindex on model change. Similarity is no proof. |
+| Cross-encoder or LLM selection | Can read negation and competing accounts within a shortlist. Cannot recover absent candidates. | Extra inference and instability. Record candidate order, parameters and selected IDs. Keep deterministic constraints outside. |
+| Mixed shortlist and deterministic rerank | Complementary recall, explicit contradiction handling and diversity by episode. | More moving parts. Measure each addition against the previous stage. Disable a failing channel independently. |
+
+**Suggested sequence for a request**
+
+1. Resolve intent (current answer, as-of, explicit search, verbatim, planning or reflection), work scope and evidence horizon. Include current inputs, outstanding question, selected recent entities, applicable state, active goals and known relationships as independent cues. Do not assume a proactive turn has query text. Explicit “more” remembers the search session and can include a source again on deliberate request.
+2. Fetch bounded candidates per channel, including exact ID and time ranges. Initially try 20 per channel, one hop and up to four links per seed with a global cap. Use reciprocal rank fusion as a transparent starting point, summing 1/(60+rank) per channel. These are experimental knobs. Compare performance with plain union and lexical alone. Preserve raw scores, direction and paths. Keep strict instance, permission and as-of constraints before exposure.
+3. Expand current corrections, counterevidence and original support for shortlisted claims by direct lookup even when their vocabulary differs. Drop or label superseded material for present use. Never let a top-k cutoff separate a stale claim from its correction and present it alone. If the evidence package cannot fit, report uncertainty or request a narrower read. Apply this across previous steps, state, rules and summaries where they repeat a claim.
+4. Within applicable results prioritize task fit, temporal overlap, explicit importance and limited reinforcement by independent episodes. Use elapsed time as a soft cue for recent plans, less for enduring identity. Emotional significance may be recorded explicitly as attributed impact, with a reason and scope. Cap its influence and avoid repeated distress cues. No global numeric mood is needed. Deduplicate versions and related retellings, reserve room for contrary evidence. Use stable ordering and numeric sequence tie breaks.
+5. Allocate prompt space after required protocol, user input, important state, work and output allowance. Example only, 8,192 context with 1,536 completion, 512 margin and 4,096 mandatory leaves 2,048 for recall and optional steps. Use the actual model tokenizer if available, label estimates otherwise. Respect template order and record truncation and replacement. If required material alone exceeds capacity, surface that condition and split the work, never silently omit an instruction or correction.
+6. Save a compact receipt with corpus cutoff and identity, versions, query cues, filters, selected IDs, rejection counts, boundary scores and exposure mapping. Detailed candidates can be an opt-in bounded capture. Exact missing-ID replay requires the original cohort, ranking implementation and features, including at result-time recall. A digest verifies bytes but cannot reconstruct them.
+
+**No shared words.** “Did the little one get the all-clear?” has little lexical connection to “Miso has a veterinary appointment”. A current task about a pending visit can seed the appointment, then Miso, then the unresolved outcome. The right answer may be “You told me about the appointment. I don't know the result.” Without an entity cue try semantic retrieval experimentally. With two equally likely pets ask which one. Retrieving the appointment never proves a visit happened.
+
+At 100,000 items, 384 float32 dimensions take about 146 MiB per full matrix before overhead. An exact dot-product pass examines 38.4 million components. At one million, about 1.43 GiB and 384 million components. Start with a CPU exact comparison on a frozen sample. Try approximate neighbours only if measured latency warrants it and compare recall loss. Avoid assuming Windows Python 3.15 wheels, a free embedding endpoint or spare VRAM. A local side index can be disposable. Scope by instance, lineage, schema, policy, content digest and model fingerprint. Rebuild a shadow version from authoritative events in bounded chunks, reconcile intervening writes and switch only when coverage verifies. Serve a bounded tail or disclose partial search during recovery. Never trust an index newer than a restored root.
+
+## Continuous thought without a permanent prompt
+
+Persist a question independently of individual work records. Carry the initiating observation, motivation, competing possibilities, evidence revisions already considered, disconfirming evidence sought, obligations, next eligible trigger, progress, stop reason and remaining budget. A fresh call gets a short question, last meaningful change, sourced alternatives and the current task. Preserve any exact source needed for detail. Completed work can leave an open question. Closing a question does not declare its answer true.
+
+- **Trigger** on new evidence, correction, a due promise, unexplained outcome, or bounded sample of older material under a new understanding. Select by relevance, possible impact, uncertainty that can be reduced, elapsed opportunity and cost. An obligation with a deadline remains explicit work. Curiosity cannot manufacture an obligation to speak.
+- **Advance** one existing work slice. For example, a loss raises “Did this rule assume an edge neighbour?” Compare an earlier success and loss, cite boards and rule versions, record a narrower hypothesis. Later evidence can reopen it. A pet appointment creates a different question with no available result. Wait for information instead of inferring the outcome from repeated reflection.
+- **Stop** on resolution, no informative next step, repeated evidence, exhausted budget or explicit abandonment. Coalesce by question, scope and evidence version across child tasks. Proposed starting limits for opt-in experiments are one background call per opportunity, two unproductive attempts before parking, no unattended model switch and a daily per-instance allowance plus a shared host ceiling. No credit for rephrasing. Park malformed background results visibly without silently accepting them. Foreground debugging pauses remain intentional.
+- **Interrupt** before the next provider call, recheck state before effects and separate incomplete text from accepted progress. Use cancellation only where safe. Revalidate work, evidence and lifecycle after restart. Delay idle activity during typing, queued input, managed model changes, save pressure or another instance's foreground work where observable. With no cross-process admission signal, default to explicit single-instance background operation. No claim of instant preemption.
+- **Consolidate** only when beneficial. Create an episode summary from identified originals and current corrections. Keep unresolved details, scope, coverage, source links, omissions and supersession. Rebuild from originals on invalidation. Do not recursively summarize summaries as the only evidence. Require source drill-down for dates, promises, quotes and disputed details. Consolidation reduces prompt cost but adds storage unless a separate retention decision is made.
+
+## External evidence and its limits
+
+These papers suggest experiments. None validates this Buddy, local model or hardware.
+
+- [LongMemEval](https://arxiv.org/abs/2410.10813) separates extraction, multi-session and temporal reasoning, updates and abstention. Use its distinction between indexing, retrieval and reading to localize failures. Add Buddy-specific agency, delivery and correction tests.
+- [BEIR](https://arxiv.org/abs/2104.08663) found a strong lexical baseline and a quality/cost tradeoff for reranking across heterogeneous tasks. This motivates measuring lexical and hybrid options on the same examples. Its datasets are different from personal histories.
+- [Lost in the Middle](https://arxiv.org/abs/2307.03172) reports sensitivity to evidence position. Vary order while holding evidence constant in the Laboratory. Results may differ on the actual local models.
+- [Generative Agents](https://arxiv.org/abs/2304.03442) demonstrates experience retrieval, reflection and planning in a simulated environment. Believable behaviour is a different endpoint from a reliable account of who said what. Use it as a comparison for autonomous work, with explicit controls against self-confirmation.

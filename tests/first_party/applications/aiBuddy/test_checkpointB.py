@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointB.py ; version: 5
+# file: tests/first_party/applications/aiBuddy/test_checkpointB.py ; version: 7
 """Checkpoint B runtime contracts: memory and inference continuation.
 
 Responses are scripted; these tests verify mechanics (what is stored,
@@ -164,9 +164,9 @@ def test_checkpoint_a_state_is_migrated_on_load(makeHarness):
 
     second = makeHarness(["<remember>migrated fine</remember>"], applicationId=applicationId)
     meta = second.state.load("aibuddy/meta")
-    assert meta["schema"] == "aibuddy.state@5"
+    assert meta["schema"] == "aibuddy.state@7"
     assert [item["from"] for item in meta["migrations"]] == [
-        "aibuddy.state@1", "aibuddy.state@2", "aibuddy.state@3", "aibuddy.state@4"]
+        "aibuddy.state@1", "aibuddy.state@2", "aibuddy.state@3", "aibuddy.state@4", "aibuddy.state@5", "aibuddy.state@6"]
     assert second.state.load("aibuddy/situation/sequence") == 0
     second.run("hello")
     assert second.state.load("aibuddy/memories/m000001")["text"] == "migrated fine"

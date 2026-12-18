@@ -1,5 +1,5 @@
 AI BUDDY - IMPLEMENTATION DESIGN
-Version 1.9 | 2026-12-17
+Version 1.18 | 2026-12-18
 
 PROACTIVE CONVERSATION ADDENDUM - 2026-12-03
 Typing follow-up: aiBuddy.composition maps to a serialized input.composition Job.
@@ -21,7 +21,7 @@ The additive aibuddy/conversation value carries format aibuddy.conversation@1,
 episode user sequence, work reservation, delivery count, bounded turn history
 and deadlines. Missing state on older saves initializes lazily at first idle.
 aibuddy/conversation-user-sequence increments only for actual received input.
-The current state@5 envelope remains compatible; old inference contracts and
+The state@6 reader retains compatibility with state@5. Old inference contracts and
 prepared prompts are unchanged. Disabled policy discards an episode on restart.
 
 Speech completes one proactive turn, even with multiple say fragments. Ordinals
@@ -84,7 +84,7 @@ gaps, workflow state and defects are tracked in the coordination records.
 02.01. All AI Buddy state lives in the Application's committed Value System
        root under aibuddy/ and is persisted by SaveBundle generations.
        Every mutating capability runs as one Job; its writes count only
-       when the Job commits. Schema: aibuddy.state@5.
+       when the Job commits. Schema: aibuddy.state@7.
 02.02. Layout: meta (schema, migrations); lifecycle; personality;
        experiences/eNNNNNN; memories/mNNNNNN; situation/sNNNNNN (State
        information); work/wNNNNNN and work/open; inferences/iNNNNNN;
@@ -111,7 +111,7 @@ gaps, workflow state and defects are tracked in the coordination records.
        be shown and replaced). Replacements are recorded interventions; the
        built prompt and the model's own output are kept. Continue carries
        an edited prompt or response (no separate replace step in the UI).
-03.03. A prepared or generated inference is offered again unchanged after a
+03.03. An eligible, current prepared or generated inference resumes after a
        pause or restart; a generated one is processed without asking the
        model again.
 03.04. Provider failures are recorded as a failed inference and failed
@@ -343,10 +343,9 @@ gaps, workflow state and defects are tracked in the coordination records.
        time (sum of inference durations) and, for input, wall time since the
        first message. Pressure texts (defaults at 3, 30 and 120 seconds;
        examples) apply by active time only, so debugger pauses never count.
-08.06. A new message amends an open user-input undertaking instead of
-       creating a separate obligation; a prepared but unrun inference of it
-       is superseded and rebuilt; earlier steps are kept; messages arriving
-       after a step exist are marked as having arrived during the work.
+08.06. Receipt amends pending or in-progress user work. Supersede both
+       prepared and generated attempts before effects. Preserve prior
+       committed steps and their frozen source membership. See 22.
 08.07. Periodic checks run deterministically without inference; a check
        may establish an activity when due. For Minesweeper a still-waiting
        undertaking is escalated to Important (a periodic requirement making
@@ -428,11 +427,10 @@ gaps, workflow state and defects are tracked in the coordination records.
 
 12. PASSIVE PROCESSING
 
-12.01. memory-processing reviews material past a cursor (batchSize,
-       default 20) with related older memories, and may record reflections
-       (processed memories) and scheduled reactions. With nothing new it
-       completes without calling the model; the cursor also moves past the
-       step's own reflections.
+12.01. memory-processing alternates between pending experiences and
+       memories (batchSize defaults to 20). It may record reflections
+       and schedule reactions. An empty batch completes without inference.
+       Section 23 defines coverage, exemptions and historical repair.
 12.02. salient-subjects reviews recent memories and open work and
        establishes up to maxCandidates (default 3) optional, spontaneous
        tasks with a lifetime (candidateLifetimeSeconds, default 86400; 0
@@ -469,6 +467,7 @@ gaps, workflow state and defects are tracked in the coordination records.
        memory.inject@1, memory.provenance@1, work.add@1, work.choose@1,
        work.change@1, situation.change@1, game.start@1, lifecycle.change@1,
        rule.list@1, rule.add@1, rule.change@1, passive.start@1,
+       passive.coverage@1,
        llm.describe@1, llm.select@1.
 
 14. CONFIGURATION (aiBuddy settings; all values are examples)
@@ -538,10 +537,10 @@ Platform design: Tertalis design/working/browser-frontend-checkpoint-01.txt.
        name the pause they were made against; a stale one is refused as
        conflict and changes nothing, so several tabs cannot act on a pause
        they have not seen.
-17.06. A pause whose inference is no longer prepared (prompt phase) or
-       generated (output phase), e.g. after a developer abandoned the
-       undertaking, is cleared with a diagnostic by continue instead of
-       executing and faulting. This applies to the terminal too.
+17.06. Invalidate obsolete pauses at the intervention boundary. A plain
+       Continue for the last cleared pause with no new pause is a harmless
+       stale acknowledgement. Superseded format errors retain an explicit
+       acknowledgement barrier across restart. See 22.
 17.07. The UI is plain ES modules with DOM text only (no HTML strings),
        styles as a constructed stylesheet, and every module declared in the
        manifest because the frontend host serves only declared sources.
@@ -763,3 +762,343 @@ Platform design: Tertalis design/working/application-execution-implementation-pl
        applications use applyRefused.* phrases. Definition keywords and
        symbols are parser syntax, not wording. Rules themselves (base rules
        in rules.json, model-written rules in state) are content.
+
+22. INPUT CONTINUITY AND PHASE ELIGIBILITY (9a)
+
+22.01. The serial Job order determines whether an input arrived before
+       effects. Attempts carry work amendmentSequence and frozen input IDs.
+       Current means latest inference of the open undertaking, matching
+       revision and membership, in progress and eligible under the same
+       scheduling predicate. Check these before dispatch and effects.
+       A completed result cannot execute twice. A retry preserves the prior
+       attempt and uses the same inference ID with a new attempt ordinal.
+22.02. Retain superseded output and interventions without interpreting
+       commands. Requeue only rendered lifecycle notices from an unsubmitted
+       preparation, excluding retry after a submission. Prompt replacement
+       records the prior notice indexes and flags unverified exposure.
+       Repeated displacement without progress is visible after three
+       supersessions. Queued messages coalesce without a time-based delay.
+22.03. Input dispositions record the first accepted processing opportunity
+       by inference and attempt, including silence. Failure or abandonment
+       before processing is explicit. Editing can remove information, so
+       membership cannot establish attention. Source IDs for new notes and
+       rules come from frozen inputs. Provenance expands the producing
+       inference's inputs or the passive primary batch, never later work.
+       Missing channel evidence is unknown. Historical raw records remain.
+22.04. A suspended attempt parks. A changed purpose or abandonment
+       invalidates outstanding effects. A format failure requires repair
+       once eligible, or explicit acknowledgement when superseded. No
+       automatic repair. Old state@5 saves remain readable. At load, a
+       pending user attempt whose sources are missing or disagree with
+       current membership is superseded and rebuilt conservatively.
+22.05. Use BuddyLoop for lifecycle submissions. Gate speech before enqueue
+       and release after committed lifecycle results. Startup uses the
+       same committed snapshot for inactivity and the pending outbox.
+       Already dispatched fragments remain dispatched. The normal outbox
+       now records pending and delivered states too. Only obsolete
+       proactive fragments can be suppressed. Acknowledgement establishes
+       adapter dispatch, never human receipt. At-least-once recovery stays.
+22.06. The serial saver reports elapsed time including lane wait, merged
+       request count and generation size by optional read-only stat of
+       the pinned store layout. No bundle reserialization, enumeration,
+       retention change, or new authoritative telemetry record.
+
+23. PASSIVE REVIEW COVERAGE (9b)
+
+23.01. aibuddy/passive/coverage version 1 belongs to memory-processing.
+       Each kind is FIFO. Alternate slots, borrowing unused capacity,
+       and persist which kind gets the next slot after a normal commit.
+       This fairness applies when review actually runs. Active work can
+       still defer it. Salience has its own recent window and records
+       its own evidence without advancing either review position.
+23.02. through records the scanned prefix per kind. unknownIds marks holes
+       within it. aibuddy/passive/cursor ends before the first hole in
+       each stream. Only primary IDs with matching built and submitted
+       prompts, a matching digest when present, rendered IDs and surviving
+       source text in that submission count as reviewed. Any prompt edit
+       changing the submission makes the whole selected batch uncertain.
+       Origin sourceIds on new results includes only confirmed primary rows.
+       Associations, latest experience context and model attention are
+       distinct. Receipt of a valid or explicitly accepted output does
+       not establish the model used any given row.
+23.03. A processed memory produced by memory-processing is exempt only
+       for this purpose. Its origin records the producing inference.
+       Exclude it from both primary and associated material for the same
+       activity. It remains available for ordinary recall and salience.
+       Advance over adjacent exemptions only. A developer note inserted
+       after preparation retains its position before a later output.
+       Commit the inference receipt, effects, work and coverage together.
+       Preparation, preview, invalid output awaiting repair, cancellation
+       and abandonment confer no credit. Preserve incomplete attempts.
+23.04. Once on loading a cursor without coverage, scan completed review
+       submissions one inference at a time. Preserve the old cursor as
+       legacyCursor. Classify unexplained rows below it as unknown and
+       leave historical records alone. Future ordinary reviews start past
+       that scanned prefix. No automatic replay. Store the repair with the
+       restart notice. The scan costs one pass over saved inferences plus
+       source verification. Current batch selection still loads all material.
+       Persisted gap storage grows with unresolved IDs.
+23.05. debug.passive.coverage@1 previews the next two alternative batches.
+       Explicit backfill on debug.passive.start@1 establishes one ordinary
+       review of gaps with effects suppressed. It uses today's prompt,
+       context and model. Keep generated proposals for inspection only,
+       credit verified primary rows and leave the normal turn unchanged.
+       Reject mixing modes on an open review. A failed or edited backfill
+       can leave gaps for another explicit request.
+
+24. DECISION EVIDENCE (9c)
+
+24.01. aiBuddy.debug.trail@1 follows an inference, outbox entry,
+       communication or produced record by ID. Work origin links the
+       trigger. Work membership now and input IDs at preparation stay
+       separate. A work with no producer lists its recent attempts.
+       Compare original rendering, actual application submission,
+       original generation, final response and committed effect IDs.
+       Follow record IDs for complete text. No structured citation is
+       required by the current parser. A context row is no citation.
+24.02. Retain inputs.selectionReceipt at preparation for automatic memory
+       retrieval or passive association. Retain recallReceipt once per
+       processing inference with explicit recall, outside work steps.
+       Each allowance is 4096 compact UTF-8 JSON bytes. Omit a long query
+       or exposure list and stop adding request details when full. Report
+       truncation. Existing raw inputs, hits, recall queries and outputs
+       remain independent of this allowance. Never search receipts or
+       include them in prompts. Salience uses a recent window. Situation
+       and rule selection have no historical lexical replay in this version.
+24.03. aiBuddy.lexical.selection@1 uses existing tokenization, inverse
+       frequency weights and descending time and ID tie breaks. Accumulate
+       weights in term order for reproducible floating-point ties. Reason
+       counts use first applicable exclusion. Automatic retrieval excludes
+       input, same-work records and the latest snapshot. Passive association
+       removes own reflections before scoring and excludes primary rows.
+       Explicit recall applies input and same-work filters, then earlier
+       exposure and original rendering even after a developer prompt edit.
+       Unavailable recall does no search. Earlier exposure includes recall
+       results rendered in previousSteps on the requesting prompt.
+24.04. Each phase fingerprints its own ordered experience and memory
+       prefix, including ID, lexical text, ordering time, producing work
+       and self-output classification. Exclude mutable delivery status.
+       A targetId lookup uses recall 0 for preparation, 1 for the first
+       request and so on. Verify the cohort, query, filters, count summary,
+       boundaries and winners before reporting reconstructed rank. An
+       unavailable reconstruction never falls back to a live search.
+       Full-prefix reads, hashing and ranking remain linear plus sorting
+       of matches. Bounded receipts add CPU and save bytes. Measure in 10.
+24.05. Link delivery to its committed outbox watermark and experience.
+       New acknowledgements carry application time. BuddyLoop attaches
+       the last successful save observation to terminal and browser
+       queries only. Snapshot up to 128 mirrored completions and the
+       acknowledged prefix before dispatch to the serial saver. Missing
+       ordering evidence stays unknown. No extra save, retained bundle
+       copy or persisted save claim. Launcher final saves are separate.
+24.06. The linked report abbreviates text to 240 characters, limits
+       delivery to 12 entries and flags oversized fields. Use the full
+       record for exact data. Source identity, inclusion, verbatim text,
+       inference attention and causal explanation remain distinct.
+
+25. OPERATING BUDGET (10)
+
+25.01. Six decimal places are minimum width. Above 999999 use canonical
+       decimal with no leading zeroes. Preserve sequence numbers and all
+       existing addresses. Break equal-time ties numerically within kind.
+       The state@5 to @6 migration updates metadata only. Older builds
+       must reject the new schema before interpreting reference fields.
+25.02. On guarded inference writes, pool identical text across built,
+       effective and submitted prompts, generated and final responses,
+       follow-up content and rejected attempts. textPool version 1 holds
+       strings within that revision. Each repeated role refers to a
+       zero-based index. Unique roles stay inline. Only known role fields
+       are decoded. Reject unsupported pools and invalid references.
+       The common _load reader expands before preview, execution, retry,
+       follow-up, interpretation, inspection, restore and Lab. Never
+       rewrite old history in bulk. No external files or cross-record
+       pointers are needed. Separate roles survive even when text agrees.
+25.03. The host link counts _load calls, UTF-8 material text read and
+       compact inference JSON bytes staged by non-inspection invocations.
+       These include repeated and aborted operations. They exclude direct
+       platform loads and lifecycle migration. Counters reset on restart.
+       Measuring staged JSON adds one encoding per inference write.
+25.04. ObservedStore delegates to the pinned loader, retaining its selected,
+       occupied and fallback numbers before the load hook can save again.
+       The serial saver times worker queueing and the pinned runtime's
+       reentrant lane acquisition around public saveApplication. If the
+       expected lock is absent, lane wait is unknown. The adapter tracks
+       completed, merged and failed requests and the last error. Final
+       launcher saves remain separate. Only explicit budget queries scan
+       generation files. The pointer number is an unverified observation.
+25.05. Forecast from at most 32 sized successful adapter saves. Observed
+       allocation rate sums sizes after the first sample over elapsed
+       monotonic time. For n future saves, charge n times latest size
+       plus n(n+1)/2 times nonnegative endpoint growth per save. Leave
+       the configured reserve and one additional projected full bundle.
+       Forecasts exclude other writers, filesystem overhead and transient
+       publication costs. Without two samples the rate is unavailable.
+25.06. A positive reserveBytes policy gates optional starts and prepared
+       retries at scheduling. Include non-important periodic checks.
+       Do not create a proactive episode under pressure. Keep generated
+       effects, delivery, required work and normal save cadence. An idle
+       application rechecks within a minute. Inspect aiBuddy.debug.budget@1
+       through BuddyLoop for the combined report. No platform changes,
+       retention change, automatic cleanup or increased workload.
+
+26. REVISING INTERPRETATIONS - INCREMENT 11
+
+26.01. The state@7 reader upgrades state@6 metadata. Historical m records
+       keep their original wording and provenance. Read an unversioned note
+       as r0 with unknown ancestry. Each new note has a contribution, r1
+       and a head under aibuddy/understanding. Save formation, revisions,
+       decisions and consequences in the owning transaction. Each revision
+       links to its predecessor and advances an instance knowledge sequence.
+26.02. aiBuddy.debug.memory.stance@1 filters by knownThrough and knownAt,
+       then takes the last recorded applicable revision at effectiveAt.
+       A change starts at its effective date. A correction replaces the
+       entire prior account retrospectively. This is a linear history.
+       Interval-specific repairs and automatic entity resolution remain open.
+       aiBuddy.debug.memory.revise@1 requires an exact head and a reason.
+       Identify assigns an explicit subject and relation. Dispute preserves
+       alternatives. Resolve records an operator judgement. Withdraw keeps
+       the historical claim searchable with a warning.
+26.03. Distinguish source actor, proposed interpretation and uncertainty.
+       Possible roots are deduplicated and bounded to 128. Exposure and
+       repeated testimony cannot prove independent support. Track edits and
+       incomplete paths. Optional stanceProposals adds an offer for at most
+       24 rendered sources to eligible prompts. Bind @stance/1 to the run,
+       work and prompt, verify submission and recheck source hashes and
+       revisions before effects. Optional [start,end) spans use Unicode
+       code points in the source text. A challenge creates a separate note
+       and contests a matching referent. It cannot settle the dispute.
+26.04. Each revision scans notes and completed inferences for possible
+       dependencies. Propagate guard references through recorded context,
+       actions and output. Hold related open non-input work for explicit
+       review. Supersede prepared and generated attempts before reuse.
+       The cost includes history reads, reachable links and guard writes.
+       Missing legacy links can miss dependencies. Broad exposure can
+       overstate them. A prompt warning cannot guarantee model compliance.
+26.05. Include revision notices in active and passive prompts. Match original
+       and revised lexical terms while preserving source wording. Recheck
+       historical selection fingerprints and report unavailable evidence if
+       reconstruction diverges. Keep prompt budgeting, indexed comparison
+       and bounded retrieval improvements in Increment 12.
+
+27. RETRIEVAL COMPARISON - INCREMENT 12a
+
+27.01. Extend the read-only Laboratory source inspection with optional
+       comparison settings for active work and hypothetical messages.
+       Gather once. Reuse the same view, time, configuration, work,
+       filters, rendering arguments and knowledge horizon. Keep ordinary
+       replay and passive preview paths independent of experiments.
+27.02. Compare all sorted scores, weights and ties of a cold lexical
+       postings index with the scan oracle and verify the actual selected
+       list. Rebuild per inspection so an index cannot cross an instance,
+       restore or correction boundary. Construction reads all material.
+       This establishes a reference for later incremental indexing.
+27.03. Compare Unicode case folding and NFC word matching with explicit
+       one-step alias and context expansion. Keep rarity weights, input,
+       same-work and recent exclusions, cutoff and tie policy. Expose a
+       bounded raw match sample and optional target explanation, ranking,
+       template omissions, budget removals, routes and full prompts.
+       A route records renderer exposure, never causal model reliance.
+27.04. A challenger character ceiling removes the lowest selected hit
+       and re-renders up to 64 reductions. Never slice rendered evidence.
+       Model token counts remain unavailable in inspection. Generation
+       uses the existing isolated snapshot contract.
+27.05. Live ranking is unchanged. Read recent experiences by sequence tail
+       and compute change counts from contiguous append-only IDs. Skip the
+       result-time cohort when explicit recall is absent or unavailable.
+       Preparation and eligible recall still gather the entire corpus.
+       No durable index, state migration or provider dependency is added.
+
+28. INDEXED ACTIVE RETRIEVAL - INCREMENT 12b
+
+28.01. indexedRetrieval defaults off. When enabled, share the lexical
+       postings scorer with the Laboratory. Preserve term extraction,
+       corpus frequencies including exclusions, summation order, numeric
+       ID ties, eligibility and zero limits. Read active input, recent,
+       recalled, previous-step and selected records directly from the
+       current view with current correction guards. Acquire the corpus
+       again at result time for available explicit recall.
+28.02. Each HostLink owns disposable postings, order and work membership.
+       Lease exclusively per invocation. Competing invocations may build
+       separate indexes. Check the returned cache against the next view.
+       Loading clears the cache and invalidates outstanding leases.
+       Inspection and hypothetical input never warm or mutate this cache.
+28.03. Enabled writers transactionally chain append identities separately
+       for e and m, and chain non-formation stance revisions. Delivery
+       acknowledgement changes no ranking feature. Older saves can start
+       with absent tips. A cold build reads all rows from the current view.
+       Verify extensions against the saved tips. Rebuild on mismatch,
+       decreasing sequences or revision change. Discard a failed build.
+       Missing authoritative rows are errors. These checks assume all
+       application writers use the append and revision paths. They cannot
+       detect arbitrary external edits bypassing the application.
+28.04. A split@1 receipt combines independent SHA-256 streams of experience
+       and note features. Reconstruct either receipt encoding in the
+       historical trail. Existing records keep their original receipts.
+       Keep cache diagnostics outside the bounded selection receipts.
+28.05. Verify mode compares the split fingerprint with the scan corpus,
+       active prompt bytes, rendering, selection evidence and other input
+       fields, or recall outcomes and shown IDs at result time. Use scan
+       results on divergence. Inspection and comparison do not generate.
+28.06. Cold builds and revision recovery are synchronous and linear in
+       corpus text. Warm extension processes appended features. Query
+       ranking visits matching postings and sorts matching documents.
+       RAM grows with postings and record count. Guards and work can still
+       be large. Passive scans, background rebuilds, model token budgeting
+       and changes in ranking remain separate work. No platform changes.
+
+29. CONTEXT RETRIEVAL EXPERIMENTS - INCREMENT 12c
+
+29.01. Optional comparison booleans workCues, associations, recency and
+       diversity select laboratory.context@1 for the challenger. Preserve
+       the observed view, clock, active work filters, current lexical
+       baseline, cold parity check and full revision-aware rendering.
+       Leaving them off retains the original Unicode challenger.
+29.02. Take up to 20 eligible results per query and work channel. Work
+       uses the first 512 characters of at most three newest eligible
+       other non-passive purposes with terms. Follow scheduling gates.
+       Record matching work IDs and terms. Never enqueue or advance work.
+29.03. Take the five leading seeds by reciprocal rank fusion with constant
+       60. Inspect one hop of current source IDs, inverse references and
+       exact explicit subject IDs. Ignore withdrawn heads for expansion.
+       Keep four newest links per seed. In seed order admit one path per
+       destination to the association channel. Record overflow and target
+       exclusion. Corpus and stance scans remain linear for fixed fan-out.
+29.04. Fuse channel ranks, optionally multiply by 1 + 0.2 * 2^(-days)
+       using recording time. Missing or future dates give no boost.
+       Resolve ties by timestamp, type and numeric ID descending. Optionally
+       stably defer candidates whose complete nonempty possible roots are
+       already covered. Preserve contested and withdrawn positions. Source
+       overlap indicates possible repetition, never independent evidence.
+29.05. Store experiment paths only in the comparison response. Keep
+       scores distinct from final order. Apply count and whole-prompt
+       limits after source deferral. Report paths, work terms, age, boost,
+       considered roots, omitted hits and actual routes. No training,
+       embedding provider, new persisted state or live policy change.
+
+30. TOKEN-AWARE LABORATORY PACKING - INCREMENT 12d
+
+30.01. At pin 9cb9b39e the inspection facade refuses all LLM operations.
+       Use a separate aiBuddy.debug.laboratory.pack@1 intervention on
+       the existing serialized Laboratory lane. The ordinary source
+       inspection stays provider-free. Never put hypothetical records
+       into a live retrieval cache, including in the packing Job.
+30.02. Use ctx.llm.estimateInputTokens with the same text/plain LlmQuery,
+       provider, selected model and template options used by generation.
+       The pinned llama.cpp driver and executionAdapter use apply-template
+       and tokenize. Managed access uses the existing selected profile.
+       No direct server calls, generation, state effects or new grant.
+30.03. Take the configured per-model context or catalog default divided
+       by parallel slots as a planning ceiling. Accept a tighter manual
+       limit or require an explicit size when unknown. Reserve output and
+       margin. The ceiling is configuration-based.
+       Refuse invalid counts, missing estimators and provider failures.
+30.04. Cache by full prompt digest within one fixed-profile request.
+       Compare the intact current prompt with a challenger re-rendered
+       after each removal. Never truncate bytes or remove a correction
+       independently of its source. Preserve existing count and character
+       gates. Bound estimates to 16 including the baseline and reserve
+       one for zero automatic hits. Report skipped prefixes, counts,
+       digests and revision notices. No guarantee of maximal utilization.
+30.05. Only the captured experiment starts with the requested output
+       cap. Editing the prompt or changing the model voids that estimate.
+       The measurement does not authorize actions or affect live packing.

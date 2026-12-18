@@ -1,4 +1,4 @@
-# file: tests/first_party/applications/aiBuddy/test_checkpointE.py ; version: 3
+# file: tests/first_party/applications/aiBuddy/test_checkpointE.py ; version: 5
 """Checkpoint E runtime contracts: rules and procedural learning.
 
 Scripted responses exercise rule establishment, revision, ordering,
@@ -167,6 +167,6 @@ def test_migration_seeds_initial_rules_into_existing_instances(makeHarness):
     first.close()
 
     second = makeHarness([], applicationId=applicationId)
-    assert second.state.load("aibuddy/meta")["schema"] == "aibuddy.state@5"
+    assert second.state.load("aibuddy/meta")["schema"] == "aibuddy.state@7"
     assert second.state.load("aibuddy/rules/sequence") == 1
     assert _rule(second, 1)["origin"] == {"by": "developer", "source": "pack rules.json"}

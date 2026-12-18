@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 18
+# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 21
 """Host adapter for an executor-driven AI Buddy run (application-execution step 6).
 
 The platform ApplicationExecutor runs AI Buddy: its declared step
@@ -43,14 +43,17 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import queue
+import json
 import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from backend.orchestration import JobState
+from backend.save import ApplicationStore
 
 __all__ = ["BuddyLoop", "DriverEvents", "STEP_CAPABILITY"]
 
@@ -93,6 +96,68 @@ def _outboxNumber(identifier: str) -> int:
     return int(identifier[1:])
 
 
+class ObservedStore(ApplicationStore):
+    """Keep the pinned store's load result before the application load hook saves again."""
+    loadEvidence = None
+
+    def load(self, *, appPackId, applicationId):
+        loaded = super().load(appPackId=appPackId, applicationId=applicationId)
+        self.loadEvidence = {"loadedGeneration": loaded.bundle.generation,
+                             "occupiedThroughAtLoad": loaded.durableGeneration,
+                             "fallbackFrom": loaded.recoveredFromGeneration}
+        return loaded
+
+
+def _storageInventory(directory):
+    """Explicit developer request only. Directory names and pointer claims do not validate bundles."""
+    if directory is None:
+        return {"available": False}
+    report = {"available": True}
+    try:
+        with (directory / "current").open("rb") as stream:
+            generation = json.loads(stream.read(16384))["generation"]
+        report["pointerGeneration"] = generation if type(generation) is int and generation > 0 else None
+    except (OSError, ValueError, TypeError, KeyError):
+        report["pointerGeneration"] = None
+    try:
+        count = total = highest = 0
+        for path in (directory / "generations").iterdir():
+            if path.suffix != ".bundle" or not path.stem.isdecimal() or not path.is_file():
+                continue
+            n = int(path.stem)
+            if n < 1 or path.name != f"{n:08d}.bundle":
+                continue
+            count += 1
+            total += path.stat().st_size
+            highest = max(highest, n)
+        pointer = report["pointerGeneration"]
+        report.update(generations=count, generationBytes=total, highestOccupied=highest,
+                      occupiedAbovePointer=highest > pointer if pointer is not None else None)
+    except (OSError, ValueError) as error:
+        report.update(available=False, error=type(error).__name__)
+    return report
+
+
+def _forecast(samples, free, reserve):
+    """Project full immutable generation allocation from recent successful adapter saves."""
+    if len(samples) < 2 or samples[-1][0] <= samples[0][0]:
+        return {"available": False, "reason": "need two timed bundle sizes"}
+    intervals = len(samples) - 1
+    seconds = (samples[-1][0] - samples[0][0]) / 1e9
+    latest = samples[-1][1]
+    growth = max(0, (latest - samples[0][1]) / intervals)
+    report = {"available": True, "samples": len(samples), "windowSeconds": seconds,
+              "bytesPerSecond": sum(size for _, size in samples[1:]) / seconds,
+              "bundleGrowthPerSave": growth, "secondsToReserve": None}
+    if free is not None and latest > 0:
+        # n full saves at last size plus g*(1+...+n), leaving one more full generation.
+        headroom = max(0, free - reserve - latest)
+        linear = latest + 1.5 * growth
+        n = 2 * headroom / (linear + (linear * linear + 2 * growth * headroom) ** 0.5)
+        report.update(secondsToReserve=n * seconds / intervals, projectedSaves=int(n))
+    return report
+
+
 class BuddyLoop:
     """Host adapter: submissions, inspection reads and event mirroring for one AI Buddy run.
 
@@ -104,7 +169,8 @@ class BuddyLoop:
     INTERRUPT_POLICIES = ("finish", "cancel")
 
     def __init__(self, runtime, *, events: DriverEvents | None = None, saveAfterChanges: bool = True,
-                 interruptPolicy: str = "finish", start: bool = True) -> None:
+                 interruptPolicy: str = "finish", start: bool = True, saveDirectory: Path | None = None,
+                 loadEvidence: dict | None = None) -> None:
         """interruptPolicy decides what new user input does to a running inference:
         "finish" lets it complete before the input is processed; "cancel" stops it,
         records its partial output as an interrupted step and rebuilds the prompt.
@@ -141,6 +207,9 @@ class BuddyLoop:
         self._ackInFlight = False
         self._submitLock = threading.RLock()
         self._pendingInputs = 0
+        self._lifecyclePending = 0
+        self._inactive = True  # closed until the committed startup snapshot arrives
+        self._resetProactiveThrough = 0
         self._userSequence = 0
         self._suppressedOutbox = set()
         self._compositionPending = 0
@@ -158,6 +227,22 @@ class BuddyLoop:
         self._saver = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aiBuddySave")
         self._saveRunning = False
         self._saveRequested = False
+        self._saveDirectory = saveDirectory
+        self._recentProcessed = []
+        self._saveObservation = None
+        self._loadEvidence = loadEvidence
+        self._samples = ()
+        self._saveFailure = None
+        self._saveOutcome = None
+        self._saveCounts = {"completed": 0, "failed": 0, "merged": 0}
+        accepted = getattr(runtime, "acceptedSaveBundle", None)
+        self._startGeneration = accepted.generation if accepted else None
+        if accepted and saveDirectory:
+            try:
+                self.link.lastBundleBytes = (saveDirectory / "generations" / f"{accepted.generation:08d}.bundle").stat().st_size
+            except OSError:
+                pass
+        self._coalescedSaves = 0
         self._thread = threading.Thread(target=self._mirror, name="aiBuddyMirror", daemon=True)
         self._take(("start",))
         self.link.attach(self._onBatch)  # replays kept records in order, under the link lock
@@ -257,7 +342,7 @@ class BuddyLoop:
 
     # -- requests (any thread) ---------------------------------------------------
 
-    def submitInput(self, text: str) -> None:
+    def submitInput(self, text: str, *, source: str = "terminal") -> None:
         """Submits one user message; its receipt time is taken now.
 
         Under the "cancel" policy a streaming inference is cancelled first; its
@@ -273,7 +358,8 @@ class BuddyLoop:
                              context={"inferenceId": inferenceId})
             self._pendingInputs += 1
             try:
-                self._submit("input", "aiBuddy.input.receive@1", {"text": text, "receivedAt": receivedAt},
+                self._submit("input", "aiBuddy.input.receive@1",
+                             {"text": text, "receivedAt": receivedAt, "source": source},
                              context={"text": text, "receivedAt": receivedAt})
             except BaseException:
                 self._pendingInputs -= 1
@@ -415,7 +501,29 @@ class BuddyLoop:
         runs is answered when that Job ends (inspections wait for the run lane)."""
         with self._cond:
             self._busy += 1
-        future = self._reader.submit(self.runtime.invokeInspection, capabilityId, payload)
+        def inspect():
+            result = self.runtime.invokeInspection(capabilityId, payload)
+            if capabilityId == "aiBuddy.debug.budget@1":
+                accepted = self.runtime.acceptedSaveBundle
+                observation = self._saveObservation
+                result = {**result, "applicationId": self.runtime.applicationRun.application.applicationId,
+                          "load": self._loadEvidence, "acceptedAtAdapterStart": self._startGeneration,
+                          "acceptedGeneration": accepted.generation if accepted else None,
+                          "lastSuccessfulSave": observation[0] if observation else None,
+                          "lastFailure": self._saveFailure, "lastOutcome": self._saveOutcome,
+                          "saveCounts": dict(self._saveCounts), "running": self._saveRunning,
+                          "followUpQueued": self._saveRequested, "mergedPending": self._coalescedSaves,
+                          "forecast": _forecast(self._samples, result["freeBytes"], result["reserveBytes"]),
+                          "inventory": _storageInventory(self._saveDirectory)}
+            if capabilityId == "aiBuddy.debug.trail@1" and result.get("inferenceId"):
+                observation = self._saveObservation
+                if observation:
+                    saved, processed = observation
+                    result = {**result, "save": {**saved, "processedBeforeRequest":
+                              True if result["inferenceId"] in processed else None}}
+            return result
+
+        future = self._reader.submit(inspect)
         future.add_done_callback(lambda _future: self._release())
         return future
 
@@ -498,6 +606,19 @@ class BuddyLoop:
 
     def _submit(self, kind: str, capabilityId: str, payload, *, future: Future | None = None,
                 context: dict | None = None):
+        if capabilityId != "aiBuddy.debug.lifecycle.change@1":
+            return self._enqueue(kind, capabilityId, payload, future, context)
+        # Keep lifecycle enqueue and callback registration ordered across callers.
+        # This lock is reentrant for deactivation from a speech callback.
+        with self._submitLock:
+            self._lifecyclePending += 1
+            try:
+                return self._enqueue(kind, capabilityId, payload, future, context)
+            except BaseException:
+                self._lifecyclePending -= 1
+                raise
+
+    def _enqueue(self, kind, capabilityId, payload, future, context):
         with self._cond:
             self._jobs += 1
         try:
@@ -643,6 +764,7 @@ class BuddyLoop:
             self.events.paused(dict(debugger["pause"]))
         self._deliveredThrough = self._ackedThrough = start["delivered"]
         self._userSequence = start.get("userSequence", 0)
+        self._inactive = start["inactive"]
         with self._submitLock:
             if not self._compositionPending:
                 self._composingUntil = start.get("composingUntil")
@@ -753,6 +875,7 @@ class BuddyLoop:
 
     def _processed(self, event: dict) -> None:
         identifier = event["inferenceId"]
+        self._recentProcessed = [*self._recentProcessed[-127:], identifier]
         self.events.inferenceFinished(event["record"])
         result = event["result"]
         if result.get("passive"):
@@ -804,10 +927,14 @@ class BuddyLoop:
         while self._deliveredThrough + 1 in self._undelivered:
             entry = self._undelivered[self._deliveredThrough + 1]
             with self._submitLock:
+                if self._lifecyclePending or self._inactive or self.quiescent:
+                    break
                 proactive = "conversationUserSequence" in entry
                 if proactive and self._pendingInputs:
                     break  # user input has priority even before its receipt Job runs
-                suppressed = entry.get("suppressed") or (proactive and entry["conversationUserSequence"] != self._userSequence)
+                suppressed = entry.get("suppressed") or (proactive and (
+                    entry["conversationUserSequence"] != self._userSequence
+                    or self._deliveredThrough + 1 <= self._resetProactiveThrough))
                 if proactive and not suppressed and (self._compositionPending or (self._composingUntil and
                         datetime.fromisoformat(self._now()) < datetime.fromisoformat(self._composingUntil))):
                     break
@@ -847,6 +974,14 @@ class BuddyLoop:
     def _jobDone(self, kind: str, handle, future, context, batch) -> None:
         state = handle.state.value
         succeeded = handle.state is JobState.SUCCEEDED and handle.authoritativeStateAccepted
+        if kind in ("quiesce", "reactivate") or (
+                kind == "developer" and context["capabilityId"] == "aiBuddy.debug.lifecycle.change@1"):
+            with self._submitLock:
+                self._lifecyclePending -= 1
+                if succeeded:
+                    self._inactive = handle.result["state"] == "inactive"
+                    self._resetProactiveThrough = max(
+                        self._resetProactiveThrough, handle.result.get("resetProactiveThrough", 0))
         events = [] if batch is None else batch["events"]
         if succeeded:
             for event in events:
@@ -888,7 +1023,7 @@ class BuddyLoop:
             self.events.diagnostic(f"input recorded as {result['experienceId']}; {how} {result['workId']}")
             if result["supersededInferenceId"] is not None:
                 self.events.diagnostic(
-                    f"prepared inference {result['supersededInferenceId']} superseded by the new input")
+                    f"inference {result['supersededInferenceId']} superseded by the new input")
             self._save()
             return
         if kind == "recordInterrupted":
@@ -962,19 +1097,54 @@ class BuddyLoop:
             return
         if self._saveRunning:
             self._saveRequested = True
+            self._coalescedSaves += 1
+            self._saveCounts["merged"] += 1
             return
         self._saveRunning = True
         self._saveRequested = False
         with self._cond:
             self._busy += 1  # transferred to the completion note, released by the mirror
         try:
-            future = self._saver.submit(self.runtime.saveApplication)
+            # Snapshot only facts mirrored before dispatch. Later completions can race this save.
+            self._savingEvidence = (tuple(self._recentProcessed), self._ackedThrough)
+            future = self._saver.submit(self._timedSave, time.monotonic_ns())
         except Exception as error:  # noqa: BLE001 - shutdown may have closed the worker.
             self._saveRunning = False
             self._release()
+            self._recordSaveFailure(error)
             self.events.diagnostic(f"save failed: {type(error).__name__}: {error}")
             return
         future.add_done_callback(self._saveDone)
+
+    def _recordSaveFailure(self, error):
+        self._saveOutcome = "failed"
+        self._saveCounts["failed"] += 1
+        self._saveFailure = {"at": datetime.now().astimezone().isoformat(),
+                             "type": type(error).__name__, "message": str(error)[:512]}
+
+    def _timedSave(self, queued):
+        """Measure the existing save including lane wait. Never serialize the bundle a second time."""
+        started = time.monotonic_ns()
+        # Pinned runtime acquires this same RLock on entry to saveApplication.
+        # Never acquire a foreign/non-reentrant lock or bypass the public save path.
+        lane = getattr(self.runtime, "_lane", None)
+        waitMs = None
+        if type(lane) is type(threading.RLock()):
+            with lane:
+                waitMs = (time.monotonic_ns() - started) / 1e6
+                bundle = self.runtime.saveApplication()
+        else:
+            bundle = self.runtime.saveApplication()
+        elapsedMs = (time.monotonic_ns() - started) / 1_000_000
+        size = None
+        if self._saveDirectory is not None:
+            # Read-only observation of the pinned store layout. Failure cannot fail a save.
+            try:
+                path = self._saveDirectory / "generations" / f"{bundle.generation:08d}.bundle"
+                size = path.stat().st_size
+            except OSError:
+                pass
+        return bundle.generation, elapsedMs, size, waitMs, (started - queued) / 1e6, time.monotonic_ns()
 
     def _saveDone(self, future: Future) -> None:
         with self._cond:
@@ -987,11 +1157,30 @@ class BuddyLoop:
 
     def _saveFinished(self, future: Future) -> None:
         self._saveRunning = False
+        coalesced = self._coalescedSaves
+        self._coalescedSaves = 0
         try:
-            bundle = future.result()
+            generation, elapsedMs, size, waitMs, queueMs, finished = future.result()
         except Exception as error:  # noqa: BLE001 - reported; the run decides what is possible.
+            self._recordSaveFailure(error)
             self.events.diagnostic(f"save failed: {type(error).__name__}: {error}")
         else:
-            self.events.diagnostic(f"saved generation {bundle.generation}")
+            self._saveCounts["completed"] += 1
+            self._saveOutcome = "saved"
+            if size is not None:
+                self.link.lastBundleBytes = size
+                self._samples = (*self._samples[-31:], (finished, size))
+            else:
+                self._samples = ()
+            processed, acknowledged = self._savingEvidence
+            self._saveObservation = ({
+                "basis": "last successful adapter save observed this run", "generation": generation,
+                "observedAt": datetime.now().astimezone().isoformat(), "laneWaitMs": waitMs, "queueMs": queueMs,
+                "elapsedMs": round(elapsedMs, 1), "bytes": size, "acknowledgedThroughBeforeRequest": acknowledged,
+                "scope": "Ordering only. Up to 128 recent completions. Bundle contents were not inspected.",
+            }, processed)
+            byteCount = "unknown" if size is None else str(size)
+            self.events.diagnostic(f"saved generation {generation} in {elapsedMs:.1f} ms including lane wait, "
+                                   f"bytes={byteCount}, requests folded into follow-up={coalesced}")
         if self._saveRequested:
             self._save(always=True)

@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 25
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 34
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H, rule-based Minesweeper).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -75,8 +75,10 @@ import functools
 import hashlib
 import json
 import os
+import shutil
 import string
 import time
+import unicodedata
 from pathlib import Path
 
 import json5
@@ -97,7 +99,7 @@ from backend.llm.structuredMessages import LlmMessage, LlmMessages
 from backend.orchestration.cancellation import ExecutionCancelled
 from backend.values import MISSING
 
-STATE_SCHEMA = "aibuddy.state@5"
+STATE_SCHEMA = "aibuddy.state@7"
 LEGACY_RESULT_CONTRACT = "aibuddy.result.tags@6"
 RESULT_CONTRACT = "aibuddy.result.tags@7"
 RETRIEVAL_METHOD = "aibuddy.retrieval.lexical@1"
@@ -107,6 +109,7 @@ _META = "aibuddy/meta"
 _PERSONALITY = "aibuddy/personality"
 _LIFECYCLE = "aibuddy/lifecycle"
 _LLM = "aibuddy/llm"
+_PASSIVE_COVERAGE = "aibuddy/passive/coverage"
 _PASSIVE_CURSOR = "aibuddy/passive/cursor"
 _SEQUENCES = {
     "experience": ("aibuddy/experiences/sequence", "aibuddy/experiences", "e"),
@@ -180,10 +183,118 @@ _GAME_OPS = re.compile(r"<(reveal|flag|unflag)>(.*?)</\1>", re.DOTALL | re.IGNOR
 # Small state helpers
 # ---------------------------------------------------------------------------
 
+_TEXT_ROLES = ("builtPrompt", "prompt", "submittedPrompt", "generatedOutput", "rawOutput")
+_INFERENCE_PREFIX = _SEQUENCES["inference"][1] + "/i"
+
+
+def _textContainers(record):
+    yield record, _TEXT_ROLES
+    for attempt in record.get("rejectedAttempts", []):
+        yield attempt, _TEXT_ROLES
+        for turn in attempt.get("followUp", []):
+            yield turn, ("content",)
+    for turn in record.get("followUp", []):
+        yield turn, ("content",)
+
+
+def _copyRoles(record):
+    # Only clone objects that can own references. Never change the live event or a stored revision.
+    def clone(row):
+        result = dict(row)
+        if "followUp" in row:
+            result["followUp"] = [dict(turn) for turn in row["followUp"]]
+        return result
+
+    result = clone(record)
+    if "rejectedAttempts" in record:
+        result["rejectedAttempts"] = [clone(row) for row in record["rejectedAttempts"]]
+    return result
+
+
+def _compactInference(record):
+    """Intern equal text in this revision only. Keep unique strings inline."""
+    counts = {}
+    for row, fields in _textContainers(record):
+        for field in fields:
+            text = row.get(field)
+            if isinstance(text, str):
+                counts[text] = counts.get(text, 0) + 1
+    pool = [text for text, count in counts.items() if count > 1]
+    if not pool:
+        return record
+    indexes = {text: i for i, text in enumerate(pool)}
+    result = _copyRoles(record)
+    result["textPool"] = {"version": 1, "values": pool}
+    for row, fields in _textContainers(result):
+        for field in fields:
+            text = row.get(field)
+            if isinstance(text, str) and text in indexes:
+                row[field] = {"ref": indexes[text]}
+    return result
+
+
+def _expandInference(record):
+    if "textPool" not in record:
+        return record
+    result = _copyRoles(record)
+    pool = result.pop("textPool")
+    if not isinstance(pool, dict) or pool.get("version") != 1 or not isinstance(pool.get("values"), list):
+        raise ValueError("Unsupported inference text pool.")
+    values = pool["values"]
+    for row, fields in _textContainers(result):
+        for field in fields:
+            ref = row.get(field)
+            if ref is None or isinstance(ref, str):
+                continue
+            index = ref.get("ref") if isinstance(ref, dict) else None
+            if (type(index) is not int or set(ref) != {"ref"} or not 0 <= index < len(values)
+                    or not isinstance(values[index], str)):
+                raise ValueError(f"Invalid inference reference for {field}.")
+            row[field] = values[index]
+    return result
+
+
+def _pressure():
+    """One disk observation per invocation, shared by scheduling and phase checks."""
+    ctx = _INVOCATION.get()
+    if not isinstance(ctx, _GuardedContext):
+        return False
+    if ctx.pressure is None:
+        reserve, root = ctx.link.budgetPolicy
+        free = None
+        if root and (reserve or ctx.inspection):
+            try:
+                free = shutil.disk_usage(root).free
+            except (OSError, ValueError):
+                pass
+        size = ctx.link.lastBundleBytes
+        threshold = reserve + size
+        ctx.pressure = {"reserveBytes": reserve, "freeBytes": free, "lastBundleBytes": size,
+                        "optionalHeld": bool(reserve and (free is None or free <= threshold))}
+    return ctx.pressure["optionalHeld"]
+
+
+def describeBudget(ctx, payload):
+    """Run-local counters. The adapter adds storage observations outside the application lane."""
+    _pressure()
+    return {**ctx.pressure, "activity": dict(ctx.link.activity), "runId": ctx.link.applicationRunId,
+            "sequences": {kind: _load(ctx.memory, spec[0], 0) for kind, spec in _SEQUENCES.items()},
+            "acknowledgedThrough": _load(ctx.memory, _OUTBOX_DELIVERED, 0)}
+
+
 def _load(view, address, default=None):
     """Loads one value, mapping an absent value to default."""
     value = view.load(address)
-    return default if value is MISSING else value
+    ctx = _INVOCATION.get()
+    if isinstance(ctx, _GuardedContext):
+        ctx.cost["logicalReads"] += 1
+        if isinstance(value, dict) and address.startswith(("aibuddy/experiences/e", "aibuddy/memories/m")):
+            ctx.cost["materialTextBytesRead"] += len(value.get("text", "").encode("utf-8", errors="replace"))
+    if value is MISSING:
+        return default
+    if isinstance(value, dict) and address.startswith(_INFERENCE_PREFIX):
+        return _expandInference(value)
+    return value
 
 
 def _managedModels(ctx) -> tuple[str, ...] | None:
@@ -236,7 +347,7 @@ def _itemAddress(kind: str, number: int) -> tuple[str, str]:
 
 def _addressOf(identifier: str) -> str:
     """Maps a record identifier back to its address."""
-    if type(identifier) is not str or len(identifier) != 7 or not identifier[1:].isdigit():
+    if type(identifier) is not str or not re.fullmatch(r"[a-z](?:[0-9]{6}|[1-9][0-9]{6,})", identifier):
         raise ValueError(f"Invalid AI Buddy record identifier: {identifier!r}.")
     for _sequence, base, prefix in _SEQUENCES.values():
         if identifier[0] == prefix:
@@ -437,10 +548,7 @@ def _resetConversation(transaction, now):
         if work["kind"] != "initiate-conversation":
             continue
         last = _lastInference(transaction, work)
-        if last and last["state"] in ("prepared", "generated"):
-            if last["state"] == "generated" and last.get("formatError"):
-                transaction.set(_PENDING_ERROR_ACK, last["id"])
-            transaction.set(_addressOf(last["id"]), {**last, "state": "superseded", "supersededAt": now})
+        _supersede(transaction, last, "conversation-reset", now)
         _closeWork(transaction, work, state="abandoned", reason="conversation-superseded", at=now)
     transaction.set(_PROACTIVE, None)
 
@@ -484,7 +592,7 @@ def receiveComposition(ctx, payload):
 
 def _conversationCycle(transaction, policy, now, decision):
     """Last scheduling fallback. Returns whether persistent state changed."""
-    if not policy["enabled"] or _lifecycle(transaction)["state"] != "active":
+    if not policy["enabled"] or _lifecycle(transaction)["state"] != "active" or _pressure():
         return False
     episode = _load(transaction, _PROACTIVE)
     ctx = _INVOCATION.get()
@@ -535,7 +643,8 @@ def _conversationCycle(transaction, policy, now, decision):
     workId = _newWork(transaction, kind="initiate-conversation", now=now, optional=True,
                       origin={"by": "idle-conversation"}, extra={"conversation": {
                           "userSequence": episode["userSequence"], "ordinal": ordinal,
-                          "limit": episode["limit"], "history": episode["history"]}})
+                          "limit": episode["limit"], "history": episode["history"],
+                          "historyIds": episode.get("historyIds", [])}})
     transaction.set(_PROACTIVE, {**episode, "state": "thinking", "workId": workId, "nextAt": None})
     return True
 
@@ -584,7 +693,11 @@ def _workDefaults(work: dict) -> dict:
         "startedAt": None,
         "lastAdvancedAt": None,
         "amendments": [],
+        "amendmentSequence": len(work.get("amendments", [])),
+        "supersessionsSinceProgress": 0,
     }
+    if "inputDispositions" not in work:
+        defaults["inputDispositions"] = {key: {"state": "unknown"} for key in work.get("inputExperienceIds", [])}
     return {**defaults, **work}
 
 
@@ -613,11 +726,13 @@ def _newWork(transaction, *, kind: str, now: str, origin: dict, purpose: str | N
         if _load(transaction, _addressOf(dependency)) is None:
             raise ValueError(f"Unknown dependency {dependency!r}.")
     workId, address = _allocate(transaction, "work")
+    inputExperienceIds = list(inputExperienceIds)
     transaction.set(address, _workDefaults({
         "id": workId, "kind": kind, "state": "pending", "createdAt": now, "origin": origin,
         "purpose": purpose, "important": important, "optional": optional,
         "dependsOn": list(dependsOn), "notBefore": notBefore, "expiresAt": expiresAt,
-        "inputExperienceIds": list(inputExperienceIds), **(extra or {}),
+        "inputDispositions": {key: {"state": "pending"} for key in inputExperienceIds},
+        "inputExperienceIds": inputExperienceIds, **(extra or {}),
     }))
     transaction.set(_WORK_OPEN, [*_load(transaction, _WORK_OPEN, []), workId])
     return workId
@@ -625,9 +740,66 @@ def _newWork(transaction, *, kind: str, now: str, origin: dict, purpose: str | N
 
 def _closeWork(transaction, work, *, state, reason, at=None):
     """Ends one thing to do and removes it from the open index."""
+    if work["inputExperienceIds"]:
+        dispositions = dict(work["inputDispositions"])
+        for key in work["inputExperienceIds"]:
+            if dispositions.get(key, {}).get("state") == "pending":
+                dispositions[key] = {"state": state, "reason": reason}
+        work = {**work, "inputDispositions": dispositions}
     transaction.set(_addressOf(work["id"]), {**work, "state": state, "endedReason": reason,
                                              "endedAt": at or _now({})})
     transaction.set(_WORK_OPEN, [item for item in _load(transaction, _WORK_OPEN, []) if item != work["id"]])
+
+
+def _scheduleEntry(view, now, lifecycle, work):
+    """Apply the same gates to new work and resumed inference phases."""
+    entry = {"id": work["id"], "kind": work["kind"], "purpose": work["purpose"], "state": work["state"]}
+    reason = None
+    if work["state"] == "suspended":
+        reason = "suspended"
+    elif work["startedAt"] is None and work["expiresAt"] and _secondsBetween(work["expiresAt"], now) >= 0:
+        reason = "expired"
+    else:
+        for dependency in work["dependsOn"]:
+            state = _load(view, _addressOf(dependency))["state"]
+            if state != "completed":
+                reason = f"waiting for {dependency} ({state})"
+                break
+        if reason is None and work["notBefore"] and _secondsBetween(now, work["notBefore"]) > 0:
+            reason = f"scheduled for {work['notBefore']}"
+    if reason is None:
+        if work["interrupt"]:
+            tier = 0
+        elif work["category"] == "user-input":
+            tier = 1
+        elif work["important"]:
+            tier = 2
+        elif work["optional"]:
+            tier = 4
+        else:
+            tier = 3
+        passive = ACTIVITIES[work["kind"]]["passive"]
+        if work["kind"] == "initiate-conversation" and (lifecycle != "active" or _compositionUntil(view, now)):
+            reason = "Conversation initiation requires active Buddy without a composing user"
+        elif lifecycle == "inactive" and not passive:
+            reason = "AI Buddy is inactive"
+        elif lifecycle == "resting" and not passive and tier == 4:
+            reason = "AI Buddy is resting; optional work waits"
+    discretionary = work["optional"] or work["kind"] == "periodic-check"
+    if reason is None and work.get("reviewRequired"):
+        reason = "review required after memory revision"
+    if reason is None and discretionary and not work["important"] and not work["interrupt"] and _pressure():
+        # Complete already generated effects. A prepared call can wait without losing its frozen prompt.
+        last = _lastInference(view, work)
+        if not last or last["state"] != "generated":
+            reason = "optional work held for disk reserve"
+    if reason is None:
+        entry.update({"eligible": True, "tier": tier, "tierName": _TIER_NAMES[tier],
+                      "lastAdvancedAt": work["lastAdvancedAt"],
+                      "passive": ACTIVITIES[work["kind"]]["passive"]})
+    else:
+        entry.update({"eligible": False, "reason": reason})
+    return entry
 
 
 def evaluateSchedule(view, now: str) -> dict:
@@ -644,49 +816,13 @@ def evaluateSchedule(view, now: str) -> dict:
     candidates = []
     expire = []
     for work in _openWork(view):
-        entry = {"id": work["id"], "kind": work["kind"], "purpose": work["purpose"], "state": work["state"]}
-        reason = None
-        if work["state"] == "suspended":
-            reason = "suspended"
-        elif work["startedAt"] is None and work["expiresAt"] and _secondsBetween(work["expiresAt"], now) >= 0:
-            reason = "expired"
+        entry = _scheduleEntry(view, now, lifecycle, work)
+        if entry.get("reason") == "expired":
             expire.append(work["id"])
-        else:
-            for dependency in work["dependsOn"]:
-                state = _load(view, _addressOf(dependency))["state"]
-                if state != "completed":
-                    reason = f"waiting for {dependency} ({state})"
-                    break
-            if reason is None and work["notBefore"] and _secondsBetween(now, work["notBefore"]) > 0:
-                reason = f"scheduled for {work['notBefore']}"
-        if reason is None:
-            if work["interrupt"]:
-                tier = 0
-            elif work["category"] == "user-input":
-                tier = 1
-            elif work["important"]:
-                tier = 2
-            elif work["optional"]:
-                tier = 4
-            else:
-                tier = 3
-            passive = ACTIVITIES[work["kind"]]["passive"]
-            if work["kind"] == "initiate-conversation" and (lifecycle != "active" or _compositionUntil(view, now)):
-                reason = "Conversation initiation requires active Buddy without a composing user"
-            elif lifecycle == "inactive" and not passive:
-                reason = "AI Buddy is inactive"
-            elif lifecycle == "resting" and not passive and tier == 4:
-                reason = "AI Buddy is resting; optional work waits"
-        if reason is None:
-            entry.update({"eligible": True, "tier": tier, "tierName": _TIER_NAMES[tier],
-                          "lastAdvancedAt": work["lastAdvancedAt"],
-                          "passive": ACTIVITIES[work["kind"]]["passive"]})
-        else:
-            entry.update({"eligible": False, "reason": reason})
         candidates.append(entry)
     eligible = [entry for entry in candidates if entry["eligible"]]
     eligible.sort(key=lambda entry: (entry["kind"] == "initiate-conversation", entry["tier"], entry["lastAdvancedAt"] is not None,
-                                     entry["lastAdvancedAt"] or "", entry["id"]))
+                                     entry["lastAdvancedAt"] or "", _itemNumber(entry)))
     selected = eligible[0]["id"] if eligible else None
     reason = None
     if selected is not None:
@@ -1091,7 +1227,7 @@ def _rules(view, *, includeRetired: bool = False) -> list[dict]:
     rules = _collection(view, "rule")
     if not includeRetired:
         rules = [rule for rule in rules if rule["active"]]
-    return sorted(rules, key=lambda rule: (rule["order"], rule["id"]))
+    return sorted(rules, key=lambda rule: (rule["order"], _itemNumber(rule)))
 
 
 def _ruleScopes(work: dict, gameAvailable: bool) -> list[str]:
@@ -1338,9 +1474,485 @@ def _collection(view, kind: str) -> list[dict]:
     return [_load(view, _itemAddress(kind, number)[1]) for number in range(1, _load(view, _SEQUENCES[kind][0], 0) + 1)]
 
 
+# The m ID names the immutable note. Revisions and source links live outside personal search.
+_KNOWLEDGE = "aibuddy/understanding/sequence"
+_GUARDS = "aibuddy/understanding/guards"
+_PROPOSAL = "@stance/1 "
+_MATERIAL_ID = re.compile(r"[em](?:[0-9]{6}|[1-9][0-9]{6,})")
+
+
+def _stancePath(key):
+    if not isinstance(key, str) or not key.startswith("m") or not _MATERIAL_ID.fullmatch(key):
+        raise ValueError("A stance requires a memory ID.")
+    return "aibuddy/understanding/" + key
+
+
+def _version(view, key):
+    return _load(view, _stancePath(key) + "/head", 0) if key.startswith("m") else 0
+
+
+def _stance(view, key, revision=None):
+    if revision is None:
+        revision = _version(view, key)
+    if revision:
+        return _load(view, _stancePath(key) + f"/r{revision}")
+    note = _load(view, _addressOf(key))
+    if not note:
+        raise ValueError("Unknown memory.")
+    return {"id": key, "revision": 0, "serial": 0, "operation": "legacy", "status": "unclassified",
+            "text": note["text"], "learnedAt": note.get("establishedAt"), "subject": None,
+            "relation": None, "roots": [], "ancestryIncomplete": True, "actor": "unknown"}
+
+
+def _shownMaterial(record):
+    shown = (record.get("rendering") or {}).get("shown", {})
+    return list(dict.fromkeys(key for ids in shown.values() for key in ids
+                              if isinstance(key, str) and _MATERIAL_ID.fullmatch(key)))
+
+
+def _lineage(view, keys):
+    """Deduplicate possible source roots. A shared context does not establish support."""
+    roots, visited = set(), set()
+    queue = deque(keys)
+    incomplete = not keys
+    while queue and len(visited) < 128:
+        key = queue.popleft()
+        if key in visited:
+            continue
+        visited.add(key)
+        item = _load(view, _addressOf(key))
+        if not item:
+            incomplete = True
+        elif item["kind"] == "user-message":
+            roots.add(key)
+        elif key.startswith("m"):
+            stance = _stance(view, key)
+            roots.update(stance["roots"])
+            incomplete |= stance["ancestryIncomplete"]
+        else:
+            record = _load(view, _addressOf(item["inferenceId"])) if item.get("inferenceId") else None
+            parents = (record or {}).get("inputs", {}).get("experienceIds", [])
+            queue.extend(parents)
+            # Speech is derived. Its inputs alone cannot prove its full ancestry.
+            incomplete = True
+    return sorted(roots)[:128], bool(queue or incomplete or len(roots) > 128)
+
+
+def _appendStance(tx, key, values):
+    prior = _version(tx, key)
+    revision = prior + 1
+    serial = _load(tx, _KNOWLEDGE, 0) + 1
+    row = {**values, "id": key, "revision": revision, "previous": prior, "serial": serial}
+    path = _stancePath(key)
+    tx.set(path + f"/r{revision}", row)
+    tx.set(path + "/head", revision)
+    tx.set(_KNOWLEDGE, serial)
+    if row["operation"] != "form" and _indexEnabled():
+        marker = _INDEX_TIP + "revision"
+        tx.set(marker, _chain(_load(tx, marker), row))
+    return row
+
+
+def _actor(record):
+    if not record:
+        return "developer"
+    if record.get("generatedOutput") != record.get("rawOutput") or any(
+            edit["kind"] in ("output-replaced", "use-reply") for edit in record.get("interventions", [])):
+        return "developer-edited"
+    return "buddy"
+
+
+def _formNote(tx, note, record=None, proposal=None):
+    key = note["id"]
+    proposal = proposal or {}
+    origin = note["origin"]
+    actor = _actor(record)
+    available = _shownMaterial(record) if record else []
+    edited = bool(record and record.get("builtPrompt") != record.get("submittedPrompt"))
+    context = [] if edited else origin.get("sourceIds", origin.get("sourceExperienceIds", []))
+    cited = proposal.get("citations", [])
+    basis = [ref["id"] for ref in cited] or [k for k in context if k in available]
+    roots, incomplete = _lineage(tx, basis)
+    if record is None:
+        roots, incomplete = [key], False
+    contribution = {"version": 1, "id": key, "actor": actor, "inferenceId": origin.get("inferenceId"),
+                    "sourceKind": origin["by"], "promptEdited": edited, "contextIds": context,
+                    "citations": cited, "support": "unassessed", "textSha256": _sha256(note["text"])}
+    tx.set(_stancePath(key) + "/contribution", contribution)
+    _appendMaterial(tx, _addressOf(key), note)
+    first = _appendStance(tx, key, {
+        "operation": "form", "actor": actor, "learnedAt": note["establishedAt"], "text": note["text"],
+        "interpretation": proposal.get("kind", "reflection" if note["kind"] == "processed" else "note"),
+        "status": proposal.get("status", "unclassified"), "subject": proposal.get("subject"),
+        "relation": proposal.get("relation"), "roots": roots, "ancestryIncomplete": incomplete or edited,
+        "sourceIds": basis, "target": proposal.get("target"), "reason": proposal.get("reason"),
+    })
+    if proposal:
+        guards = dict(_load(tx, _GUARDS, {}))
+        guards[key] = {key: first["revision"]}
+        tx.set(_GUARDS, guards)
+    return first
+
+
+def _stanceLabel(row):
+    fields = [row["id"] + " r" + str(row["revision"]), row["operation"], row["status"], row["actor"]]
+    if row.get("subject"):
+        fields.extend([row["subject"], row["relation"]])
+    if row.get("effectiveAt"):
+        fields.append("from " + row["effectiveAt"])
+    if row.get("alternatives"):
+        return " | ".join(fields) + " | conflicting accounts: " + " / ".join(row["alternatives"])
+    if row["status"] == "withdrawn":
+        return " | ".join(fields) + " | previous claim withdrawn"
+    return " | ".join(fields) + " | " + row["text"]
+
+
+def _guardedMaterial(view, material, *, guards=None):
+    """Annotate copies only. Never change historical source wording or its identity."""
+    if guards is None:
+        guards = _load(view, _GUARDS, {})
+    cache = {}
+    result = []
+    for item in material:
+        key = item["id"]
+        labels = guards.get(key, {})
+        if labels:
+            for target in labels:
+                if target not in cache:
+                    cache[target] = _stanceLabel(_stance(view, target))
+            notice = "Review before relying on this historical material. " + " / ".join(cache[t] for t in labels)
+            item = {**item, "guard": notice}
+            if key in labels:
+                row = _stance(view, key)
+                if row["status"] != "withdrawn" and (row["text"] != item["text"] or row.get("alternatives")):
+                    item["searchText"] = item["text"] + " " + " ".join(row.get("alternatives", [row["text"]]))
+        result.append(item)
+    return result
+
+
+def _dependencies(tx, target, previous, current):
+    """Find potential derivatives using recorded exposure. Never infer identity from names."""
+    children = {}
+    def connect(parents, child):
+        for parent in parents:
+            children.setdefault(parent, set()).add(child)
+
+    # Legacy notes may have no contribution. Include any recorded primary context.
+    for note in _collection(tx, "memory"):
+        origin = note.get("origin", {})
+        connect(origin.get("sourceIds", origin.get("sourceExperienceIds", [])), note["id"])
+        if _version(tx, note["id"]):
+            connect(_stance(tx, note["id"]).get("sourceIds", []), note["id"])
+    for n in range(1, _load(tx, _SEQUENCES["inference"][0], 0) + 1):
+        record = _load(tx, _itemAddress("inference", n)[1])
+        if not record or record["state"] != "completed":
+            continue
+        parents = _shownMaterial(record) + [record["workId"]]
+        siblings = record.get("rememberedIds", []) + record.get("processedMemoryIds", [])
+        connect(parents + siblings, record["id"])
+        for field in ("intendedWorkIds", "reactionIds", "candidateIds", "startedActivities"):
+            for child in record.get(field, []):
+                connect(siblings, child)
+        for field in ("rememberedIds", "processedMemoryIds", "intendedWorkIds", "reactionIds", "candidateIds", "startedActivities"):
+            for child in record.get(field, []):
+                connect(parents, child)
+        for outbox in record.get("outboxIds", []):
+            entry = _load(tx, _addressOf(outbox))
+            if entry and entry.get("experienceId"):
+                connect(parents + siblings, entry["experienceId"])
+    original = _load(tx, _addressOf(target))
+    origin = original.get("origin", {})
+    sources = set(previous.get("sourceIds", [])) | set(origin.get("sourceIds", origin.get("sourceExperienceIds", [])))
+    affected = {target}
+    queue = deque([target])
+    while queue:
+        for child in children.get(queue.popleft(), ()):
+            if child not in affected:
+                affected.add(child)
+                queue.append(child)
+    if affected.intersection(current.get("sourceIds", [])) and current["operation"] not in ("dispute", "identify"):
+        raise ValueError("A derivative cannot independently correct its own basis.")
+    guards = dict(_load(tx, _GUARDS, {}))
+    # Refresh the warning on every previously linked source on a subsequent revision.
+    sources.update(k for k, labels in guards.items() if target in labels)
+    for key in affected | sources:
+        guards[key] = {**guards.get(key, {}), target: current["revision"]}
+    tx.set(_GUARDS, guards)
+    held, superseded = [], []
+    for work in _openWork(tx):
+        last = _lastInference(tx, work)
+        origin = work.get("origin", {})
+        involved = work["id"] in affected or bool(set(origin.get("sourceIds", [])) & affected)
+        involved |= bool(affected.intersection(work.get("inferenceIds", [])))
+        involved |= bool(affected.intersection(work.get("conversation", {}).get("historyIds", [])))
+        # Rebuild any saved prompt before use. A correction can affect ranking even for a hidden row.
+        obsolete = _supersede(tx, last, target + "-revised", current["learnedAt"])
+        if obsolete:
+            superseded.append(obsolete)
+        if (involved or set(work.get("dependsOn", [])) & affected) and work["category"] != "user-input":
+            pending = {**work.get("reviewRequired", {}), target: current["revision"]}
+            tx.set(_addressOf(work["id"]), {**work, "reviewRequired": pending})
+            held.append(work["id"])
+    return {"affected": sorted(affected), "heldWorkIds": held, "superseded": superseded}
+
+
+def _revise(tx, payload, now, *, actor="developer", proposedBy=None):
+    key = payload["id"]
+    path = _stancePath(key)
+    previous = _stance(tx, key)
+    if type(payload["expectedRevision"]) is not int or previous["revision"] != payload["expectedRevision"]:
+        raise ValueError("Stale stance revision. Inspect the current memory first.")
+    op = payload["operation"]
+    if op not in ("correct", "change", "dispute", "withdraw", "resolve", "identify"):
+        raise ValueError("Unknown revision operation.")
+    reason = payload.get("reason")
+    text = payload.get("text") if op not in ("withdraw", "identify") else previous["text"]
+    if not all(isinstance(s, str) and s.strip() for s in (text, reason)):
+        raise ValueError("Provide nonempty text and a reason.")
+    effective = payload.get("effectiveAt")
+    if op == "change":
+        if not isinstance(effective, str) or _parseTime(effective) > _parseTime(now):
+            raise ValueError("A change requires its past or present effectiveAt.")
+    elif effective is not None:
+        raise ValueError("Only a change takes effectiveAt.")
+    subject, relation = previous.get("subject"), previous.get("relation")
+    if op == "identify":
+        subject, relation = payload.get("subject"), payload.get("relation")
+        if not all(isinstance(v, str) and v.strip() for v in (subject, relation)):
+            raise ValueError("Identify requires a subject and relation.")
+    if op == "resolve" and previous["status"] != "contested":
+        raise ValueError("Only a contested position can be resolved.")
+    sources = payload.get("sourceIds", [])
+    if not isinstance(sources, list) or len(sources) > 32:
+        raise ValueError("Use up to 32 source IDs.")
+    for source in sources:
+        if (not isinstance(source, str) or not _MATERIAL_ID.fullmatch(source) or source == key
+                or not _load(tx, _addressOf(source))):
+            raise ValueError("Unknown or circular source.")
+    roots, incomplete = _lineage(tx, sources)
+    status = {"dispute": "contested", "withdraw": "withdrawn", "identify": previous["status"]}.get(op, "provisional")
+    row = {
+        "operation": op, "actor": actor, "learnedAt": now, "effectiveAt": effective,
+        "text": text, "reason": reason, "subject": subject, "relation": relation,
+        "interpretation": "counter-report" if op == "dispute" else previous.get("interpretation", "note"),
+        "status": status, "proposedBy": proposedBy, "sourceIds": sources,
+        "sourceRevisions": {source: _version(tx, source) for source in sources},
+        "roots": roots, "ancestryIncomplete": incomplete or not sources,
+    }
+    if op == "identify":
+        if sources:
+            raise ValueError("Identify only changes the subject and relation.")
+        row.update(sourceRevisions=previous.get("sourceRevisions", {}),
+                   roots=previous["roots"], ancestryIncomplete=previous["ancestryIncomplete"],
+                   effectiveAt=previous.get("effectiveAt"),
+                   sourceIds=previous.get("sourceIds", []))
+        if previous.get("alternatives"):
+            row["alternatives"] = previous["alternatives"]
+    if op == "dispute":
+        row["roots"] = sorted(set(roots) | set(previous["roots"]))[:128]
+        row["ancestryIncomplete"] |= previous["ancestryIncomplete"] or len(set(roots) | set(previous["roots"])) > 128
+        row["alternatives"] = list(dict.fromkeys([*previous.get("alternatives", []), previous["text"], text]))
+    row = _appendStance(tx, key, row)
+    effects = _dependencies(tx, key, previous, row)
+    tx.set(path + f'/effects{row["revision"]}', effects)
+    return {"revision": row, **effects}
+
+
+def reviseMemory(ctx, payload):
+    payload = _requirePayload(payload, "id", "operation", "expectedRevision", "reason")
+    tx = ctx.memory.openTransaction()
+    result = _revise(tx, payload, _now(payload))
+    tx.commit()
+    for attempt in result["superseded"]:
+        _clearPauseOf(ctx, attempt)
+    return result
+
+
+def describeStance(ctx, payload):
+    payload = _requirePayload(payload, "id")
+    key = payload["id"]
+    path = _stancePath(key)
+    view = ctx.memory
+    known = payload.get("knownThrough", _load(view, _KNOWLEDGE, 0))
+    if type(known) is not int or known < 0:
+        raise ValueError("Use a nonnegative knowledge sequence.")
+    effective = _parseTime(payload["effectiveAt"]) if payload.get("effectiveAt") else None
+    learned = _parseTime(payload["knownAt"]) if payload.get("knownAt") else None
+    version = _version(view, key)
+    first = _stance(view, key, 1 if version else 0)
+    if first["operation"] != "form":
+        first = _stance(view, key, 0)
+    history = [first] + [_stance(view, key, n) for n in range(first["revision"] + 1, version + 1)]
+    history = [row for row in history if row["serial"] <= known and (
+        learned is None or row.get("learnedAt") and _parseTime(row["learnedAt"]) <= learned)]
+    selected = None
+    for row in history:
+        if effective and row.get("effectiveAt") and _parseTime(row["effectiveAt"]) > effective:
+            continue
+        selected = row
+    if not selected:
+        return {"id": key, "asOf": None, "history": []}
+    return {"id": key, "knownThrough": known, "asOf": selected, "history": history,
+            "contribution": _load(view, path + "/contribution"),
+            "effects": _load(view, path + f'/effects{selected["revision"]}'),
+            "basisNote": "Roots may share testimony. Citation validity does not establish support."}
+
+
+class _PromptCapacityError(ValueError):
+    """The full rendered prompt breached the application character limit."""
+
+
+def _finishMemoryPrompt(view, work, material, prompt, rendering, inputs):
+    """Expose identifiers only for text present through a rendered source. Keep frozen rows for validation."""
+    inputs["knownThrough"] = _load(view, _KNOWLEDGE, 0)
+    byId = material if isinstance(material, _DirectMaterial) else {row["id"]: row for row in material}
+    shown = _shownMaterial({"rendering": rendering})
+    guards = _load(view, _GUARDS, {})
+    notices = {}
+    for key in [work["id"], *shown, *work.get("inputExperienceIds", []), *work.get("candidateIds", []),
+                *work.get("dependsOn", [])]:
+        notices.update(guards.get(key, {}))
+    for key in work.get("conversation", {}).get("historyIds", []):
+        notices.update(guards.get(key, {}))
+    if "openPurposes" in rendering["shown"]:
+        for pending in _openWork(view):
+            if pending.get("purpose") and not ACTIVITIES[pending["kind"]]["passive"]:
+                notices.update(guards.get(pending["id"], {}))
+    if work.get("recheckOf"):
+        prior = _work(view, work["recheckOf"])
+        for key in [*prior["inputExperienceIds"], *prior["inferenceIds"]]:
+            notices.update(guards.get(key, {}))
+    for step in work.get("steps", []):
+        notices.update(guards.get(step.get("inferenceId"), {}))
+        for intended in step.get("intended", []):
+            notices.update(guards.get(intended["workId"], {}))
+        for key in step.get("rememberedIds", []):
+            notices.update(guards.get(key, {}))
+    if notices:
+        rendering = {**rendering, "revisionNotices": list(notices)}
+        prompt += "\n\nRevisions affecting historical context. Recheck old conclusions and plans.\n"
+        prompt += "\n".join(_stanceLabel(_stance(view, target)) for target in notices)
+    ctx = _INVOCATION.get()
+    if (ctx is not None and ctx.link.proposals and "remember" in rendering["offeredActions"]
+            and not inputs.get("backfill")):
+        refs, lines = {}, []
+        for key in shown:
+            item = byId.get(key)
+            if not item or not item["text"] or item["text"] not in prompt:
+                continue
+            revision = _version(view, key)
+            refs[key] = {"revision": revision, "sha256": _sha256(item["text"])}
+            lines.append(f'{key} r{revision} ' + json.dumps(item["text"][:100], ensure_ascii=False))
+            if len(refs) == 24:
+                break
+        if refs:
+            scope = _sha256(ctx.link.applicationRunId + work["id"] + prompt)[:20]
+            appendix = (
+                "\n\nOptional memory format inside remember. Plain notes still work. "
+                'For an attributed interpretation use @stance/1 {"scope":"' + scope +
+                '","text":"claim","subject":"specific referent","relation":"property","kind":"inference",'
+                '"status":"suspected","sources":["' + next(iter(refs)) + '"]}. '
+                "Kind may be report or inference. Status may be reported, suspected or uncertain. "
+                "To challenge a visible memory also include target (its m ID) and reason. "
+                "Keep competing accounts open. Never merge by name. Source excerpts follow.\n" + "\n".join(lines))
+            if len(prompt + appendix) <= _MAX_PROMPT_CHARS:
+                prompt += appendix
+                inputs["proposal"] = {"version": 1, "scope": scope, "refs": refs}
+    if len(prompt) > _MAX_PROMPT_CHARS:
+        raise _PromptCapacityError("Revision context exceeds the prompt limit.")
+    return prompt, rendering, inputs
+
+
+def _validateProposal(tx, record, text):
+    offer = record["inputs"].get("proposal")
+    if (not offer or offer.get("version") != 1 or not record.get("submittedPrompt")
+            or record.get("submittedPrompt") != record.get("builtPrompt")
+            or record.get("submittedPromptSha256") != _sha256(record["submittedPrompt"])):
+        raise ValueError("unverified-submission")
+    value = json.loads(text[len(_PROPOSAL):])
+    required = {"scope", "text", "subject", "relation", "kind", "status", "sources"}
+    if (not isinstance(value, dict) or not required <= value.keys()
+            or value.keys() - required - {"target", "reason"} or value["scope"] != offer["scope"]):
+        raise ValueError("invalid-scope-or-fields")
+    if not all(isinstance(value[k], str) and value[k].strip() for k in ("text", "subject", "relation")):
+        raise ValueError("missing-claim")
+    if value["kind"] not in ("inference", "report") or value["status"] not in ("suspected", "reported", "uncertain"):
+        raise ValueError("invalid-classification")
+    sources = value["sources"]
+    if not isinstance(sources, list) or not 1 <= len(sources) <= 24:
+        raise ValueError("missing-sources")
+    target = value.get("target")
+    if "target" in value and (not isinstance(target, str) or not target.startswith("m")
+                              or not isinstance(value.get("reason"), str) or not value["reason"].strip()
+                              or target in sources):
+        raise ValueError("invalid-correction")
+    citations = []
+    for index, source in enumerate([*sources, *([target] if target else [])]):
+        key = source.get("id") if isinstance(source, dict) else source
+        if not isinstance(key, str) or key not in offer["refs"] or key not in _shownMaterial(record):
+            raise ValueError("source-not-visible")
+        ref = offer["refs"][key]
+        item = _load(tx, _addressOf(key))
+        if not item or _version(tx, key) != ref["revision"] or _sha256(item["text"]) != ref["sha256"]:
+            raise ValueError("stale-source")
+        if key == target:
+            if index != len(sources):
+                raise ValueError("self-citation")
+            previous = _stance(tx, key)
+            if any(previous.get(k) != value[k] for k in ("subject", "relation")):
+                raise ValueError("different-referent")
+            value["expectedRevision"] = ref["revision"]
+            continue
+        citation = {"id": key, **ref}
+        if isinstance(source, dict):
+            start, end = source.get("start"), source.get("end")
+            if (set(source) != {"id", "start", "end"} or type(start) is not int or type(end) is not int
+                    or not 0 <= start < end <= len(item["text"])):
+                raise ValueError("invalid-span")
+            citation.update(start=start, end=end)
+        citations.append(citation)
+    value["citations"] = citations
+    return value
+
+
+def _rememberNotes(tx, record, texts, now, origin, warnings):
+    ids, decisions, challenges = [], [], []
+    for index, text in enumerate(texts):
+        proposal = None
+        if text.startswith(_PROPOSAL) and "knownThrough" in record["inputs"]:
+            try:
+                proposal = _validateProposal(tx, record, text)
+                if proposal.get("target") and proposal["target"] in challenges:
+                    raise ValueError("duplicate-target")
+            except (ValueError, RecursionError) as error:
+                warnings.append("stance-proposal-rejected")
+                decisions.append({"index": index, "outcome": "rejected", "reason": str(error)[:160]})
+                continue
+            text = proposal["text"]
+        key, _ = _allocate(tx, "memory")
+        kind = "processed" if origin["by"] == "passive-processing" else "deliberate"
+        note = {"id": key, "kind": kind, "text": text, "establishedAt": now, "origin": origin}
+        _formNote(tx, note, record, proposal)
+        ids.append(key)
+        decision = {"index": index, "outcome": "stored", "id": key, "actor": _actor(record)}
+        if proposal and proposal.get("target"):
+            challenges.append(proposal["target"])
+            decision["challenge"] = {"id": proposal["target"], "expectedRevision": proposal["expectedRevision"],
+                                     "operation": "dispute", "reason": proposal["reason"], "text": text,
+                                     "sourceIds": [ref["id"] for ref in proposal["citations"]]}
+        decisions.append(decision)
+    return ids, decisions
+
+
+def _commitChallenges(tx, decisions, now):
+    for decision in decisions:
+        if "challenge" in decision:
+            _revise(tx, decision["challenge"], now, actor=decision["actor"], proposedBy=decision["id"])
+
+
 def _memoryMaterial(view) -> list[dict]:
     """Returns all retrievable memory material: experiences, then memories."""
-    return _collection(view, "experience") + _collection(view, "memory")
+    return _guardedMaterial(view, _collection(view, "experience") + _collection(view, "memory"))
 
 
 def _workOf(item: dict) -> str | None:
@@ -1353,37 +1965,645 @@ def _orderKey(item: dict) -> tuple[str, str]:
     return (item.get("receivedAt") or item.get("at") or item.get("establishedAt") or "", item["id"])
 
 
-def retrieve(material: list[dict], query: str, *, limit: int, exclude=()) -> list[dict]:
-    """Ranks material by shared rare terms with query; recency breaks ties.
+_RECEIPT_BYTES = 4096
+_SELECTION_POLICY = "aiBuddy.lexical.selection@1"
 
-    Returns at most limit results as {"id", "score"} with score > 0. This is
-    deliberately simple and replaceable; relevance is not guaranteed.
-    """
-    queryTerms = _terms(query)
-    if not queryTerms or limit <= 0:
-        return []
-    documents = [(item, _terms(item["text"])) for item in material]
-    count = len(documents)
-    frequency: dict[str, int] = {}
-    for _item, terms in documents:
-        for term in terms & queryTerms:
+
+def _evidenceBytes(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+# Derived postings live only in a HostLink. These three optional chain tips
+# are written with their source records and roll back in the same transaction.
+_INDEX_TIP = "aibuddy/retrieval/tip/"
+_INDEX_KINDS = {"e": "experience", "m": "memory"}
+
+
+def _chain(previous, value):
+    return hashlib.sha256(_evidenceBytes([previous, value])).hexdigest()
+
+
+def _indexEnabled():
+    ctx = _INVOCATION.get()
+    return isinstance(ctx, _GuardedContext) and ctx.link.indexedRetrieval and not ctx.inspection
+
+
+def _appendMaterial(tx, address, row):
+    tx.set(address, row)
+    if _indexEnabled():
+        path = _INDEX_TIP + row["id"][0]
+        tx.set(path, _chain(_load(tx, path), _appendIdentity(row)))
+
+
+def _featureBytes(item):
+    return _evidenceBytes([_orderKey(item), item.get("searchText", item["text"]), _workOf(item), _ownReflection(item)])
+
+
+class _SplitFingerprint:
+    """Append experiences and notes independently without hashing old text again."""
+
+    def __init__(self):
+        self.through = {"e": 0, "m": 0}
+        self.hashes = {k: hashlib.sha256() for k in _INDEX_KINDS}
+        self.revised = False
+
+    def add(self, item):
+        key = item["id"]
+        kind = key[0]
+        if int(key[1:]) != self.through[kind] + 1:
+            raise ValueError("Non-contiguous retrieval corpus.")
+        self.hashes[kind].update(_featureBytes(item))
+        self.through[kind] += 1
+        self.revised |= "searchText" in item
+
+    def receipt(self):
+        combined = "".join(self.hashes[k].hexdigest() for k in ("e", "m"))
+        return {"format": "split@1", "through": dict(self.through), "size": sum(self.through.values()),
+                "sha256": _sha256(combined), **({"revised": True} if self.revised else {})}
+
+
+class _LexicalIndex:
+    """Only tokens, ordering and exclusion keys survive a query. Never retain a state view."""
+
+    def __init__(self):
+        self.fingerprint = _SplitFingerprint()
+        self.byWork = {}
+        self.postings = {}
+        self.order = {}
+        self.tips = {}
+        self.epoch = None
+        self.evidence = {"postingsVisited": 0}
+
+    def __len__(self):
+        return len(self.order)
+
+    def add(self, item, tokenize=_terms):
+        self.fingerprint.add(item)
+        self.addPostings(item, tokenize)
+
+    def addPostings(self, item, tokenize):
+        key = item["id"]
+        self.order[key] = _orderKey(item)
+        self.byWork.setdefault(_workOf(item), []).append(key)
+        for term in tokenize(item.get("searchText", item["text"])):
+            self.postings.setdefault(term, []).append(key)
+
+    def rank(self, terms):
+        weights, scores = {}, {}
+        visits = 0
+        for term in sorted(terms & self.postings.keys()):
+            rows = self.postings[term]
+            weight = weights[term] = math.log(1 + len(self) / len(rows))
+            visits += len(rows)
+            for key in rows:
+                scores[key] = scores.get(key, 0) + weight
+        ranked = [(score, self.order[key], key) for key, score in scores.items()]
+        ranked.sort(key=lambda row: (row[0], row[1][0], row[2][0], int(row[2][1:])), reverse=True)
+        return (ranked, weights), visits
+
+
+def _refreshIndex(view, prior):
+    """The caller owns prior exclusively. An interrupted or divergent extension is discarded."""
+    end = {k: _load(view, _SEQUENCES[kind][0], 0) for k, kind in _INDEX_KINDS.items()}
+    tips = {k: _load(view, _INDEX_TIP + k) for k in end}
+    epoch = _load(view, _INDEX_TIP + "revision")
+    reason = "cold"
+    if prior is not None:
+        start = prior.fingerprint.through
+        if prior.epoch != epoch:
+            reason = "revision"
+        elif any(end[k] < start[k] for k in end):
+            reason = "rollback"
+        elif any(end[k] == start[k] and prior.tips[k] != tips[k] for k in end):
+            reason = "branch"
+        else:
+            reason = "extend" if start != end else "reuse"
+    reads = 0
+    while True:
+        verify = reason in ("reuse", "extend")
+        index = prior if verify else _LexicalIndex()
+        guards = _load(view, _GUARDS, {}) if reason != "reuse" else {}
+        for k, kind in _INDEX_KINDS.items():
+            first = index.fingerprint.through[k] + 1
+            tip = index.tips.get(k)
+            for number in range(first, end[k] + 1):
+                key, path = _itemAddress(kind, number)
+                item = _load(view, path)
+                reads += 1
+                if not item or item.get("id") != key:
+                    raise ValueError("Missing or mismatched retrieval source " + key)
+                if verify:
+                    tip = _chain(tip, _appendIdentity(item))
+                if key in guards.get(key, {}):
+                    item = _guardedMaterial(view, [item], guards=guards)[0]
+                index.add(item)
+            if verify and tip != tips[k]:
+                reason = "branch"
+                prior = None
+                break
+        else:
+            index.tips, index.epoch = tips, epoch
+            index.evidence = {"mode": reason, "rowsRead": reads, "terms": len(index.postings),
+                              "postingsVisited": 0}
+            return index
+
+
+def _appendIdentity(item):
+    # Delivery acknowledgements update a communication in place.
+    return [_orderKey(item), item["text"], _workOf(item), _ownReflection(item)]
+
+
+def _activeMaterial(view):
+    if not _indexEnabled():
+        return _memoryMaterial(view)
+    ctx = _INVOCATION.get()
+    # Lease the mutable cache. A concurrent reader can only take a separate
+    # index. A late return is checked against the next transaction's tips.
+    with ctx.link.indexLock:
+        ctx.indexGeneration = ctx.link.indexGeneration
+        prior, ctx.link.lexicalIndex = ctx.link.lexicalIndex, None
+    ctx.lexicalIndex = _refreshIndex(view, prior)
+    return ctx.lexicalIndex
+
+
+class _DirectMaterial(dict):
+    """Per-render row cache. Re-read delivery state and correction guards from this view."""
+
+    def __init__(self, view):
+        super().__init__()
+        self.view = view
+        self.guards = _load(view, _GUARDS, {})
+
+    def __missing__(self, key):
+        if not _MATERIAL_ID.fullmatch(key):
+            raise KeyError(key)
+        item = _load(self.view, _addressOf(key))
+        if not item or item.get("id") != key:
+            raise KeyError(key)
+        self[key] = _guardedMaterial(self.view, [item], guards=self.guards)[0]
+        return self[key]
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+def _sameWork(material, workId):
+    if isinstance(material, _LexicalIndex):
+        return material.byWork.get(workId, [])
+    return [item["id"] for item in material if _workOf(item) == workId]
+
+
+def _rank(material, query):
+    """Same lexical weights for all readers. Fix accumulation order across Python hash seeds."""
+    terms = _terms(query)
+    if isinstance(material, _LexicalIndex):
+        ranked, visits = material.rank(terms)
+        material.evidence["postingsVisited"] += visits
+        return ranked
+    if not terms:
+        return [], {}
+    frequency = {}
+    documents = []
+    for item in material:
+        shared = sorted(terms & _terms(item.get("searchText", item["text"])))
+        if shared:
+            documents.append((item, shared))
+        for term in shared:
             frequency[term] = frequency.get(term, 0) + 1
+    weights = {term: math.log(1 + len(material) / count) for term, count in frequency.items()}
+    ranked = [(sum(weights[term] for term in shared), _orderKey(item), item["id"]) for item, shared in documents]
+    ranked.sort(key=lambda row: (row[0], row[1][0], row[2][0], int(row[2][1:])), reverse=True)
+    return ranked, weights
+
+
+def _hits(ranked, limit):
+    return [{"id": key, "score": round(score, 4)} for score, _, key in ranked[:max(0, limit)]]
+
+
+def retrieve(material: list[dict], query: str, *, limit: int, exclude=()) -> list[dict]:
+    """Shared rare terms, breaking ties by descending timestamp then ID."""
+    if limit <= 0:
+        return []
+    ranked, _ = _rank(material, query)
     excluded = set(exclude)
-    scored = []
-    for item, terms in documents:
-        if item["id"] in excluded:
-            continue
-        shared = terms & queryTerms
-        if not shared:
-            continue
-        score = sum(math.log(1 + count / frequency[term]) for term in shared)
-        scored.append((score, _orderKey(item), item["id"]))
-    scored.sort(reverse=True)
-    return [{"id": identifier, "score": round(score, 4)} for score, _order, identifier in scored[:limit]]
+    return _hits([row for row in ranked if row[2] not in excluded], limit)
+
+
+def _cohort(material, *, split=False):
+    """Fingerprint ranking and exclusion features only. Delivery status can legitimately change later."""
+    if isinstance(material, _LexicalIndex):
+        return material.fingerprint.receipt()
+    if split:
+        fingerprint = _SplitFingerprint()
+        for item in material:
+            fingerprint.add(item)
+        return fingerprint.receipt()
+    digest = hashlib.sha256()
+    cutoff = {"e": 0, "m": 0}
+    for item in material:
+        key = item["id"]
+        cutoff[key[0]] = max(cutoff[key[0]], int(key[1:]))
+        digest.update(_featureBytes(item))
+    return {"through": cutoff, "size": len(material), "sha256": digest.hexdigest(),
+            **({"revised": True} if any("searchText" in item for item in material) else {})}
+
+
+def _select(material, query, limit, groups, *, target=None, ranking=None, tokenize=_terms, sample=None):
+    """Assign one filter reason per source, in policy order, before applying the rank cutoff."""
+    ranked, weights = _rank(material, query) if ranking is None else ranking
+    rejected = {}
+    counts = {}
+    for reason, keys in groups:
+        for key in keys:
+            if key not in rejected:
+                rejected[key] = reason
+                counts[reason] = counts.get(reason, 0) + 1
+    eligible = [row for row in ranked if row[2] not in rejected]
+    results = _hits(eligible, limit)
+    if sample is not None:
+        position = 0
+        for score, order, key in ranked[:20]:
+            if key not in rejected:
+                position += 1
+            sample.append({"id": key, "score": score, "tieKey": list(order),
+                           "eligibleRank": None if key in rejected else position,
+                           "reason": rejected.get(key, "selected" if position <= limit else "below-limit")})
+    counts["no-shared-term"] = len(material) - len(rejected) - len(eligible)
+    counts["below-limit"] = len(eligible) - len(results)
+    counts["selected"] = len(results)
+    boundary = _hits(eligible[len(results):], 1)
+    summary = {"limit": limit, "counts": counts, "firstOutside": boundary[0] if boundary else None,
+               "filtersSha256": hashlib.sha256(_evidenceBytes(rejected)).hexdigest(),
+               "querySha256": _sha256(query),
+               "lastInside": results[-1] if results else None}
+    detail = {}
+    if target:
+        rank = next((n for n, row in enumerate(eligible, 1) if row[2] == target), None)
+        reason = rejected.get(target) or ("no-shared-term" if rank is None else
+                                          "selected" if rank <= limit else "below-limit")
+        item = next(item for item in material if item["id"] == target)
+        shared = sorted(weights.keys() & tokenize(item.get("searchText", item["text"])))
+        detail = {"reason": reason, "eligibleRank": rank, "tieKey": list(_orderKey(item)),
+                  "lexicalScore": sum(weights[t] for t in shared),
+                  "terms": [{"term": t[:80], "weight": weights[t]} for t in shared[:12]],
+                  "termsTruncated": len(shared) > 12 or any(len(t) > 80 for t in shared[:12])}
+    # Explicit recall distinguishes no matches from matches already exposed.
+    further = any(rejected.get(key) in ("earlier-shown", "in-rendering") for _, _, key in ranked)
+    return results, summary, detail, further
+
+
+def _unicodeTerms(text):
+    folded = unicodedata.normalize("NFC", text.casefold())
+    return {term for term in re.findall(r"[^\W_]+", folded) if term not in _STOPWORDS and len(term) > 1}
+
+
+def _postingsRank(material, terms, tokenize):
+    """Cold, request-local index. No references or postings survive the inspection."""
+    start = time.perf_counter_ns()
+    index = _LexicalIndex()
+    for item in material:
+        index.addPostings(item, tokenize)
+    built = time.perf_counter_ns()
+    ranking, visits = index.rank(terms)
+    return ranking, {"buildNs": built - start, "lookupNs": time.perf_counter_ns() - built,
+                     "documents": len(material), "terms": len(index.postings), "postingsVisited": visits}
+
+
+def _contextRanking(view, work, now, options, byId, groups, candidate):
+    """Laboratory only. All paths refer to this observation, never to a cached instance."""
+    started = time.perf_counter_ns()
+    excluded = {key for _, keys in groups for key in keys}
+    lexical, weights = candidate
+    workCues, workTerms = [], set()
+    if options["workCues"]:
+        lifecycle = _lifecycle(view)["state"]
+        for pending in reversed(_openWork(view)):
+            if (pending["id"] == work["id"] or not pending.get("purpose") or pending.get("reviewRequired")
+                    or ACTIVITIES[pending["kind"]]["passive"]
+                    or not _scheduleEntry(view, now, lifecycle, pending)["eligible"]):
+                continue
+            terms = _unicodeTerms(pending["purpose"][:512])
+            if terms:
+                workTerms.update(terms)
+                workCues.append({"id": pending["id"], "terms": sorted(terms)})
+            if len(workCues) == 3:
+                break
+    workRank = _postingsRank(byId.values(), workTerms, _unicodeTerms)[0][0] if workTerms else []
+    paths, beyond = {}, set()
+    for channel, ranking in (("query", lexical), ("work", workRank)):
+        rank = 0
+        for score, _, key in ranking:
+            if key in excluded:
+                continue
+            rank += 1
+            if rank > 20:
+                beyond.add(key)
+                continue
+            path = {"channel": channel, "rank": rank, "rawScore": score}
+            if channel == "work":
+                row = byId[key]
+                matched = workTerms & _unicodeTerms(row.get("searchText", row["text"]))
+                path["terms"] = sorted(matched)
+                path["workIds"] = [cue["id"] for cue in workCues if matched.intersection(cue["terms"])]
+            paths.setdefault(key, []).append(path)
+
+    def position(key):
+        stamp = _orderKey(byId[key])[0]
+        return stamp, key[0], int(key[1:])
+
+    def score(key):
+        return sum(1 / (60 + path["rank"]) for path in paths[key])
+
+    def stance(key):
+        return _stance(view, key) if key.startswith("m") else {}
+
+    seeds, links, overflow, displaced = [], 0, 0, set()
+    if options["associations"] and paths:
+        seeds = sorted(paths, key=lambda k: (score(k), *position(k)), reverse=True)[:5]
+        heads = {key: stance(key) for key in seeds}
+        # Scan the current heads once. Retain at most four neighbours per seed.
+        neighbours = {key: [] for key in seeds}
+        for key in byId:
+            if key in excluded:
+                continue
+            other = stance(key)
+            if other.get("status") == "withdrawn":
+                continue
+            for seed, head in heads.items():
+                if key == seed or head.get("status") == "withdrawn":
+                    continue
+                if key in head.get("sourceIds", []):
+                    edge = "source"
+                elif seed in other.get("sourceIds", []):
+                    edge = "derived-context"
+                elif head.get("subject") and head["subject"] == other.get("subject"):
+                    edge = "same-subject"
+                else:
+                    continue
+                bucket = neighbours[seed]
+                bucket.append((position(key), key, edge))
+                if len(bucket) > 4:
+                    dropped = min(bucket)
+                    displaced.add(dropped[1])
+                    bucket.remove(dropped)
+                    overflow += 1
+        linked = set()
+        for seed in seeds:
+            for _, key, edge in sorted(neighbours[seed], reverse=True):
+                if key in linked:
+                    continue
+                linked.add(key)
+                links += 1
+                paths.setdefault(key, []).append({"channel": "association", "rank": links,
+                                                  "from": seed, "edge": edge})
+    details = {}
+    for key in paths:
+        stamp = position(key)[0]
+        try:
+            age = _secondsBetween(stamp, now)
+        except (ValueError, TypeError, OverflowError):
+            age = None
+        boost = 0.0
+        if options["recency"] and age is not None and age >= 0:
+            boost = 0.2 * 2 ** (-age / 86400)
+        details[key] = {"id": key, "paths": paths[key], "ageSeconds": age, "recencyBoost": boost,
+                        "score": score(key) * (1 + boost)}
+
+    ordered = sorted(paths, key=lambda k: (details[k]["score"], *position(k)), reverse=True)
+    first, repeated, seen = [], [], set()
+    for key in ordered:
+        roots = []
+        if options["diversity"]:
+            head = stance(key)
+            details[key]["ancestryIncomplete"] = head.get("ancestryIncomplete", byId[key]["kind"] != "user-message")
+            if byId[key]["kind"] == "user-message":
+                roots = [key]
+            elif head and not head["ancestryIncomplete"] and head["status"] not in ("contested", "withdrawn"):
+                roots = head["roots"]
+        defer = bool(roots) and seen.issuperset(roots)
+        (repeated if defer else first).append(key)
+        seen.update(roots)
+        details[key].update(rootsConsidered=roots, deferredForSharedRoots=defer)
+    final = first + repeated
+    outside = sorted(beyond.difference(paths))
+    fanout = sorted(displaced.difference(paths, beyond))
+    ranked = [(details[key]["score"], _orderKey(byId[key]), key) for key in final]
+    return (ranked, weights), [*groups, ("outside-shortlist", outside), ("association-limit", fanout)], {
+        "workCues": workCues, "seeds": seeds, "linked": links, "discardedEdges": overflow,
+        "candidates": [details[key] for key in final], "elapsedNs": time.perf_counter_ns() - started,
+    }
+
+
+_CONTEXT_FLAGS = ("associations", "recency", "workCues", "diversity")
+
+
+def _comparisonOptions(value):
+    if type(value) is not dict or set(value) - {"aliases", "cue", "targetId", "maxCharacters", *_CONTEXT_FLAGS}:
+        raise ValueError("Unknown retrieval comparison option.")
+    flags = {name: value.get(name, False) for name in _CONTEXT_FLAGS}
+    if any(type(flag) is not bool for flag in flags.values()):
+        raise ValueError("Context retrieval switches must be boolean.")
+    aliases, cue = value.get("aliases", {}), value.get("cue", "")
+    if (type(aliases) is not dict or len(aliases) > 32 or type(cue) is not str or len(cue) > 512
+            or any(type(k) is not str or type(v) is not str or not 1 <= len(k) <= 80 or len(v) > 256
+                   or len(_unicodeTerms(k)) != 1 or not _unicodeTerms(v) for k, v in aliases.items())):
+        raise ValueError("Use up to 32 single-term aliases with expansion text and a cue up to 512 characters.")
+    if "targetId" in value and (type(value["targetId"]) is not str or not _MATERIAL_ID.fullmatch(value["targetId"])):
+        raise ValueError("Use an experience or memory ID for targetId.")
+    cap = value.get("maxCharacters", _MAX_PROMPT_CHARS)
+    if type(cap) is not int or not 1 <= cap <= _MAX_PROMPT_CHARS:
+        raise ValueError("Invalid comparison prompt character budget.")
+    return {**flags, "aliases": aliases, "cue": cue, "targetId": value.get("targetId"), "maxCharacters": cap}
+
+
+def _compareRetrieval(study, view, material, query, work, baseline, compose):
+    """Use one gathered cohort and one real prompt builder for both alternatives."""
+    prompt, rendering, inputs = baseline
+    limit = inputs["selectionReceipt"]["limit"]
+    groups = _selectionGroups(material, inputs, work["id"], "automatic")
+    options = study["options"]
+    target = options["targetId"]
+    byId = {item["id"]: item for item in material}
+    if target and target not in byId:
+        raise ValueError("Target is outside this comparison corpus.")
+    start = time.perf_counter_ns()
+    oracle = _rank(material, query)
+    scanNs = time.perf_counter_ns() - start
+    indexed, cost = _postingsRank(material, _terms(query), _terms)
+    # Check every score and tie, even entries below the visible cutoff.
+    if indexed != oracle:
+        raise ValueError("Lexical index disagrees with the scan. Comparison cancelled.")
+    del oracle
+    baselineSample, trialSample = [], []
+    hits, summary, why, _ = _select(material, query, limit, groups, target=target,
+                                     ranking=indexed, sample=baselineSample)
+    if hits != inputs["automaticRetrieval"]["results"]:
+        raise ValueError("Baseline failed to reproduce the actual selection.")
+    terms = _unicodeTerms(query)
+    added = _unicodeTerms(options["cue"])
+    for key, expansion in options["aliases"].items():
+        if terms & _unicodeTerms(key):
+            added.update(_unicodeTerms(expansion))
+    candidate, candidateCost = _postingsRank(material, terms | added, _unicodeTerms)
+    context = None
+    if any(options[name] for name in _CONTEXT_FLAGS):
+        candidate, groups, context = _contextRanking(view, work, inputs["currentTime"], options, byId, groups, candidate)
+    alternate, altSummary, altWhy, _ = _select(material, query, limit, groups, target=target,
+                                               ranking=candidate, tokenize=_unicodeTerms, sample=trialSample)
+    altSummary.pop("querySha256")
+    altSummary["termsSha256"] = _sha256(json.dumps(sorted(terms | added), ensure_ascii=False))
+    method = "laboratory.unicode-postings@1"
+    if context is not None:
+        method = "laboratory.context@1"
+        counts = altSummary["counts"]
+        counts["no-channel-match"] = counts.pop("no-shared-term")
+        if altWhy.get("reason") == "no-shared-term":
+            altWhy["reason"] = "no-channel-match"
+        if target:
+            altWhy["context"] = next((row for row in context["candidates"] if row["id"] == target), None)
+    trial = list(alternate)
+    cap = options["maxCharacters"]
+    budget = study.get("budget")
+    baselineTokens = budget.count(prompt) if budget else None
+    trialTokens = None
+    # Preserve the full renderer output, including mandatory revision notices.
+    # Bound re-renders without assuming template length is monotone in the number of hits.
+    for _ in range(65):
+        try:
+            other = compose(trial, method, {"method": method, "phase": "automatic", **altSummary,
+                                           "omittedForBudget": len(alternate) - len(trial),
+                                           "corpus": inputs["selectionReceipt"]["corpus"]})
+        except _PromptCapacityError:
+            if not trial:
+                raise
+            if budget:
+                budget.report["attempts"].append({"hits": len(trial), "reason": "renderer-limit"})
+        else:
+            charactersFit = len(other[0]) <= cap
+            trialTokens = budget.count(other[0]) if budget and (charactersFit or not trial) else None
+            fits = charactersFit and (not budget or trialTokens <= budget.limit)
+            if budget:
+                budget.report["attempts"].append({
+                    "hits": len(trial), "characters": len(other[0]), "inputTokens": trialTokens,
+                    "digest": _sha256(other[0]), "revisionNotices": other[1].get("revisionNotices", []),
+                    "reason": "fits" if fits else "character-limit" if not charactersFit else "input-limit"})
+            if fits or not trial:
+                break
+        if budget and (len(budget.counts) >= 15 or len(budget.report["attempts"]) >= 64):
+            # Leave one provider call for mandatory context. Never claim maximal packing.
+            budget.report["skippedPrefixes"] = len(trial) - 1
+            trial.clear()
+        else:
+            trial.pop()
+    else:
+        raise ValueError("Comparison exceeded 64 budget reductions. Increase the character budget.")
+
+    def explain(rows, accepted, result, stats, detail, sample, ranking):
+        selected = [hit["id"] for hit in accepted]
+        shown = result[1]["shown"]
+        rendered = shown.get("memories", [])
+        return {"topMatches": sample, "moreMatches": len(ranking[0]) - len(sample),
+                "rankedSelection": rows, "counts": stats["counts"], "firstOutside": stats["firstOutside"],
+                "omittedForBudget": [hit["id"] for hit in rows[len(selected):]],
+                "notRenderedByComposer": [key for key in selected if key not in rendered],
+                "renderedMemories": rendered, "revisionNotices": result[1].get("revisionNotices", []),
+                "target": detail, "targetRoutes": [name for name, ids in shown.items() if target and target in ids],
+                "characters": len(result[0]), "utf8Bytes": len(result[0].encode("utf-8")),
+                "promptSha256": _sha256(result[0])}
+
+    study["rendered"] = other
+    study["report"] = {
+        "query": query, "expandedTerms": sorted(added - terms), "options": options, "context": context,
+        "corpus": inputs["selectionReceipt"]["corpus"], "knownThrough": inputs["knownThrough"],
+        "scanNs": scanNs, "lexicalPostings": cost, "lexicalParity": True, "unicodePostings": candidateCost,
+        "baseline": explain(hits, hits, baseline, summary, why, baselineSample, indexed),
+        "challenger": explain(alternate, trial, other, altSummary, altWhy, trialSample, candidate),
+        "fitsBudget": fits,
+        "modelTokens": trialTokens, "tokenCountStatus": "Preview does not invoke a tokenizer or provider.",
+    }
+    if budget:
+        report = study["report"]
+        report["tokenBudget"] = budget.report
+        report["tokenCountStatus"] = "Provider input-token estimate for each complete rendered prompt."
+        for name, count in (("baseline", baselineTokens), ("challenger", trialTokens)):
+            report[name].update(inputTokens=count, remainingInput=budget.limit - count,
+                                fitsTokens=count <= budget.limit)
+
+
+
+def _selectionGroups(material, inputs, workId, phase, shown=(), inPrompt=()):
+    if phase == "associated":
+        return [("primary", inputs["materialIds"])]
+    groups = [("input", inputs.get("experienceIds", [])),
+              ("same-work", _sameWork(material, workId))]
+    if phase == "automatic":
+        return groups + [("latest", inputs["experienceSnapshot"]["selectedIds"])]
+    return groups + [("earlier-shown", shown), ("in-rendering", inPrompt)]
+
+
+def _prepareSelection(material, query, limit, inputs, workId, phase):
+    candidates = [item for item in material if not _ownReflection(item)] if phase == "associated" else material
+    groups = _selectionGroups(candidates, inputs, workId, phase)
+    hits, summary, _, _ = _select(candidates, query, limit, groups)
+    receipt = {"phase": phase, "policy": _SELECTION_POLICY, "method": RETRIEVAL_METHOD,
+               "corpus": _cohort(material), **summary, "truncated": False,
+               "selfOutputsExcluded": len(material) - len(candidates)}
+    if len(query) <= 2048 and len(_evidenceBytes({**receipt, "query": query})) <= _RECEIPT_BYTES:
+        receipt["query"] = query
+    else:
+        receipt["truncated"] = True
+    return hits, receipt
+
+
+def _recallExposure(inputs, rendering):
+    if rendering is None:
+        return set(inputs.get("recentIds", [])) | {
+            hit["id"] for hit in inputs.get("automaticRetrieval", {}).get("results", [])}
+    return {key for source in ("recent", "memories", "latestExperiences")
+            for key in rendering["shown"].get(source, [])}
+
+
+def _recallSelection(material, work, inference, queries, limit, available):
+    """Share one result-time cohort and a fixed evidence allowance across all recall requests."""
+    inputs = inference["inputs"]
+    rendering = inference.get("rendering")
+    shown = list(work["shownMemoryIds"])
+    if not queries:
+        return [], shown, None
+    inPrompt = _recallExposure(inputs, rendering)
+    receipt = {"phase": "recall", "policy": _SELECTION_POLICY, "method": RETRIEVAL_METHOD,
+               "corpus": _cohort(material) if available else None,
+               "available": available, "requests": [], "truncated": False}
+    if available:
+        if len(shown) <= 192 and len(_evidenceBytes(shown)) <= 2048:
+            receipt["earlierShown"] = list(shown)
+        else:
+            receipt["truncated"] = True
+    recalls = []
+    for query in queries:
+        results, outcome = [], "not-available"
+        if available:
+            groups = _selectionGroups(material, inputs, work["id"], "recall", shown, inPrompt)
+            results, summary, _, further = _select(material, query, limit, groups)
+            outcome = "found" if results else ("no-further" if further else "no-match")
+            if rendering is None:
+                shown.extend(hit["id"] for hit in results)
+            if len(receipt["requests"]) == len(recalls):
+                receipt["requests"].append(summary)
+                if len(_evidenceBytes(receipt)) > _RECEIPT_BYTES:
+                    receipt["requests"].pop()
+                    receipt["truncated"] = True
+        recalls.append({"query": query, "method": RETRIEVAL_METHOD, "results": results, "outcome": outcome})
+    return recalls, shown, receipt
 
 
 def describeMaterial(item: dict) -> str:
     """Renders one memory item with its orientation for a prompt."""
+    if item.get("guard"):
+        return item["guard"] + "\nHistorical record: " + describeMaterial({**item, "guard": None})
     if item["kind"] == "user-message":
         return _phrase("describeMaterial.p0_the_user_said_p1", p0=item["receivedAt"], p1=item["text"])
     if item["kind"] == "communication":
@@ -1673,7 +2893,7 @@ def _stepLines(steps: list[dict], byId: dict, limit: int | None = None) -> list[
         for text in step.get("communications", []):
             lines.append(_phrase("stepLines.you_said_to_the_user_p0", p0=text))
         for memoryId in step.get("rememberedIds", []):
-            lines.append(_phrase("stepLines.you_stored_a_memory_p0", p0=byId[memoryId]["text"]))
+            lines.append(_phrase("stepLines.you_stored_a_memory_p0", p0=(describeMaterial(byId[memoryId]) if byId[memoryId].get("guard") else byId[memoryId]["text"])))
         for intended in step.get("intended", []):
             lines.append(_phrase("stepLines.you_set_yourself_something_to_do_later_p0", p0=intended["purpose"]))
         for move in step.get("gameMoves", []):
@@ -2050,7 +3270,7 @@ class _PromptBundle:
                 nonlocal chars
                 chars += len(text)
                 if chars > _MAX_PROMPT_CHARS:
-                    raise ValueError("expanded prompt exceeds 1,000,000 characters")
+                    raise _PromptCapacityError("expanded prompt exceeds 1,000,000 characters")
                 return text
 
             def use(source):
@@ -2143,7 +3363,7 @@ class _PromptBundle:
                     value for node in (template if isinstance(template, list) else [template]) if (value := visit(node))
                 )
                 if len(text) > _MAX_PROMPT_CHARS:
-                    raise ValueError("expanded prompt exceeds 1,000,000 characters")
+                    raise _PromptCapacityError("expanded prompt exceeds 1,000,000 characters")
                 if not required <= used:
                     raise ValueError(f"{root} must render its {sorted(required)} context")
                 if emitActions and not offered:
@@ -2151,7 +3371,8 @@ class _PromptBundle:
                 if emitActions and context["facts"]["isChoice"] and "choose" not in offered:
                     raise ValueError("choice must render its candidates and offer choose")
             except (ValueError, KeyError) as error:
-                raise ValueError(f"{self.source}: templates.{root}: {error}") from error
+                errorType = _PromptCapacityError if isinstance(error, _PromptCapacityError) else ValueError
+                raise errorType(f"{self.source}: templates.{root}: {error}") from error
             available = used
             evidence = {
                 "contract": RENDER_CONTRACT,
@@ -2764,22 +3985,22 @@ def _source(rows=(), ids=()):
 
 def _latestExperiences(view, work: dict, limit: int, *, materialIds=(), stepsInPrompt=None) -> dict:
     """One stable experience snapshot, with references instead of duplicate text."""
-    experiences = sorted(_collection(view, "experience"), key=lambda item: int(item["id"][1:]))
-    cutoff = int(experiences[-1]["id"][1:]) if experiences else 0
+    cutoff = _load(view, _SEQUENCES["experience"][0], 0)
     previous = _lastInference(view, work)
     prior = None if previous is None else previous.get("inputs", {}).get("experienceSnapshot", {}).get("cutoff")
-    selected = experiences[-limit:] if limit else []
-    changed = [item["id"] for item in experiences if prior is not None and int(item["id"][1:]) > prior]
+    selected = [_load(view, _itemAddress("experience", n)[1])
+                for n in range(max(1, cutoff - limit + 1), cutoff + 1)]
+    changed = max(0, cutoff - prior) if prior is not None else 0
     rows = [_phrase("thinking.latest.snapshot", p0=cutoff)]
     rows.append(_phrase("thinking.latest.first") if prior is None else
-                _phrase("thinking.latest.changed", p0=len(changed)) if changed else _phrase("thinking.latest.none"))
+                _phrase("thinking.latest.changed", p0=changed) if changed else _phrase("thinking.latest.none"))
     if not limit:
         rows.append(_phrase("thinking.latest.disabled"))
-    elif len(experiences) > limit:
-        rows.append(_phrase("thinking.latest.limited", p0=len(selected), p1=len(experiences)))
+    elif cutoff > limit:
+        rows.append(_phrase("thinking.latest.limited", p0=len(selected), p1=cutoff))
     visibleSteps = work["steps"][-stepsInPrompt:] if stepsInPrompt else work["steps"]
     stepInferences = {step.get("inferenceId") for step in visibleSteps}
-    for item in selected:
+    for item in _guardedMaterial(view, selected):
         row = {"text": describeMaterial(item)}
         at = item.get("at", item.get("receivedAt"))
         if item["id"] in work["inputExperienceIds"]:
@@ -2791,9 +4012,9 @@ def _latestExperiences(view, work: dict, limit: int, *, materialIds=(), stepsInP
         rows.append(row)
     ids = [item["id"] for item in selected]
     return {"source": _source(rows, ids), "evidence": {"cutoff": cutoff, "previousCutoff": prior,
-            "latestId": experiences[-1]["id"] if experiences else None, "selectedIds": ids,
+            "latestId": _itemAddress("experience", cutoff)[0] if cutoff else None, "selectedIds": ids,
             "newIds": [identifier for identifier in ids if prior is not None and int(identifier[1:]) > prior],
-            "newCount": len(changed), "limit": limit, "limited": len(experiences) > limit}}
+            "newCount": changed, "limit": limit, "limited": cutoff > limit}}
 
 
 def _activeContext(
@@ -3131,6 +4352,160 @@ def _itemNumber(item: dict) -> int:
     return int(item["id"][1:])
 
 
+_REVIEW_KINDS = ("experience", "memory")
+
+
+def _reviewKind(key):
+    return "experience" if key.startswith("e") else "memory"
+
+
+def _ownReflection(item):
+    origin = item.get("origin", {})
+    return (item["kind"] == "processed" and origin.get("by") == "passive-processing"
+            and origin.get("activity") == "memory-processing" and bool(origin.get("inferenceId")))
+
+
+def _reviewState(view):
+    return _load(view, _PASSIVE_COVERAGE) or {
+        "version": 1, "through": dict.fromkeys(_REVIEW_KINDS, 0), "unknownIds": [], "nextKind": "experience",
+    }
+
+
+def _confirmedCursor(state):
+    cursor = dict(state["through"])
+    for key in state["unknownIds"]:
+        kind = _reviewKind(key)
+        cursor[kind] = min(cursor[kind], int(key[1:]) - 1)
+    return cursor
+
+
+def _reviewBatch(material, state, limit, backfill):
+    """Alternate FIFO streams, lending unused capacity to the other stream."""
+    queues = {kind: [] for kind in _REVIEW_KINDS}
+    gaps = set(state["unknownIds"]) if backfill else set()
+    for item in material:
+        kind = _reviewKind(item["id"])
+        pending = item["id"] in gaps if backfill else _itemNumber(item) > state["through"][kind]
+        if pending and not _ownReflection(item) and len(queues[kind]) < limit:
+            queues[kind].append(item)
+    streams = {kind: iter(queue) for kind, queue in queues.items()}
+    turn = state["nextKind"]
+    items = []
+    while len(items) < limit:
+        other = "memory" if turn == "experience" else "experience"
+        item = next(streams[turn], None)
+        if item is None:
+            item = next(streams[other], None)
+            if item is None:
+                break
+        else:
+            turn = other
+        items.append(item)
+    return items, turn
+
+
+def _reviewEvidence(view, inference):
+    """Only credit identifiable primary rows in an intact submission. No claim about model attention."""
+    inputs = inference.get("inputs") or {}
+    selected = inputs.get("materialIds", [])
+    submitted = inference.get("submittedPrompt")
+    shown = (inference.get("rendering") or {}).get("shown", {})
+    intact = bool(submitted and submitted == inference.get("builtPrompt"))
+    if intact and "submittedPromptSha256" in inference:
+        intact = inference["submittedPromptSha256"] == _sha256(submitted)
+
+    def verified(key, source):
+        if not intact or key not in shown.get(source, []):
+            return False
+        item = _load(view, _addressOf(key))
+        return bool(item and item.get("text") and item["text"] in submitted)
+
+    reviewed = [key for key in selected if verified(key, "material")]
+    return {
+        "purpose": inference["purpose"], "backfill": inputs.get("backfill", False),
+        "reviewedIds": reviewed, "unknownIds": [key for key in selected if key not in reviewed],
+        "associatedIds": [key for key in inputs.get("associatedIds", []) if verified(key, "associated")],
+        "submissionMatchesBuild": intact,
+    }
+
+
+def _storeReview(transaction, state):
+    cursor = _confirmedCursor(state)
+    transaction.set(_PASSIVE_COVERAGE, state)
+    transaction.set(_PASSIVE_CURSOR, cursor)
+    return cursor
+
+
+def _restoreReview(transaction):
+    """One-time repair of old high-water marks. Never schedule work on restore."""
+    legacy = _load(transaction, _PASSIVE_CURSOR)
+    if legacy is None or _load(transaction, _PASSIVE_COVERAGE) is not None:
+        return
+    reviewed = set()
+    for n in range(1, _load(transaction, _SEQUENCES["inference"][0], 0) + 1):
+        record = _load(transaction, _itemAddress("inference", n)[1])
+        if record and record.get("purpose") == "memory-processing" and record.get("state") == "completed":
+            reviewed.update(_reviewEvidence(transaction, record)["reviewedIds"])
+    state = _reviewState(transaction)
+    state["legacyCursor"] = legacy
+    for kind in _REVIEW_KINDS:
+        end = min(legacy[kind], _load(transaction, _SEQUENCES[kind][0], 0))
+        state["through"][kind] = end
+        for n in range(1, end + 1):
+            key, address = _itemAddress(kind, n)
+            if key not in reviewed and not (kind == "memory" and _ownReflection(_load(transaction, address))):
+                state["unknownIds"].append(key)
+    _storeReview(transaction, state)
+
+
+def _commitReview(transaction, inference, evidence, processedIds):
+    """Advance selection separately from confirmed coverage. Only step past contiguous own outputs."""
+    inputs = inference["inputs"]
+    state = _reviewState(transaction)
+    gaps = set(state["unknownIds"])
+    gaps.update(evidence["unknownIds"])
+    gaps.difference_update(evidence["reviewedIds"])
+    through = dict(state["through"])
+    if not evidence["backfill"]:
+        for key in inputs.get("materialIds", []):
+            kind = _reviewKind(key)
+            number = int(key[1:])
+            # Even a sparse frozen batch from an older build cannot confer credit on skipped rows.
+            for n in range(through[kind] + 1, number):
+                skipped, address = _itemAddress(kind, n)
+                if kind != "memory" or not _ownReflection(_load(transaction, address)):
+                    gaps.add(skipped)
+            through[kind] = max(through[kind], number)
+        state = {**state, "nextKind": inputs.get("nextKind", state["nextKind"])}
+    last = _load(transaction, _SEQUENCES["memory"][0], 0)
+    while through["memory"] < last:
+        item = _load(transaction, _itemAddress("memory", through["memory"] + 1)[1])
+        if not _ownReflection(item):
+            break
+        through["memory"] += 1
+    state = {**state, "through": through, "unknownIds": sorted(gaps, key=lambda key: (key[0], int(key[1:])))}
+    evidence["selfExemptIds"] = list(processedIds)
+    evidence["cursorAfter"] = _storeReview(transaction, state)
+
+
+def describePassiveCoverage(ctx, payload):
+    """Read-only preview from committed material. An in-flight batch may already own these rows."""
+    state = _reviewState(ctx.memory)
+    material = _memoryMaterial(ctx.memory)
+    limit = _settings(ctx)["passive"]["batchSize"]
+
+    def preview(backfill):
+        items, _ = _reviewBatch(material, state, limit, backfill)
+        return [item["id"] for item in items]
+
+    return {
+        "purpose": "memory-processing", "confirmed": _confirmedCursor(state), "through": state["through"],
+        "legacyCursor": state.get("legacyCursor"), "nextKind": state["nextKind"],
+        "unknownCount": len(state["unknownIds"]), "nextIds": preview(False), "backfillIds": preview(True),
+        "backfillPolicy": "One review only. No actions, memories or reactions.",
+    }
+
+
 def _renderPassiveStep(view, work: dict, settings: dict, now: str, *, trace=False):
     """Gather and render a passive step from the supplied state, without mutation."""
     material = _memoryMaterial(view)
@@ -3139,27 +4514,20 @@ def _renderPassiveStep(view, work: dict, settings: dict, now: str, *, trace=Fals
     associated = []
     openPurposes = []
     if work["kind"] == "memory-processing":
-        cursor = _load(view, _PASSIVE_CURSOR) or {"experience": 0, "memory": 0}
-        items = [
-            item for item in material if _itemNumber(item) > cursor["experience" if item["id"][0] == "e" else "memory"]
-        ][:batchSize]
+        state = _reviewState(view)
+        backfill = work.get("backfill", False)
+        items, turn = _reviewBatch(material, state, batchSize, backfill)
         if not items:
             return None
-        cursorTo = dict(cursor)
-        for item in items:
-            key = "experience" if item["id"][0] == "e" else "memory"
-            cursorTo[key] = max(cursorTo[key], _itemNumber(item))
-        associatedHits = retrieve(
-            material,
-            " ".join(item["text"] for item in items),
-            limit=settings["memory"]["automaticLimit"],
-            exclude={item["id"] for item in items},
-        )
+        associatedHits, inputs["selectionReceipt"] = _prepareSelection(
+            material, " ".join(item["text"] for item in items), settings["memory"]["automaticLimit"],
+            {"materialIds": [item["id"] for item in items]}, work["id"], "associated")
         byId = {item["id"]: item for item in material}
         associated = [byId[hit["id"]] for hit in associatedHits]
-        inputs.update(cursorFrom=cursor, cursorTo=cursorTo, associatedIds=[item["id"] for item in associated])
+        inputs.update(cursorFrom=_confirmedCursor(state), throughFrom=state["through"], nextKind=turn,
+                      backfill=backfill, associatedIds=[item["id"] for item in associated])
     else:
-        items = sorted(material, key=_orderKey)[-batchSize:]
+        items = sorted(material, key=lambda row: (_orderKey(row)[0], row["id"][0], _itemNumber(row)))[-batchSize:]
         openPurposes = [
             item["purpose"]
             for item in _openWork(view)
@@ -3179,7 +4547,7 @@ def _renderPassiveStep(view, work: dict, settings: dict, now: str, *, trace=Fals
         latestExperiences=latest,
         trace=trace,
     )
-    return prompt, rendering, inputs
+    return _finishMemoryPrompt(view, work, material, prompt, rendering, inputs)
 
 
 def _preparePassive(transaction, work: dict, settings: dict, now: str, schedulingRecord: dict, lifecycle: dict):
@@ -3213,6 +4581,7 @@ def _preparePassive(transaction, work: dict, settings: dict, now: str, schedulin
             "continuation": 0,
             "state": "prepared",
             "preparedAt": now,
+            "amendmentSequence": work["amendmentSequence"],
             "resultContract": RESULT_CONTRACT,
             "builtPrompt": prompt,
             "prompt": prompt,
@@ -3250,13 +4619,31 @@ def _preparePassive(transaction, work: dict, settings: dict, now: str, schedulin
 # ---------------------------------------------------------------------------
 
 
+def _supersede(transaction, record, cause, now):
+    """Retain the obsolete attempt and undo its unsubmitted notice reservation exactly once."""
+    if not record or record["state"] not in ("prepared", "generated"):
+        return None
+    if record.get("formatError"):
+        transaction.set(_PENDING_ERROR_ACK, record["id"])
+    restored = []
+    if record["state"] == "prepared" and not record.get("rejectedAttempts"):
+        shown = (record.get("rendering") or {}).get("shown", {}).get("lifecycle", [])
+        restored = [notice for i, notice in enumerate(record.get("inputs", {}).get("notices", [])) if i in shown]
+        if restored:
+            lifecycle = _lifecycle(transaction)
+            transaction.set(_LIFECYCLE, {**lifecycle, "notices": [*restored, *lifecycle["notices"]]})
+    transaction.set(_addressOf(record["id"]), {
+        **record, "state": "superseded", "supersededBy": cause, "supersededAt": now,
+        "supersededFrom": record["state"], "requeuedNoticeCount": len(restored),
+    })
+    return record["id"]
+
+
 def receiveInput(ctx, payload):
     """Records one user message and establishes or amends work to process it.
 
-    If a user-input undertaking is open (pending or in progress), the message
-    amends it instead of creating a separate obligation. A prepared but not
-    yet executed inference of that undertaking is superseded, so the next
-    prompt includes the new message.
+    Coalesce pending input. A generated answer has no effects yet, so it too
+    must yield to the amendment. Already processed steps remain authoritative.
     """
     payload = _requirePayload(payload, "text")
     text = payload["text"]
@@ -3273,14 +4660,15 @@ def receiveInput(ctx, payload):
     userSequence = _load(transaction, _USER_SEQUENCE, 0) + 1
     transaction.set(_USER_SEQUENCE, userSequence)
     experienceId, experienceAddress = _allocate(transaction, "experience")
-    transaction.set(
-        experienceAddress,
+    _appendMaterial(
+        transaction, experienceAddress,
         {
             "id": experienceId,
             "kind": "user-message",
             "text": text,
             "receivedAt": receivedAt,
-            "source": payload.get("source", "terminal"),
+            "source": payload.get("source", "unknown"),
+            "sourceRecorded": "source" in payload,
         },
     )
     target = next(
@@ -3303,19 +4691,19 @@ def receiveInput(ctx, payload):
         return {"experienceId": experienceId, "workId": workId, "amended": False, "supersededInferenceId": None,
                 "userSequence": userSequence}
 
-    superseded = None
     last = _lastInference(transaction, target)
-    if last is not None and last["state"] == "prepared":
-        transaction.set(
-            _addressOf(last["id"]),
-            {**last, "state": "superseded", "supersededBy": experienceId, "supersededAt": receivedAt},
-        )
-        superseded = last["id"]
+    superseded = _supersede(transaction, last, experienceId, receivedAt)
+    stalled = target["supersessionsSinceProgress"] + int(superseded is not None)
+    if superseded and stalled >= 3:
+        _diagnostic(f"{target['id']}: {stalled} attempts displaced since last progress, coalescing input")
     transaction.set(
         _addressOf(target["id"]),
         {
             **target,
             "inputExperienceIds": [*target["inputExperienceIds"], experienceId],
+            "amendmentSequence": target["amendmentSequence"] + 1,
+            "inputDispositions": {**target["inputDispositions"], experienceId: {"state": "pending"}},
+            "supersessionsSinceProgress": stalled,
             "amendments": [
                 *target["amendments"],
                 {"experienceId": experienceId, "at": receivedAt, "afterStart": bool(target["steps"])},
@@ -3440,12 +4828,14 @@ def _rulePlayContext(view, work, game, settings):
     return rulePlay
 
 
-def _renderActiveStep(view, work, settings, now, lifecycle, game, rulePlay, *, trace=False):
+def _renderActiveStep(view, work, settings, now, lifecycle, game, rulePlay, *, trace=False, study=None, scan=None):
     """Gather and render the active step without changing the state view."""
     memorySettings = settings["memory"]
     personality = _load(view, _PERSONALITY)
-    material = _memoryMaterial(view)
-    byId = {item["id"]: item for item in material}
+    # Explicit token packing runs as a Job but still uses an isolated preview overlay.
+    material = scan if scan is not None else (_memoryMaterial(view) if trace else _activeMaterial(view))
+    indexed = isinstance(material, _LexicalIndex)
+    byId = _DirectMaterial(view) if indexed else {item["id"]: item for item in material}
     related = {}
     queryParts = []
     if work["kind"] == "process-user-input":
@@ -3470,13 +4860,15 @@ def _renderActiveStep(view, work, settings, now, lifecycle, game, rulePlay, *, t
         queryParts.append(work["purpose"])
     query = " ".join(queryParts)
 
-    ownOutput = {item["id"] for item in material if _workOf(item) == work["id"]}
+    ownOutput = set(_sameWork(material, work["id"]))
     latest = _latestExperiences(view, work, memorySettings["recentLimit"],
                                 stepsInPrompt=settings["activity"]["stepsInPrompt"] if work["kind"] == "minesweeper" else None)
     recent = [byId[identifier] for identifier in latest["evidence"]["selectedIds"]
               if identifier not in set(work["inputExperienceIds"]) | ownOutput]
-    excluded = set(work["inputExperienceIds"]) | ownOutput | set(latest["evidence"]["selectedIds"])
-    relevantHits = retrieve(material, query, limit=memorySettings["automaticLimit"], exclude=excluded)
+    relevantHits, receipt = _prepareSelection(
+        material, query, memorySettings["automaticLimit"],
+        {"experienceIds": work["inputExperienceIds"], "experienceSnapshot": latest["evidence"]},
+        work["id"], "automatic")
     storedCount = len(material) - len(work["inputExperienceIds"]) - len(ownOutput)
 
     situation = [item for item in _collection(view, "situation") if item["active"]]
@@ -3501,14 +4893,13 @@ def _renderActiveStep(view, work, settings, now, lifecycle, game, rulePlay, *, t
         scopes = _ruleScopes(work, gameMovesAvailable)
         rules = [rule for rule in _rules(view) if rule["scope"] in scopes]
         ruleScope = _ruleScopeFor(work)
-    prompt, rendering = buildPrompt(
+    arguments = dict(
         personality=personality,
         now=now,
         work=work,
         byId=byId,
         related=related,
         recent=recent,
-        relevant=[byId[hit["id"]] for hit in relevantHits],
         storedCount=storedCount,
         importantState=importantState,
         relevantState=relevantState,
@@ -3531,7 +4922,6 @@ def _renderActiveStep(view, work, settings, now, lifecycle, game, rulePlay, *, t
         "currentTime": now,
         "experienceIds": list(work["inputExperienceIds"]),
         "recentIds": [item["id"] for item in recent],
-        "automaticRetrieval": {"method": RETRIEVAL_METHOD, "results": relevantHits},
         "storedMemoryCount": storedCount,
         "importantStateIds": [item["id"] for item in importantState],
         "stateRetrieval": stateHits,
@@ -3548,16 +4938,71 @@ def _renderActiveStep(view, work, settings, now, lifecycle, game, rulePlay, *, t
         "rulePlay": rulePlay,
         "ruleWork": ruleWork,
     }
-    return prompt, rendering, inputs
+
+    def compose(hits, method, selection):
+        prompt, rendering = buildPrompt(**arguments, relevant=[byId[hit["id"]] for hit in hits])
+        evidence = {**inputs, "selectionReceipt": selection,
+                    "automaticRetrieval": {"method": method, "results": hits}}
+        return _finishMemoryPrompt(view, work, byId if indexed else material, prompt, rendering, evidence)
+
+    baseline = compose(relevantHits, RETRIEVAL_METHOD, receipt)
+    if indexed:
+        evidence = {**material.evidence, "directRows": len(byId)}
+        ctx = _INVOCATION.get()
+        if ctx.link.indexedRetrieval == "verify":
+            corpus = _memoryMaterial(view)
+            reference = _renderActiveStep(view, work, settings, now, lifecycle, game, rulePlay, trace=trace, scan=corpus)
+            # Corpus fingerprints use different encodings. Compare the rendered
+            # result, all other inputs and the full filter and cutoff evidence.
+            def projection(result):
+                source = result[2]
+                ranking = source["selectionReceipt"]
+                return result[:2], {k: v for k, v in source.items() if k != "selectionReceipt"}, {
+                    k: v for k, v in ranking.items() if k not in ("corpus", "query", "truncated")}
+            equal = (_cohort(corpus, split=True) == receipt["corpus"]
+                     and projection(baseline) == projection(reference))
+            evidence["verification"] = "matched" if equal else "scan-fallback"
+            if not equal:
+                ctx.lexicalIndex = None
+                baseline = reference
+        baseline[2]["retrievalIndex"] = evidence
+    if study is not None:
+        _compareRetrieval(study, view, material, query, work, baseline, compose)
+    return baseline
+
+
+def _matchesAttempt(work, record):
+    """Legacy records can lack a sequence. Compare any surviving frozen membership as well."""
+    if not work["inferenceIds"] or work["inferenceIds"][-1] != record["id"]:
+        return False
+    if record.get("amendmentSequence", work["amendmentSequence"]) != work["amendmentSequence"]:
+        return False
+    frozen = record.get("inputs", {}).get("experienceIds")
+    if frozen is None and work["inputExperienceIds"]:
+        # Without a known cutoff a legacy user attempt cannot discharge any pending input.
+        return False
+    return frozen is None or frozen == work["inputExperienceIds"]
+
+
+def _canResume(view, record, now):
+    """The same eligibility policy applies before dispatch, follow-up and effects."""
+    work = _work(view, record["workId"])
+    if work["state"] != "in-progress" or not _matchesAttempt(work, record):
+        return False
+    return (work["id"] in _load(view, _WORK_OPEN, [])
+            and _scheduleEntry(view, now, _lifecycle(view)["state"], work)["eligible"])
+
+
+def _requireCurrent(view, record, now):
+    if not _canResume(view, record, now):
+        raise StaleBreakpoint(f"{record['id']} no longer belongs to eligible current work.")
 
 
 def _reofferedInference(view, now):
     """Select the frozen record at the same boundary as preparation."""
     for work in _openWork(view):
-        if work["kind"] == "initiate-conversation" and _compositionUntil(view, now):
-            continue
         last = _lastInference(view, work)
-        if last is not None and last["state"] in ("prepared", "generated"):
+        if last is not None and last["state"] in ("prepared", "generated") and _canResume(view, last, now):
             return last
     return None
 
@@ -3698,6 +5143,7 @@ def prepareCycle(ctx, payload):
             "continuation": len(work["steps"]),
             "state": "prepared",
             "preparedAt": now,
+            "amendmentSequence": work["amendmentSequence"],
             "resultContract": RESULT_CONTRACT,
             "builtPrompt": prompt,
             "rendering": rendering,
@@ -3742,7 +5188,7 @@ def previewPromptComposer(ctx, payload):
     return _previewComposerRequest(ctx, payload)
 
 
-def _previewComposerRequest(ctx, payload, *, hypothetical=None):
+def _previewComposerRequest(ctx, payload, *, hypothetical=None, study=None):
     active, payload = _composerRequest(ctx, payload, preview=True)
     candidate = _composePromptBundle(_diskPromptBundle(active), payload["overrides"])
     _validatePromptCandidate(candidate)
@@ -3755,7 +5201,7 @@ def _previewComposerRequest(ctx, payload, *, hypothetical=None):
     token = _PROMPT_RENDER_OVERRIDE.set(candidate)
     try:
         return _previewPrompt(ctx, payload.get("workId"), draft=candidate, active=active,
-                              hypothetical=hypothetical)
+                              hypothetical=hypothetical, study=study)
     finally:
         _PROMPT_RENDER_OVERRIDE.reset(token)
 
@@ -3797,7 +5243,7 @@ class _InputPreview:
         return self._view.load(address)
 
 
-def _previewPrompt(ctx, workId, *, draft=None, active=None, hypothetical=None, fresh=False):
+def _previewPrompt(ctx, workId, *, draft=None, active=None, hypothetical=None, fresh=False, study=None):
     if workId is not None and (type(workId) is not str or not workId):
         raise ValueError("workId must identify open work.")
     view = ctx.memory
@@ -3850,6 +5296,8 @@ def _previewPrompt(ctx, workId, *, draft=None, active=None, hypothetical=None, f
 
     settings = _settings(ctx)
     if work["kind"] in _PASSIVE_INFERENCE:
+        if study is not None:
+            raise ValueError("Compare automatic retrieval on active work or a hypothetical message.")
         rendered = _renderPassiveStep(view, work, settings, now, trace=True)
         if rendered is None:
             return {**base, "available": False, "reason": "No unprocessed material; this work has no prompt now."}
@@ -3858,7 +5306,7 @@ def _previewPrompt(ctx, workId, *, draft=None, active=None, hypothetical=None, f
         if work["kind"] == "minesweeper" and game is None:
             return {**base, "available": False, "reason": "The game is not yet materialized; preview does not create games."}
         rulePlay = _rulePlayContext(view, work, game, settings)
-        rendered = _renderActiveStep(view, work, settings, now, _lifecycle(view), game, rulePlay, trace=True)
+        rendered = _renderActiveStep(view, work, settings, now, _lifecycle(view), game, rulePlay, trace=True, study=study)
 
     prompt, rendering, inputs = rendered
     return textResult(prompt, rendering, mode="draft-current-state" if draft is not None else "fresh-current-state",
@@ -3888,6 +5336,8 @@ def replacePrompt(ctx, payload):
                 *inference["interventions"],
                 {
                     "kind": "prompt-replaced",
+                    "exposureAfterEdit": "unverified",
+                    "originalNoticeIndexes": (inference.get("rendering") or {}).get("shown", {}).get("lifecycle", []),
                     "by": "developer",
                     "at": _now(payload),
                     "previousSha256": _sha256(inference["prompt"]),
@@ -4031,6 +5481,7 @@ def executeInference(ctx, payload):
     inference = _load(ctx.memory, address)
     if inference is None or inference["state"] != "prepared":
         raise RuntimeError("Only a prepared inference can be executed.")
+    _requireCurrent(ctx.memory, inference, _now(payload))
     settings = _settings(ctx)
     prompt = inference["prompt"]
     partial = payload.get("partialOutput")
@@ -4293,6 +5744,7 @@ def processInference(ctx, payload):
     inference = _load(ctx.memory, address)
     if inference is None or inference["state"] != "generated":
         raise RuntimeError("Only a generated inference can be processed.")
+    _requireCurrent(ctx.memory, inference, _now(payload))
     settings = _settings(ctx)
     rawText = inference["rawOutput"]
     durationNs = inference["timing"].get("durationNs", 0)
@@ -4315,8 +5767,9 @@ def processInference(ctx, payload):
     endedAt = _now(payload)
     memorySettings = settings["memory"]
     transaction = ctx.memory.openTransaction()
+    # No other Job interleaves with effect staging on this application lane.
+    _requireCurrent(transaction, inference, endedAt)
     work = _work(transaction, inference["workId"])
-    material = _memoryMaterial(transaction)
     warnings = list(interpretation["warnings"])
     proactive = work["kind"] == "initiate-conversation"
     rendering = inference.get("rendering")
@@ -4332,48 +5785,26 @@ def processInference(ctx, payload):
     continueAvailable = (
         inference["inputs"].get("recallOffered", True) and work["continuations"] < memorySettings["maxContinuations"]
     )
-    recalls = []
-    shown = list(work["shownMemoryIds"])
-    inPrompt = set(inference["inputs"].get("recentIds", [])) | {
-        hit["id"] for hit in inference["inputs"].get("automaticRetrieval", {}).get("results", [])
-    }
-    if rendering is not None:
-        inPrompt = (set(rendering["shown"].get("recent", [])) | set(rendering["shown"].get("memories", []))
-                    | set(rendering["shown"].get("latestExperiences", [])))
-    excluded = set(work["inputExperienceIds"]) | {item["id"] for item in material if _workOf(item) == work["id"]}
-    for query in interpretation["recalls"]:
-        if not continueAvailable:
-            recalls.append({"query": query, "method": RETRIEVAL_METHOD, "results": [], "outcome": "not-available"})
-            continue
-        everything = retrieve(material, query, limit=len(material), exclude=excluded)
-        results = retrieve(
-            material, query, limit=memorySettings["recallLimit"], exclude=excluded | set(shown) | inPrompt
-        )
-        outcome = "found" if results else ("no-further" if everything else "no-match")
-        recalls.append({"query": query, "method": RETRIEVAL_METHOD, "results": results, "outcome": outcome})
-        if rendering is None:
-            shown.extend(item["id"] for item in results)
+    material = _activeMaterial(transaction) if continueAvailable and interpretation["recalls"] else []
+    recalls, shown, recallReceipt = _recallSelection(
+        material, work, inference, interpretation["recalls"], memorySettings["recallLimit"], continueAvailable)
 
-    sourceIds = list(work["inputExperienceIds"])
-    rememberedIds = []
-    for text in interpretation["remember"]:
-        memoryId, memoryAddress = _allocate(transaction, "memory")
-        transaction.set(
-            memoryAddress,
-            {
-                "id": memoryId,
-                "kind": "deliberate",
-                "text": text,
-                "establishedAt": endedAt,
-                "origin": {
-                    "by": "ai-buddy",
-                    "inferenceId": inference["id"],
-                    "workId": work["id"],
-                    "sourceExperienceIds": sourceIds,
-                },
-            },
-        )
-        rememberedIds.append(memoryId)
+    recallIndex = dict(material.evidence) if isinstance(material, _LexicalIndex) else None
+    if recallIndex is not None and _INVOCATION.get().link.indexedRetrieval == "verify":
+        corpus = _memoryMaterial(transaction)
+        reference = _recallSelection(corpus, work, inference, interpretation["recalls"],
+                                     memorySettings["recallLimit"], continueAvailable)
+        if (recalls, shown) == reference[:2] and _cohort(corpus, split=True) == recallReceipt["corpus"]:
+            recallIndex["verification"] = "matched"
+        else:
+            _INVOCATION.get().lexicalIndex = None
+            recalls, shown, recallReceipt = reference
+            recallIndex["verification"] = "scan-fallback"
+
+    sourceIds = list(inference["inputs"].get("experienceIds", []))
+    rememberedIds, decisions = _rememberNotes(transaction, inference, interpretation["remember"], endedAt, {
+        "by": "ai-buddy", "inferenceId": inference["id"], "workId": work["id"], "sourceExperienceIds": sourceIds,
+    }, warnings)
 
     intended = []
     lifetime = settings["intentionLifetimeSeconds"]
@@ -4587,7 +6018,7 @@ def processInference(ctx, payload):
             "by": "ai-buddy",
             "inferenceId": inference["id"],
             "workId": work["id"],
-            "sourceExperienceIds": list(work["inputExperienceIds"]),
+            "sourceExperienceIds": sourceIds,
         }
         if work.get("investigates"):
             origin["investigates"] = work["investigates"]
@@ -4647,8 +6078,8 @@ def processInference(ctx, payload):
     deliveries = []
     for text in interpretation["communications"]:
         experienceId, experienceAddress = _allocate(transaction, "experience")
-        transaction.set(
-            experienceAddress,
+        _appendMaterial(
+            transaction, experienceAddress,
             {
                 "id": experienceId,
                 "kind": "communication",
@@ -4656,7 +6087,7 @@ def processInference(ctx, payload):
                 "at": endedAt,
                 "inferenceId": inference["id"],
                 "workId": work["id"],
-                **({"deliveryState": "pending"} if proactive else {}),
+                "deliveryState": "pending",
             },
         )
         outboxId, outboxAddress = _allocate(transaction, "outbox")
@@ -4698,8 +6129,20 @@ def processInference(ctx, payload):
         **work,
         "steps": [*work["steps"], step],
         "shownMemoryIds": shown,
+        "supersessionsSinceProgress": 0,
         "activeProcessingNs": work["activeProcessingNs"] + durationNs,
     }
+    if work["category"] == "user-input":
+        dispositions = dict(work["inputDispositions"])
+        for identifier in sourceIds:
+            if dispositions.get(identifier, {}).get("state") != "processed":
+                dispositions[identifier] = {
+                    "state": "processed", "inferenceId": inference["id"],
+                    "attempt": 1 + len(inference.get("rejectedAttempts", [])),
+                    "promptEdited": inference.get("builtPrompt") != inference.get("submittedPrompt"),
+                    "speechRequested": bool(deliveries),
+                }
+        updated["inputDispositions"] = dispositions
     gameStatus = None
     if work["kind"] == "minesweeper":
         activitySettings = settings["activity"]
@@ -4768,6 +6211,7 @@ def processInference(ctx, payload):
             transaction.set(_PROACTIVE, {**episode, "state": "delivery",
                                          "through": int(deliveries[-1][1:]),
                                          "history": [*episode["history"], "\n".join(interpretation["communications"])],
+                                         "historyIds": [*episode.get("historyIds", []), inference["id"]],
                                          "restAfter": bool(interpretation["rest"])})
         else:
             transaction.set(_PROACTIVE, {**episode, "state": "exhausted", "nextAt": None})
@@ -4782,7 +6226,10 @@ def processInference(ctx, payload):
             "endedAt": endedAt,
             "interpretation": {**interpretation, "warnings": warnings},
             "recalls": recalls,
+            **({"recallReceipt": recallReceipt} if recalls else {}),
+            **({"recallIndex": recallIndex} if recallIndex is not None else {}),
             "rememberedIds": rememberedIds,
+            "memoryDecisions": decisions,
             "intendedWorkIds": [item["workId"] for item in intended],
             "chosenWorkId": chosen,
             "gameMoves": gameMoves,
@@ -4796,6 +6243,7 @@ def processInference(ctx, payload):
             **({"nextGameWorkId": nextGameWorkId} if nextGameWorkId else {}),
         },
     )
+    _commitChallenges(transaction, decisions, endedAt)
     transaction.commit()
     return {
         "inferenceId": inference["id"],
@@ -4852,11 +6300,15 @@ def _processPassive(transaction, address, inference, work, interpretation, warni
     passive step asks for active attention, and they wait while AI Buddy is
     inactive.
     """
-    allowed = _PASSIVE_ALLOWED[work["kind"]]
+    coverage = _reviewEvidence(transaction, inference)
+    # Backfill samples the ordinary prompt and preserves its interpretation for inspection only.
+    allowed = () if work.get("backfill") else _PASSIVE_ALLOWED[work["kind"]]
+    if work.get("backfill"):
+        warnings.append("backfill-actions-suppressed")
     for key in _PASSIVE_IGNORED:
         if interpretation[key] and key not in allowed:
             warnings.append(f"passive-{key}-ignored")
-    sourceIds = list(inference["inputs"].get("materialIds", []))
+    sourceIds = coverage["reviewedIds"]
     origin = {
         "by": "passive-processing",
         "activity": work["kind"],
@@ -4865,14 +6317,8 @@ def _processPassive(transaction, address, inference, work, interpretation, warni
         "sourceIds": sourceIds,
     }
 
-    processedIds = []
-    for text in interpretation["remember"]:
-        memoryId, memoryAddress = _allocate(transaction, "memory")
-        transaction.set(
-            memoryAddress,
-            {"id": memoryId, "kind": "processed", "text": text, "establishedAt": endedAt, "origin": origin},
-        )
-        processedIds.append(memoryId)
+    processedIds, decisions = _rememberNotes(
+        transaction, inference, interpretation["remember"] if "remember" in allowed else [], endedAt, origin, warnings)
     reactionIds = []
     if "react" in allowed:
         for text in interpretation["react"]:
@@ -4896,11 +6342,8 @@ def _processPassive(transaction, address, inference, work, interpretation, warni
                     extra={"spontaneous": True},
                 )
             )
-    if work["kind"] == "memory-processing" and inference["inputs"].get("cursorTo"):
-        cursor = dict(inference["inputs"]["cursorTo"])
-        if processedIds:
-            cursor["memory"] = max(cursor["memory"], *(int(memoryId[1:]) for memoryId in processedIds))
-        transaction.set(_PASSIVE_CURSOR, cursor)
+    if work["kind"] == "memory-processing":
+        _commitReview(transaction, inference, coverage, processedIds)
 
     step = {
         "inferenceId": inference["id"],
@@ -4919,11 +6362,14 @@ def _processPassive(transaction, address, inference, work, interpretation, warni
             "state": "completed",
             "endedAt": endedAt,
             "interpretation": {**interpretation, "warnings": warnings},
+            "coverage": coverage,
             "processedMemoryIds": processedIds,
+            "memoryDecisions": decisions,
             "reactionIds": reactionIds,
             "candidateIds": candidateIds,
         },
     )
+    _commitChallenges(transaction, decisions, endedAt)
     transaction.commit()
     return {
         "inferenceId": inference["id"],
@@ -4962,10 +6408,12 @@ def acknowledgeOutbox(ctx, payload):
     suppressed = set(payload.get("suppressedIds", []))
     for ordinal in range(_load(transaction, _OUTBOX_DELIVERED, 0) + 1, number + 1):
         entry = _load(transaction, _itemAddress("outbox", ordinal)[1])
-        if "conversationWorkId" in entry:
+        if entry.get("experienceId"):
             experience = _load(transaction, _addressOf(entry["experienceId"]))
+            skipped = "conversationWorkId" in entry and entry["id"] in suppressed
             transaction.set(_addressOf(experience["id"]), {**experience,
-                            "deliveryState": "suppressed" if entry["id"] in suppressed else "delivered"})
+                            "deliveryState": "suppressed" if skipped else "delivered",
+                            "acknowledgedAt": _now(payload)})
     if number > _load(transaction, _OUTBOX_DELIVERED, 0):
         transaction.set(_OUTBOX_DELIVERED, number)
     _finishConversation(transaction, _now(payload))
@@ -5038,7 +6486,8 @@ def _pauseValid(ctx, pause: dict) -> bool:
     """A prompt pause needs a prepared inference; output and follow-up pauses a generated one."""
     record = _load(ctx.memory, _addressOf(pause["inferenceId"]))
     expected = "prepared" if pause["phase"] == "prompt" else "generated"
-    return isinstance(record, dict) and record.get("state") == expected
+    return (isinstance(record, dict) and record.get("state") == expected
+            and _canResume(ctx.memory, record, _now(None)))
 
 
 def _clearPauseOf(ctx, inferenceId: str) -> None:
@@ -5049,9 +6498,9 @@ def _clearPauseOf(ctx, inferenceId: str) -> None:
         record = _load(ctx.memory, _addressOf(inferenceId))
         if pause["phase"] == "output" and record.get("formatError"):
             return  # Supersession invalidates effects, but the error still needs acknowledgement.
-        _setDebug(ctx, {**debug, "pause": None})
+        _setDebug(ctx, {**debug, "pause": None, "clearedPauseId": pause["pauseId"]})
         _note("breakpointCleared")
-        _diagnostic(f"breakpoint on {inferenceId} cleared: the inference was superseded or interrupted")
+        _diagnostic(f"breakpoint on {inferenceId} is stale and was cleared")
 
 
 def _isRuleWork(inference: dict) -> bool:
@@ -5079,7 +6528,7 @@ def _pauseAt(ctx, debug: dict, inference: dict, phase: str, reason: str = "break
         "continued": False,
         "reason": reason,
     }
-    _setDebug(ctx, {**debug, "pause": pause, "pauseSequence": sequence})
+    _setDebug(ctx, {**debug, "pause": pause, "pauseSequence": sequence, "clearedPauseId": None})
     where = {"prompt": "before inference", "output": "after generation of",
              "follow-up": "for a follow-up message about"}[phase]
     what = " (rule work)" if reason == "rule" else ""
@@ -5149,7 +6598,8 @@ def changeBreakpoint(ctx, payload):
             return {"held": False}
         payload = _requirePayload(payload, "inferenceId")
         record = _load(ctx.memory, _addressOf(payload["inferenceId"]))
-        if not (isinstance(record, dict) and record.get("state") == "prepared"):
+        if not (isinstance(record, dict) and record.get("state") == "prepared"
+                and _canResume(ctx.memory, record, _now(None))):
             return {"held": False}
         if pause is not None and pause["inferenceId"] == record["id"] and pause["phase"] == "prompt":
             if pause.get("continued"):
@@ -5160,9 +6610,16 @@ def changeBreakpoint(ctx, payload):
     if action not in ("continue", "replace-prompt", "replace-output", "retry", "follow-up", "use-reply", "accept"):
         raise ValueError(f"Unknown breakpoint action {action!r}.")
     pauseId = payload.get("pauseId")
+    if (pause is None and pauseId is not None and pauseId == debug.get("clearedPauseId")
+            and action == "continue" and set(payload) <= {"action", "pauseId"}):
+        # Acknowledge a vanished pause without releasing a hold or executing any phase.
+        return {"continued": True, "stale": True}
     if pauseId is not None and (pause is None or pause["pauseId"] != pauseId):
         raise StaleBreakpoint("That breakpoint is no longer current.")
     if pause is not None and not _pauseValid(ctx, pause):
+        paused = _load(ctx.memory, _addressOf(pause["inferenceId"]))
+        if paused and paused["state"] == "generated" and paused.get("formatError"):
+            raise StaleBreakpoint("Resume eligible work before repairing this output error.")
         state = "generated" if pause["phase"] == "output" else "prepared"
         if action != "continue" and not (action == "retry" and pause["phase"] != "prompt"):
             raise StaleBreakpoint("The paused inference changed; continue to clear the breakpoint.")
@@ -5291,6 +6748,7 @@ def _stepFollowUp(ctx, debug: dict, pause: dict, record: dict) -> dict:
     """Sends the developer's follow-up message with the whole conversation so far, then
     pauses at the response again. Nothing in the reply is acted on unless the developer
     uses it; the turns stay in the inference record only."""
+    _requireCurrent(ctx.memory, record, _now(None))
     message = pause["message"]
     # Back to a not-continued follow-up pause first: a cancelled call leaves it there, message kept.
     _setDebug(ctx, {**debug, "pause": {**pause, "continued": False}})
@@ -5361,10 +6819,8 @@ def describeDebugger(ctx, payload):
 def _findInference(view, state: str):
     """The latest inference of an open undertaking that is in state, or None."""
     for work in _openWork(view):
-        if work["kind"] == "initiate-conversation" and _compositionUntil(view, _now(None)):
-            continue
         last = _lastInference(view, work)
-        if last is not None and last["state"] == state:
+        if last is not None and last["state"] == state and _canResume(view, last, _now(None)):
             return last
     return None
 
@@ -5395,6 +6851,10 @@ def nextDueAt(view, now: str) -> str | None:
 
 def _idle(ctx, now: str) -> dict:
     due = nextDueAt(ctx.memory, now)
+    if _pressure():
+        retry = _shift(now, 60)
+        if due is None or _parseTime(retry) < _parseTime(due):
+            due = retry
     return {"next": "idle"} if due is None else {"next": "at", "at": _parseTime(due).isoformat()}
 
 
@@ -5451,6 +6911,11 @@ def stepApplication(ctx, payload):
     with nothing eligible and nothing due; "at" the next due time.
     """
     now = _now(None)
+    held = _pressure()
+    if held != ctx.link.reserveHeld:
+        ctx.link.reserveHeld = held
+        _diagnostic("Disk reserve reached or free space unavailable. Optional work held. See /budget."
+                    if held else "Disk reserve available. Optional work eligible again.")
     debug = _debugState(ctx, ctx.memory)
     if debug["held"]:
         return {"next": "idle"}
@@ -5545,7 +7010,16 @@ class HostLink:
         self._running = False
         self._fragments: list[str] = []
         self.listenerFailures = 0
+        self.lastBundleBytes = 0
+        self.budgetPolicy = (0, None)
+        self.reserveHeld = False
+        self.activity = {"logicalReads": 0, "materialTextBytesRead": 0, "inferenceBytesStaged": 0,
+                         "unmeasuredInferenceWrites": 0}
         self.pendingPrompt = None
+        self.indexLock = threading.Lock()
+        self.indexGeneration = 0
+        self.indexedRetrieval = False
+        self.lexicalIndex = None
         self.watchLock = threading.RLock()
         self.watchEnabled = False
         self.watchGeneration = 0
@@ -5704,6 +7178,7 @@ def describeHostStart(ctx, payload):
         "debugger": describeDebugger(ctx, None),
         "delivered": _load(ctx.memory, _OUTBOX_DELIVERED, 0),
         "pending": pendingOutbox(ctx, None),
+        "inactive": _lifecycle(ctx.memory)["state"] == "inactive",
         "userSequence": _load(ctx.memory, _USER_SEQUENCE, 0),
         "composingUntil": _compositionUntil(ctx.memory, _now(None)),
         "sequence": 0 if link is None else link.sequence,
@@ -5845,12 +7320,82 @@ def _laboratoryUsage(metadata):
     return counts
 
 
+class _LaboratoryBudget:
+    """One explicit Laboratory Job. Count complete prompts under the selected profile."""
+
+    def __init__(self, ctx, request):
+        if ctx.inspection:
+            raise ValueError("Token packing requires a Laboratory Job.")
+        _requirePayload(request, "outputTokens", "marginTokens")
+        if set(request) - {"contextTokens", "outputTokens", "marginTokens"}:
+            raise ValueError("Unknown token budget field.")
+        for key, value in request.items():
+            if type(value) is not int or not (0 if key == "marginTokens" else 1) <= value <= 2**31 - 1:
+                raise ValueError("Use positive integer token counts and a nonnegative margin.")
+        self.ctx = ctx
+        settings = _settings(ctx)
+        self.provider = settings["providerName"]
+        self.model = _selectedModel(ctx, ctx.memory)
+        self.managed = _managedModels(ctx) is not None
+        self.options = _experimentOptions(settings["providerOptions"], {"maxTokens": request["outputTokens"]})
+        config = ctx.config.get("llamaCpp", {})
+        entry = config["models"][self.model] if self.managed else {}
+        window = entry.get("contextWindowTokens", config.get("contextWindowTokens"))
+        slots = entry.get("parallelSlots", config.get("parallelSlots", 1)) if self.managed else 1
+        if type(slots) is not int or slots < 1:
+            raise ValueError("Invalid managed parallel slot count.")
+        if self.managed and settings["nativeReasoning"] == "off" and entry.get(
+                "serverReasoning", config.get("serverReasoning")) == "on":
+            raise ValueError("Selected model explicitly enables server reasoning.")
+        ceiling = window // slots if type(window) is int and window > 0 else None
+        context = request.get("contextTokens", ceiling)
+        if context is None:
+            raise ValueError("Enter the per-request context size. No model context is configured.")
+        if ceiling is not None and context > ceiling:
+            raise ValueError(f"Context exceeds the configured per-slot allowance of {ceiling} tokens.")
+        self.limit = context - request["outputTokens"] - request["marginTokens"]
+        if self.limit <= 0:
+            raise ValueError("Leave positive input space after output and margin.")
+        self.counts = {}
+        self.report = {**request, "contextTokens": context, "configuredPerSlot": ceiling, "slots": slots,
+                       "provider": self.provider, "model": self.model, "inputLimit": self.limit,
+                       "source": "manual" if "contextTokens" in request else "configured",
+                       "attempts": [], "estimatorCalls": 0, "skippedPrefixes": 0}
+
+    def count(self, prompt):
+        digest = _sha256(prompt)
+        if digest not in self.counts:
+            if self.managed and not self.counts:
+                _ensureModel(self.ctx, self.provider, self.model)
+            tokens = self.ctx.llm.estimateInputTokens(
+                providerName=self.provider, model=self.model, providerOptions=copy.deepcopy(self.options),
+                query=LlmQuery(formatId="text/plain", payload=prompt))
+            if type(tokens) is not int or tokens < 0:
+                raise ValueError("Provider returned an invalid input-token estimate.")
+            self.counts[digest] = tokens
+            self.report["estimatorCalls"] = len(self.counts)
+        return self.counts[digest]
+
+
+def packLaboratorySource(ctx, payload):
+    """Provider access is explicit and serialized. Never generate or apply the proposed prompt."""
+    _requirePayload(payload, "comparison", "budget")
+    budget = _LaboratoryBudget(ctx, payload["budget"])
+    return _laboratorySource(ctx, {k: v for k, v in payload.items() if k != "budget"}, budget)
+
+
 def laboratorySource(ctx, payload):
     """List actual work or capture one fresh rendering without reserving any state."""
+    return _laboratorySource(ctx, payload, None)
+
+
+def _laboratorySource(ctx, payload, budget):
     _requirePayload(payload)
     if not payload:
         return {"openWork": _previewWorkList(ctx.memory)}
-    if set(payload) - {"composer"} not in ({"workId"}, {"text"}):
+    started = time.perf_counter_ns()
+    study = {"options": _comparisonOptions(payload["comparison"]), "budget": budget} if "comparison" in payload else None
+    if set(payload) - {"composer", "comparison"} not in ({"workId"}, {"text"}):
         raise ValueError("Select work or provide one hypothetical message.")
     text = payload.get("text")
     if "text" in payload and (type(text) is not str or not text.strip()):
@@ -5859,11 +7404,30 @@ def laboratorySource(ctx, payload):
         composer = _requirePayload(payload["composer"], "expected", "overrides")
         if set(composer) != {"expected", "overrides"}:
             raise ValueError("Unexpected Laboratory composer fields.")
-        preview = _previewComposerRequest(ctx, {**composer, "workId": payload.get("workId")}, hypothetical=text)
+        preview = _previewComposerRequest(ctx, {**composer, "workId": payload.get("workId")}, hypothetical=text, study=study)
     else:
-        preview = _previewPrompt(ctx, payload.get("workId"), hypothetical=text, fresh=True)
+        preview = _previewPrompt(ctx, payload.get("workId"), hypothetical=text, fresh=True, study=study)
     if not preview["available"]:
         return {"available": False, "reason": preview["reason"]}
+    result = _capturePreview(ctx, preview, payload, text)
+    if study is not None:
+        report = study["report"]
+        prompt, rendering, inputs = study["rendered"]
+        alternate = {**preview, "prompt": prompt, "promptSha256": _sha256(prompt),
+                     "inputs": inputs, "rendering": rendering}
+        if report["fitsBudget"]:
+            result["challenger"] = _capturePreview(ctx, alternate, payload, text)
+        if budget:
+            for capture in (result, result.get("challenger")):
+                if capture:
+                    capture["controls"]["maxTokens"] = budget.report["outputTokens"]
+        result["comparison"] = {**report, "totalNs": time.perf_counter_ns() - started,
+                                "logicalReads": ctx.cost["logicalReads"],
+                                "materialTextBytesRead": ctx.cost["materialTextBytesRead"]}
+    return result
+
+
+def _capturePreview(ctx, preview, payload, text):
     settings = _settings(ctx)
     configuration = preview.get("draftConfiguration", preview["activeConfiguration"])
     inputs = preview["inputs"]
@@ -5986,7 +7550,7 @@ def _generateLaboratory(ctx, record, payload, *, edited):
         # Continuations may belong to proactive work. Only read the immutable work type.
         workId = record.get("workId")
         kind = None
-        if isinstance(workId, str) and re.fullmatch(r"w[0-9]{6}", workId):
+        if isinstance(workId, str) and re.fullmatch(r"w(?:[0-9]{6}|[1-9][0-9]{6,})", workId):
             work = _load(ctx.memory, _addressOf(workId)) or {}
             kind = work.get("kind")
     return {"id": record.get("id"), "provider": provider, "model": model,
@@ -5997,6 +7561,221 @@ def _generateLaboratory(ctx, record, payload, *, edited):
             "controls": _labControls(options),
             "optionsSource": "current" if record.get("replayOptions") is None else "recorded",
             "options": _replayOptions(options), "output": result.rawText}
+
+
+def _unavailable(reason):
+    return {"basis": "unavailable", "reason": reason}
+
+
+def _explainSelection(view, record, target, request):
+    inputs = record.get("inputs", {})
+    rendering = record.get("rendering")
+    if request:
+        recalls = record.get("recalls", [])
+        if request > len(recalls):
+            return _unavailable("no-such-recall")
+        recall = recalls[request - 1]
+        if recall["outcome"] == "not-available":
+            return {"basis": "recorded", "reason": "recall-not-available"}
+        receipt = record.get("recallReceipt")
+    else:
+        receipt = inputs.get("selectionReceipt")
+    if not receipt or receipt.get("policy") != _SELECTION_POLICY or receipt.get("method") != RETRIEVAL_METHOD:
+        return _unavailable("missing-or-unsupported-receipt")
+    phase = receipt["phase"]
+    if phase not in (("recall",) if request else ("automatic", "associated")):
+        return _unavailable("unsupported-selection-phase")
+    cohort = receipt["corpus"]
+    through = cohort["through"]
+    if int(target[1:]) > through[target[0]]:
+        return {"basis": "recorded", "reason": "after-corpus-cutoff"}
+    material = []
+    for kind in ("experience", "memory"):
+        for n in range(1, through[kind[0]] + 1):
+            item = _load(view, _itemAddress(kind, n)[1])
+            if not item:
+                return _unavailable("missing-corpus-row")
+            material.append(item)
+    if cohort.get("revised"):
+        material = _guardedMaterial(view, material)
+    if _cohort(material, split=cohort.get("format") == "split@1") != cohort:
+        return _unavailable("corpus-diverged")
+    if phase == "associated":
+        material = [item for item in material if not _ownReflection(item)]
+        if not any(item["id"] == target for item in material):
+            return {"basis": "reconstructed", "reason": "self-output"}
+    shown, inPrompt = [], set()
+    if request:
+        if request > len(receipt["requests"]) or "earlierShown" not in receipt:
+            return _unavailable("receipt-truncated")
+        expected = receipt["requests"][request - 1]
+        query = recall["query"]
+        shown = list(receipt["earlierShown"])
+        if rendering is None:
+            for prior in recalls[:request - 1]:
+                shown.extend(hit["id"] for hit in prior["results"])
+        inPrompt = _recallExposure(inputs, rendering)
+        winners = recall["results"]
+    else:
+        query = receipt.get("query")
+        if query is None or _sha256(query) != receipt["querySha256"]:
+            return _unavailable("query-truncated-or-diverged")
+        expected = receipt
+        winners = inputs.get("automaticRetrieval", {}).get("results")
+    groups = _selectionGroups(material, inputs, record["workId"], phase, shown, inPrompt)
+    results, summary, detail, _ = _select(material, query, expected["limit"], groups, target=target)
+    if (any(expected.get(k) != v for k, v in summary.items())
+            or (phase == "associated" and [hit["id"] for hit in results] != inputs["associatedIds"])
+            or (phase != "associated" and results != winners)):
+        return _unavailable("ranking-diverged")
+    item = next(row for row in material if row["id"] == target)
+    submitted = record.get("submittedPrompt")
+    return {"basis": "reconstructed", "phase": phase, **detail,
+            "literalInSubmission": item["text"] in submitted if submitted is not None else None,
+            "literalCaveat": "The same wording may occur through another route."}
+
+
+def _trailExposure(record):
+    inputs = record.get("inputs", {})
+    rendering = record.get("rendering")
+    if not rendering or "shown" not in rendering:
+        return _unavailable("no-rendering-evidence")
+    shown = rendering["shown"]
+    selected = {
+        "latestExperiences": inputs.get("experienceSnapshot", {}).get("selectedIds", []),
+        "recent": inputs.get("recentIds", []),
+        "memories": [h["id"] for h in inputs.get("automaticRetrieval", {}).get("results", [])],
+        "importantState": inputs.get("importantStateIds", []),
+        "relevantState": [h["id"] for h in inputs.get("stateRetrieval", [])],
+        "material": inputs.get("materialIds", []), "associated": inputs.get("associatedIds", []),
+    }
+    omitted = {}
+    for source, keys in selected.items():
+        visible = set(shown.get(source, []))
+        missing = [key for key in keys if key not in visible]
+        if missing:
+            omitted[source] = missing
+    return {"basis": "recorded", "selected": selected, "rendered": shown, "omittedFromSection": omitted,
+            "configurationSha256": rendering.get("configurationSha256"),
+            "note": "Rendered IDs may be references. Edited submissions lose section attribution."}
+
+
+def _trailText(text):
+    if text is None:
+        return None
+    return {"sha256": _sha256(text), "characters": len(text), "excerpt": text[:240], "truncated": len(text) > 240}
+
+
+def _deliveryEvidence(view, key):
+    entry = _load(view, _addressOf(key))
+    if not entry:
+        return _unavailable("missing-outbox-entry")
+    experienceId = entry.get("experienceId")
+    experience = _load(view, _addressOf(experienceId)) if experienceId else None
+    return {"id": key, "experienceId": experienceId, "text": _trailText(entry.get("text")),
+            "acknowledged": _itemNumber(entry) <= _load(view, _OUTBOX_DELIVERED, 0),
+            "deliveryState": (experience or {}).get("deliveryState", "unknown"),
+            "acknowledgedAt": (experience or {}).get("acknowledgedAt")}
+
+
+def describeTrail(ctx, payload):
+    """Read historical evidence in one committed view. No current prompt or live search fallback."""
+    payload = _requirePayload(payload, "id")
+    key = payload["id"]
+    view = ctx.memory
+    item = _load(view, _addressOf(key))
+    if not item:
+        return _unavailable("missing-record")
+    origin = item.get("origin", {})
+    inferenceId = key if key.startswith("i") else item.get("inferenceId") or origin.get("inferenceId")
+    if not inferenceId:
+        return {"id": key, "origin": origin if len(_evidenceBytes(origin)) <= 4096 else {"truncated": True},
+                "workAttempts": item.get("inferenceIds", [])[-12:],
+                **_unavailable("no-producing-inference")}
+    record = _load(view, _addressOf(inferenceId))
+    if not record:
+        return _unavailable("missing-inference")
+    inputs = record.get("inputs", {})
+    work = _load(view, _addressOf(record["workId"])) or {}
+    frozen = inputs.get("experienceIds")
+    frozenSet = set(frozen or [])
+    later = [k for k in work.get("inputExperienceIds", []) if k not in frozenSet] if frozen is not None else None
+    links = work.get("inferenceIds", [])
+    position = links.index(inferenceId) if inferenceId in links else None
+    following = links[position + 1] if position is not None and position + 1 < len(links) else None
+    target = payload.get("targetId")
+    request = payload.get("recall", 0)
+    if type(request) is not int or request < 0 or (request and target is None):
+        raise ValueError("Use 0 for preparation or supply a target ID and a positive recall number.")
+    if target is not None and (not isinstance(target, str) or not re.fullmatch(r"[em](?:[0-9]{6}|[1-9][0-9]{6,})", target)):
+        raise ValueError("Target must be a memory or experience ID.")
+    built, submitted = record.get("builtPrompt"), record.get("submittedPrompt")
+    generated, processed = record.get("generatedOutput"), record.get("rawOutput")
+    interpretation = record.get("interpretation") or {}
+    effectFields = ("rememberedIds", "processedMemoryIds", "reactionIds", "candidateIds", "intendedWorkIds",
+                    "outboxIds", "chosenWorkId", "gameMoves", "ruleChanges", "startedActivities", "lifecycleChange",
+                    "disregarded", "investigationId", "nextGameWorkId", "noRule")
+    evidence = {
+        "basis": "recorded", "id": key, "inferenceId": inferenceId, "state": record["state"],
+        "purpose": record.get("purpose"), "workId": record["workId"], "workKind": work.get("kind"),
+        "supersededBy": record.get("supersededBy"), "interruptReason": record.get("interruptReason"),
+        "partialOutput": _trailText(record.get("partialOutput")), "error": record.get("error"),
+        "recordOrigin": origin, "workOrigin": work.get("origin"), "nextWorkAttempt": following,
+        "primaryMaterialIds": inputs.get("materialIds"),
+        "workAttemptsNow": links, "workStateNow": work.get("state"),
+        "previousWorkAttempt": links[position - 1] if position else None,
+        "workPurposeNow": _trailText(work.get("purpose")), "additionalInputsNow": later,
+        "frozenInputs": frozen, "amendmentSequence": record.get("amendmentSequence"),
+        "times": {name: record[name] for name in ("preparedAt", "startedAt", "generatedAt", "endedAt",
+                  "interruptedAt", "supersededAt") if name in record},
+        "preparation": inputs.get("selectionReceipt"), "exposure": _trailExposure(record),
+        "recordedAutomaticHits": inputs.get("automaticRetrieval"),
+        "retrievalIndex": inputs.get("retrievalIndex"), "recallIndex": record.get("recallIndex"),
+        "ranking": "Shared lexical weights descending, then timestamp and ID descending." if inputs.get("selectionReceipt") else None,
+        "budget": "Count limit only. No recorded per-item token cutoff." if inputs.get("selectionReceipt") else None,
+        "built": _trailText(built), "submitted": _trailText(submitted),
+        "submissionEdited": built != submitted if built is not None and submitted is not None else None,
+        "model": record.get("model"), "generated": _trailText(generated), "finalOutput": _trailText(processed),
+        "outputEdited": generated != processed if generated is not None and processed is not None else None,
+        "interventions": record.get("interventions", []), "rejectedAttempts": len(record.get("rejectedAttempts", [])),
+        "acceptedUnchecked": record.get("acceptedUnchecked", False), "formatError": record.get("formatError"),
+        "interpretedThinking": _trailText(interpretation.get("thinking")),
+        "thinkingSource": ("unavailable" if generated is None or processed is None else
+                           "model-reported" if generated == processed else "developer-edited-response"),
+        "submittedDigestMatches": (_sha256(submitted) == record["submittedPromptSha256"]
+                                   if submitted is not None and record.get("submittedPromptSha256") else None),
+        "interpretedActions": _trailText(interpretation.get("actionText")),
+        "followUpTurns": len(record.get("followUp") or []),
+        "warnings": interpretation.get("warnings", []), "coverage": record.get("coverage"),
+        "memoryDecisions": record.get("memoryDecisions"), "knownThrough": inputs.get("knownThrough"),
+        "citations": [_load(view, _stancePath(d["id"]) + "/contribution")
+                      for d in record.get("memoryDecisions", [])[:12] if d.get("id")],
+        "committedEffects": {k: record[k] for k in effectFields if k in record} if record["state"] == "completed" else None,
+        "delivery": [_deliveryEvidence(view, k) for k in record.get("outboxIds", [])[:12]],
+        "recallsAfterGeneration": record.get("recalls", []), "recallReceipt": record.get("recallReceipt"),
+        "save": _unavailable("no-adapter-observation"),
+        "limits": "Use the full inference record for exact text and edits. No proof of model causality or human receipt.",
+    }
+    if target:
+        exposure = evidence["exposure"]
+        if "rendered" in exposure:
+            evidence["targetRoutes"] = {
+                name: [source for source, keys in exposure[name].items() if target in keys]
+                for name in ("selected", "rendered", "omittedFromSection")}
+        evidence["lookup"] = {"targetId": target, "recall": request,
+                              **_explainSelection(view, record, target, request)}
+    # Keep the linked view small even with large interventions, action bursts and unusually long prompts.
+    truncated = ["delivery"] if len(record.get("outboxIds", [])) > 12 else []
+    remaining = 28672
+    for name, value in list(evidence.items()):
+        size = len(_evidenceBytes(value))
+        if size > 6144 or (size > remaining and name not in ("lookup", "targetRoutes", "save")):
+            evidence[name] = {"seeRecord": inferenceId, "truncated": True}
+            truncated.append(name)
+        else:
+            remaining -= size
+    evidence["truncatedFields"] = truncated
+    return evidence
 
 
 def describeRecord(ctx, payload):
@@ -6116,11 +7895,20 @@ def startPassive(ctx, payload):
     payload = _requirePayload(payload, "activity")
     if payload["activity"] not in _PASSIVE_INFERENCE:
         raise ValueError(f"Passive activity must be one of {', '.join(_PASSIVE_INFERENCE)}.")
+    backfill = payload.get("backfill", False)
+    if type(backfill) is not bool or (backfill and payload["activity"] != "memory-processing"):
+        raise ValueError("Backfill is a boolean option for memory-processing only.")
     now = _now(payload)
     transaction = ctx.memory.openTransaction()
     workId, created = _establishActivity(
         transaction, payload["activity"], now=now, origin={"by": "developer", "at": now}
     )
+    work = _work(transaction, workId)
+    if not created and work.get("backfill", False) != backfill:
+        transaction.abort()
+        raise ValueError("Finish the open memory review before switching backfill mode.")
+    if created and backfill:
+        transaction.set(_addressOf(workId), {**work, "backfill": True})
     transaction.commit()
     return {"workId": workId, "created": created}
 
@@ -6167,12 +7955,6 @@ def changeLifecycle(ctx, payload):
     action = payload["action"]
     now = _now(payload)
     by = payload.get("by", "developer")
-    if by != "quiescence":
-        for pending in _openWork(ctx.memory):
-            if pending["kind"] == "initiate-conversation":
-                last = _lastInference(ctx.memory, pending)
-                if last:
-                    _clearPauseOf(ctx, last["id"])
     transaction = ctx.memory.openTransaction()
     current = _lifecycle(transaction)
     state = current["state"]
@@ -6209,7 +7991,11 @@ def changeLifecycle(ctx, payload):
     if by != "quiescence":
         _resetConversation(transaction, now)
     transaction.commit()
-    return {"state": _lifecycle(ctx.memory)["state"], "changed": True, "previous": state}
+    pause = _debugState(ctx, ctx.memory)["pause"]
+    if pause and not _pauseValid(ctx, pause):
+        _clearPauseOf(ctx, pause["inferenceId"])
+    return {"state": _lifecycle(ctx.memory)["state"], "changed": True, "previous": state,
+            "resetProactiveThrough": _load(ctx.memory, _SEQUENCES["outbox"][0], 0) if by != "quiescence" else 0}
 
 
 def describeRules(ctx, payload):
@@ -6336,17 +8122,9 @@ def injectMemory(ctx, payload):
         raise ValueError("Injected memory text must be a non-empty string.")
     at = _now(payload)
     transaction = ctx.memory.openTransaction()
-    memoryId, memoryAddress = _allocate(transaction, "memory")
-    transaction.set(
-        memoryAddress,
-        {
-            "id": memoryId,
-            "kind": "deliberate",
-            "text": text.strip(),
-            "establishedAt": at,
-            "origin": {"by": "developer", "at": at},
-        },
-    )
+    memoryId, _ = _allocate(transaction, "memory")
+    _formNote(transaction, {"id": memoryId, "kind": "deliberate", "text": text.strip(),
+                            "establishedAt": at, "origin": {"by": "developer", "at": at}})
     transaction.commit()
     return {"memoryId": memoryId}
 
@@ -6360,9 +8138,18 @@ def describeProvenance(ctx, payload):
     origin = item.get("origin", {})
     inferenceId = origin.get("inferenceId") or item.get("inferenceId")
     inference = None if inferenceId is None else _load(ctx.memory, _addressOf(inferenceId))
-    sources = origin.get("sourceExperienceIds") or []
-    if not sources and inference is not None:
-        sources = _work(ctx.memory, inference["workId"])["inputExperienceIds"]
+    # Work membership may have changed after the producing call. Never borrow later inputs.
+    frozen = inference.get("inputs", {}).get("experienceIds") if inference else None
+    primary = origin.get("sourceIds")
+    if primary is not None:
+        sources = [key for key in primary if key.startswith("e")]
+        basis = "primary-batch" if primary else "unknown"
+    elif frozen is not None:
+        sources = frozen
+        basis = "frozen-inputs"
+    else:
+        sources = []
+        basis = "unknown" if inferenceId else "direct"
     return {
         "item": item,
         "producedBy": origin.get("by", "ai-buddy" if inference else "observation"),
@@ -6373,7 +8160,12 @@ def describeProvenance(ctx, payload):
             "thinking": inference.get("interpretation", {}).get("thinking"),
             "developerInterventions": inference.get("interventions", []),
         },
+        "sourceBasis": basis,
+        "stance": _stance(ctx.memory, item["id"]) if item["id"].startswith("m") else None,
+        "channel": (item.get("source") if item.get("sourceRecorded") else "unknown")
+                   if item["kind"] == "user-message" else None,
         "sourceExperiences": [_load(ctx.memory, _addressOf(source)) for source in sources],
+        "sourceMemories": [_load(ctx.memory, _addressOf(key)) for key in primary or [] if key.startswith("m")],
     }
 
 
@@ -6450,13 +8242,16 @@ def changeWork(ctx, payload):
     if work["state"] in _TERMINAL:
         raise RuntimeError(f"{work['id']} has already ended ({work['state']}).")
     last = _lastInference(transaction, work)
-    if last is not None and last["state"] == "prepared" and action in ("suspend", "abandon", "amend"):
-        transaction.set(
-            _addressOf(last["id"]),
-            {**last, "state": "superseded", "supersededBy": f"developer-{action}", "supersededAt": now},
-        )
+    if action in ("abandon", "amend"):
+        _supersede(transaction, last, f"developer-{action}", now)
     intervention = {"by": "developer", "action": action, "at": now}
-    if action == "suspend":
+    if action == "review":
+        if (not work.get("reviewRequired") or payload.get("revisions") != work["reviewRequired"]
+                or any(type(n) is not int for n in payload["revisions"].values())):
+            raise ValueError("Provide the current reviewRequired revisions.")
+        intervention["revisions"] = work["reviewRequired"]
+        updated = {**work, "reviewRequired": {}}
+    elif action == "suspend":
         updated = {**work, "state": "suspended", "stateBeforeSuspend": work["state"]}
     elif action == "resume":
         if work["state"] != "suspended":
@@ -6471,13 +8266,16 @@ def changeWork(ctx, payload):
             at=now,
         )
         transaction.commit()
+        if last:
+            _clearPauseOf(ctx, last["id"])
         return {"workId": work["id"], "state": "abandoned"}
     elif action == "amend":
         purpose = payload.get("purpose")
         if type(purpose) is not str or not purpose.strip():
             raise ValueError("Amending requires a new purpose.")
         step = {"kind": "amended", "at": now, "by": "the developer", "purpose": purpose.strip()}
-        updated = {**work, "purpose": purpose.strip(), "steps": [*work["steps"], step]}
+        updated = {**work, "purpose": purpose.strip(), "steps": [*work["steps"], step],
+                   "amendmentSequence": work["amendmentSequence"] + 1}
     elif action == "important":
         updated = {**work, "important": bool(payload.get("value", True))}
     elif action == "interrupt":
@@ -6488,6 +8286,8 @@ def changeWork(ctx, payload):
         _addressOf(work["id"]), {**updated, "interventions": [*work.get("interventions", []), intervention]}
     )
     transaction.commit()
+    if action in ("suspend", "amend") and last:
+        _clearPauseOf(ctx, last["id"])
     return {"workId": work["id"], "state": updated["state"]}
 
 
@@ -6544,6 +8344,7 @@ CAPABILITIES = {
     "aiBuddy.debug.laboratory.replay@1": replayInference,
     "aiBuddy.debug.laboratory.defaults@1": laboratoryDefaults,
     "aiBuddy.debug.laboratory.source@1": laboratorySource,
+    "aiBuddy.debug.laboratory.pack@1": packLaboratorySource,
     "aiBuddy.debug.laboratory.runSnapshot@1": runLaboratorySnapshot,
     "aiBuddy.debug.laboratory.experiment@1": experimentInference,
     "aiBuddy.debug.prompt.describe@1": describePromptConfiguration,
@@ -6558,10 +8359,14 @@ CAPABILITIES = {
     "aiBuddy.debug.prompt.composer.reconcileSave@1": reconcilePromptComposerSave,
     "aiBuddy.debug.output.replace@1": replaceOutput,
     "aiBuddy.debug.record.describe@1": describeRecord,
+    "aiBuddy.debug.trail@1": describeTrail,
+    "aiBuddy.debug.budget@1": describeBudget,
     "aiBuddy.debug.status@1": describeStatus,
     "aiBuddy.debug.schedule@1": describeSchedule,
     "aiBuddy.debug.personality.describe@1": describePersonality,
     "aiBuddy.debug.memory.search@1": searchMemory,
+    "aiBuddy.debug.memory.stance@1": describeStance,
+    "aiBuddy.debug.memory.revise@1": reviseMemory,
     "aiBuddy.debug.memory.inject@1": injectMemory,
     "aiBuddy.debug.memory.provenance@1": describeProvenance,
     "aiBuddy.debug.work.add@1": addWork,
@@ -6574,6 +8379,7 @@ CAPABILITIES = {
     "aiBuddy.debug.rule.list@1": describeRules,
     "aiBuddy.debug.rule.add@1": addRule,
     "aiBuddy.debug.rule.change@1": changeRule,
+    "aiBuddy.debug.passive.coverage@1": describePassiveCoverage,
     "aiBuddy.debug.passive.start@1": startPassive,
     "aiBuddy.debug.llm.describe@1": describeLlm,
     "aiBuddy.debug.llm.select@1": selectLlm,
@@ -6601,6 +8407,17 @@ class _TrackedTransaction:
     def __init__(self, transaction, owner: "_TrackedMemory") -> None:
         self._transaction = transaction
         self._owner = owner
+
+    def set(self, address, value):
+        if address.startswith(_INFERENCE_PREFIX) and isinstance(value, dict):
+            value = _compactInference(value)
+            ctx = _INVOCATION.get()
+            if isinstance(ctx, _GuardedContext):
+                try:
+                    ctx.cost["inferenceBytesStaged"] += len(_evidenceBytes(value))
+                except (TypeError, ValueError, OverflowError, RecursionError):
+                    ctx.cost["unmeasuredInferenceWrites"] += 1
+        return self._transaction.set(address, value)
 
     def commit(self):
         result = self._transaction.commit()
@@ -6640,6 +8457,10 @@ class _GuardedContext:
     def __init__(self, ctx) -> None:
         self._ctx = ctx
         self.memory = _TrackedMemory(ctx.memory)
+        self.lexicalIndex = None
+        self.pressure = None
+        self.cost = {"logicalReads": 0, "materialTextBytesRead": 0, "inferenceBytesStaged": 0,
+                         "unmeasuredInferenceWrites": 0}
 
     def __getattr__(self, name):
         return getattr(self._ctx, name)
@@ -6661,6 +8482,7 @@ def _guarded(handler, capabilityId: str, link: HostLink):
 
     def invoke(ctx, payload):
         guarded = _GuardedContext(ctx)
+        guarded.link = link
         clockToken = _INVOCATION.set(guarded)
         first = _ACTIVE.get() is None
         activeToken = _ACTIVE.set(True) if first else None
@@ -6673,6 +8495,10 @@ def _guarded(handler, capabilityId: str, link: HostLink):
                 link.resolve(_load(ctx.memory, _HOST_COMMITTED))
                 link.resolvePrompt(_load(ctx.memory, _PROMPT_COMMITTED))
             result = handler(guarded, payload)
+            if guarded.lexicalIndex is not None:
+                with link.indexLock:
+                    if link.indexGeneration == guarded.indexGeneration:
+                        link.lexicalIndex = guarded.lexicalIndex
             if capabilityId == STEP_CAPABILITY:
                 batch["directive"] = dict(result)
                 if outermost and guarded.memory.committed:
@@ -6691,6 +8517,9 @@ def _guarded(handler, capabilityId: str, link: HostLink):
                     pass
             raise
         finally:
+            if not ctx.inspection:
+                for key, amount in guarded.cost.items():
+                    link.activity[key] += amount
             _INVOCATION.reset(clockToken)
             if first:
                 _ACTIVE.reset(activeToken)
@@ -6728,6 +8557,19 @@ def onLoad(ctx):
     """Registers AI Buddy capabilities, each guarded; returns this run's HostLink as state."""
     bundle = _loadPromptBundle(ctx)
     link = HostLink(ctx.identity.applicationRunId)
+    policy = ctx.config.get("aiBuddy", {})
+    reserve, volume = policy.get("reserveBytes", 0), policy.get("saveVolume")
+    if type(reserve) is not int or reserve < 0:
+        raise ValueError("aiBuddy.reserveBytes must be a nonnegative integer.")
+    if volume is not None and type(volume) is not str:
+        raise ValueError("aiBuddy.saveVolume must be a path string.")
+    link.budgetPolicy = (reserve, volume)
+    link.indexedRetrieval = policy.get("indexedRetrieval", False)
+    if type(link.indexedRetrieval) is not bool and link.indexedRetrieval != "verify":
+        raise ValueError('aiBuddy.indexedRetrieval requires true, false or "verify".')
+    link.proposals = policy.get("stanceProposals", False)
+    if type(link.proposals) is not bool:
+        raise ValueError("aiBuddy.stanceProposals must be boolean.")
     # Restored memory is not available here. onApplicationRun establishes
     # the content revision against the committed marker before execution.
     link.promptBundle = bundle
@@ -6799,6 +8641,8 @@ _MIGRATIONS = {
     "aibuddy.state@2": ("aibuddy.state@3", ("situation",)),
     "aibuddy.state@3": ("aibuddy.state@4", ("game",)),
     "aibuddy.state@4": ("aibuddy.state@5", ("rule",)),
+    "aibuddy.state@5": ("aibuddy.state@6", ()),
+    "aibuddy.state@6": ("aibuddy.state@7", ()),
 }
 
 
@@ -6810,6 +8654,9 @@ def onApplicationLoad(ctx, state):
     Existing records are not rewritten; readers default fields that earlier
     schemas did not have.
     """
+    with state.indexLock:
+        state.indexGeneration += 1
+        state.lexicalIndex = None
     meta = _load(ctx.memory, _META)
     if not isinstance(meta, dict):
         raise RuntimeError(f"Unsupported AI Buddy state: {meta!r}.")
@@ -6837,6 +8684,17 @@ def onApplicationLoad(ctx, state):
 def _recordRestart(ctx) -> None:
     """Records that the application restarted, for the next prompt to state."""
     transaction = ctx.memory.openTransaction()
+    _restoreReview(transaction)
+    # Older saves may contain an answer generated before the final amendment.
+    for work in _openWork(transaction):
+        record = _lastInference(transaction, work)
+        if record and record["state"] in ("prepared", "generated") and not _matchesAttempt(work, record):
+            _supersede(transaction, record, "restored-amendment", _now(None))
+            dispositions = dict(work["inputDispositions"])
+            for key in work["inputExperienceIds"]:
+                if dispositions.get(key, {}).get("state") != "processed":
+                    dispositions[key] = {"state": "pending"}
+            transaction.set(_addressOf(work["id"]), {**work, "inputDispositions": dispositions})
     lifecycle = _lifecycle(transaction)
     notice = {"kind": "restart", "lastSeenAt": lifecycle.get("lastSeenAt")}
     transaction.set(

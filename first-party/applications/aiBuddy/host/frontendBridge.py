@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 12
+# file: first-party/applications/aiBuddy/host/frontendBridge.py ; version: 18
 """Connects the AI Buddy host adapter to the browser frontend channel (frontend.host@0.1.0).
 
 This is the only AI Buddy module that knows the channel API. It turns
@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 __all__ = ["FrontendBridge", "READ_CAPABILITIES", "INTERVENTION_CAPABILITIES"]
 
 READ_CAPABILITIES = frozenset({
+    "aiBuddy.debug.memory.stance@1", "aiBuddy.debug.budget@1", "aiBuddy.debug.passive.coverage@1", "aiBuddy.debug.trail@1",
     "aiBuddy.debug.laboratory.defaults@1", "aiBuddy.debug.laboratory.source@1",
     "aiBuddy.debug.prompt.describe@1", "aiBuddy.debug.prompt.preview@1",
     "aiBuddy.debug.prompt.composer.describe@1", "aiBuddy.debug.prompt.composer.parse@1",
@@ -39,12 +40,12 @@ READ_CAPABILITIES = frozenset({
     "aiBuddy.debug.personality.describe@1", "aiBuddy.game.minesweeper.state@1", "aiBuddy.debug.llm.describe@1",
 })
 INTERVENTION_CAPABILITIES = frozenset({
-    "aiBuddy.debug.laboratory.replay@1",
+    "aiBuddy.debug.laboratory.replay@1", "aiBuddy.debug.laboratory.pack@1",
     "aiBuddy.debug.laboratory.experiment@1", "aiBuddy.debug.laboratory.runSnapshot@1",
     "aiBuddy.debug.work.add@1", "aiBuddy.debug.work.choose@1", "aiBuddy.debug.work.change@1",
     "aiBuddy.debug.situation.change@1", "aiBuddy.debug.game.start@1", "aiBuddy.debug.lifecycle.change@1",
     "aiBuddy.debug.rule.add@1", "aiBuddy.debug.rule.change@1", "aiBuddy.debug.passive.start@1",
-    "aiBuddy.debug.memory.inject@1", "aiBuddy.debug.llm.select@1", "aiBuddy.debug.prompt.reload@1",
+    "aiBuddy.debug.memory.revise@1", "aiBuddy.debug.memory.inject@1", "aiBuddy.debug.llm.select@1", "aiBuddy.debug.prompt.reload@1",
     "aiBuddy.debug.prompt.composer.apply@1", "aiBuddy.debug.prompt.composer.save@1",
     "aiBuddy.debug.prompt.composer.reconcileSave@1",
 })
@@ -279,7 +280,7 @@ class FrontendBridge:
                 raise _Refused("invalid-expectation", "Only {\"pause\": <pauseId>} is understood.")
             pauseId = expect["pause"]
         if target == "aiBuddy.say":
-            loop.submitInput(self._text(arguments, "text"))
+            loop.submitInput(self._text(arguments, "text"), source="browser")
             return {"queued": True}
         if target == "aiBuddy.promptWatch":
             if set(arguments) not in (set(), {"enabled"}) or ("enabled" in arguments and type(arguments["enabled"]) is not bool):

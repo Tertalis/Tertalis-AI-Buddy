@@ -1,86 +1,25 @@
-# AI agent entry point — Tertalis AI Buddy
+# AI Buddy
 
-This repository contains the experimental AI Buddy AppPack, terminal launcher,
-application tests and a complete pinned Tertalis platform source snapshot.
-The adopted platform SHA is recorded in README.md. Do not treat platform
-frontend availability as completed AI Buddy browser UI integration.
+Work on `integration`. Keep changes local until the user explicitly requests publication. Never infer permission to work on `main`.
 
-## Read before working
+## Coordination
 
-1. Read [README.md](README.md) for actual implementation status and
-   [SETUP.md](SETUP.md) for repository-local Windows setup.
-2. Read the canonical
-   [coordination index](https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/index.txt)
-   and
-   [protocol](https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/coordination-protocol.txt).
-3. On that same canonical ref, read
-   `ai-workflow/handoff/ai-buddy-thread.txt`,
-   `ai-workflow/state/ai-buddy.txt`, current assignment and inbox
-   before making an ownership claim or implementation change.
-4. Read relevant current `docs/` and `design/` contracts in
-   `Tertalis/Tertalis` `integration`, but recognize that some historical documents and coordination snapshots
-   still use the earlier Turnix/Actant terminology. They are not
-   necessarily authoritative over newer canonical platform design.
+Use [Tertalis/AI-Workflow on integration](https://github.com/Tertalis/AI-Workflow/tree/integration/ai-workflow) for all operational coordination. At start or resume, follow [the index and its single-profile routing](https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/index.txt) and [the protocol](https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/coordination-protocol.txt), including the start and finish barriers.
 
-## Ownership and compatibility
+Read the current assignment, `state/ai-buddy.txt`, `handoff/ai-buddy-thread.txt` and `mail/ai-buddy/inbox/` under that canonical directory. Check both integration heads and reconcile local unpublished changes. Use the registry for other workstreams. Keep operational mail and registry data out of this repository.
 
-- AI Buddy owns first-party/applications/aiBuddy/ and its application tests
-  under tests/first_party/applications/aiBuddy/. The AppPack and terminal
-  launcher are implemented; the application README documents their behavior.
-- Tertalis owns the shared `backend/`, reusable `first-party/`
-  facilities and platform-facing guarantees.
-- Reusable gaps discovered by application work are routed to the
-  shared Integration workstream rather than patched by creating a
-  competing local platform.
-- A new repository does not establish a new Coordinator or independent
-  inbox. The authoritative file-backed coordination system is on
-  `Tertalis/AI-Workflow`, ref `integration`. A future GitHub-native
-  coordination mirror remains secondary until an approved cutover.
-- Preserve accepted platform revisions until an authorized Integrator
-  has verified a replacement. Do not overwrite shared history,
-  delete branches or perform destructive tests without authorization.
+## Ownership
 
-## Setup and evidence
+- Edit `first-party/applications/aiBuddy/` and `tests/first_party/applications/aiBuddy/` for application work. Keep application prototypes here.
+- Preserve the pinned Tertalis source and shared facilities. Route reusable platform gaps through Integration. Only adopt a replacement verified by an authorized Integrator.
+- Preserve history, branches and existing saves. Use disposable copies for recovery experiments.
 
-From the repository root on Windows:
+## Read what the task needs
 
-```powershell
-.\setup.bat
-.\python-embedded\python.exe -X frozen_modules=off -m pytest tests
-```
+- Use [README.md](README.md) for the platform pin and [the application README](first-party/applications/aiBuddy/README.md) for Buddy behaviour. Verify claims against executable paths and relevant tests.
+- For platform contracts, consult the current [Tertalis design index](https://github.com/Tertalis/Tertalis/blob/integration/design/index.txt), document status and relevant authoritative design or docs. Check actual availability against the pinned source.
+- For Windows setup, use [SETUP.md](SETUP.md). Python 3.15 is required. Root setup prepares platform internals only. Application setup and launch stay application-local.
 
-Root setup prepares platform internals only; pytest tests exercises both
-platform and AI Buddy tests. Root setup must never discover or initialize
-applications. Run AI Buddy with first-party/applications/aiBuddy/run.bat.
-Configure the application-local managed llama.cpp catalog or start an external
-llama-server; see the application README and its managed-cancellation limit.
-AI Buddy requires Python 3.15.
-Report the exact refs, actual tests performed and unverified conditions.
-Follow the canonical coordination handoff/completion protocol.
+## Verification
 
-## Platform documentation authority
-
-For Tertalis platform contracts and design, consult the CURRENT
-`Tertalis/Tertalis` `integration` `design/index.txt` and relevant
-authoritative platform design/docs, because this Application does not carry copied root `design/`
-or `docs/` trees. Retrieve only the
-areas pertinent to the assigned task and its dependencies; do not load
-the entire design corpus by default. Current documentation does NOT
-authorize upgrading this Application's accepted Tertalis source SHA.
-Some existing platform design specifications still reside in `docs/`;
-their relocation to `design/` and future creator/user docs are not
-yet complete. Release-version applicability annotations are future
-work; use exact Git SHAs in current integration reports.
-
-## Shared ai-workflow boundary
-
-Every assistant, implementer, integrator, coordinator and design thread must
-read the current canonical ai-workflow instructions at
-[Tertalis/AI-Workflow integration](https://github.com/Tertalis/AI-Workflow/blob/integration/ai-workflow/index.txt)
-before working. This repository's `ai-workflow/index.txt` is only a local
-routing stub; its `integration` branch is the application's development
-branch, not a coordination authority. All operational inboxes, messages,
-workstream state and repository-location registry are maintained only in
-`Tertalis/AI-Workflow` on `integration`. Do not create a local inbox or rely
-on copied historical mail. For other applications, consult Tertalis's
-canonical registry rather than recording their addresses here.
+The owner runs tests unless they explicitly delegate execution. Author regression cases and perform focused static checks. Report exact refs, checks performed and unverified conditions. Keep local continuation records current. Do not send routine patches or progress reports unless requested.
