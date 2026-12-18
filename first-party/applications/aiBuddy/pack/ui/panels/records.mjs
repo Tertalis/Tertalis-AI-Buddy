@@ -1,7 +1,36 @@
-// file: first-party/applications/aiBuddy/pack/ui/panels/records.mjs ; version: 1
+// file: first-party/applications/aiBuddy/pack/ui/panels/records.mjs ; version: 2
 import {h, replace} from '../dom.mjs';
 import {pretty, recordView} from '../model.mjs';
 import {act} from './common.mjs';
+
+function laboratory(session, record) {
+  if (record.id?.[0] !== 'i' || typeof record.generatedOutput !== 'string'
+      || typeof record.submittedPrompt !== 'string' || !record.submittedPromptSha256) return null;
+  const run = h('button', {}, 'Replay submitted prompt');
+  const status = h('span', {class: 'note'});
+  const result = h('div', {});
+  run.addEventListener('click', async () => {
+    run.disabled = true;
+    replace(result);
+    try {
+      const replay = await act(session, status, 'aiBuddy.intervene', {
+        capability: 'aiBuddy.debug.laboratory.replay@1',
+        payload: {id: record.id, submittedPromptSha256: record.submittedPromptSha256},
+      });
+      replace(result, h('h3', {}, 'Replay output'), h('pre', {}, replay.output),
+        h('details', {}, h('summary', {}, 'Request options (' + replay.optionsSource + ')'),
+          h('pre', {}, replay.options == null ? 'Custom options unavailable' : pretty(replay.options))));
+    } catch { /* act displays the error in this record's status. */ }
+    finally { run.disabled = false; }
+  });
+  return h('div', {}, h('h3', {}, 'Inference Laboratory'),
+    h('div', {}, record.provider + ' / ' + (record.model ?? 'external server default')),
+    h('div', {class: 'note'}, record.replayOptions == null
+      ? 'Request options unavailable. Replay uses current options.'
+      : 'Replay uses recorded request options.'),
+    h('div', {class: 'note'}, 'Runs once. Actions are ignored. Closing this record discards the result.'),
+    h('div', {class: 'row'}, run, status), result);
+}
 
 /**
  * Shows one stored record, loaded on demand from AI Buddy state (aiBuddy.read).
@@ -32,6 +61,7 @@ export function recordViewer(session) {
     replace(body,
       view.meta.length ? h('dl', {}, ...view.meta.flatMap(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])) : null,
       ...view.sections.map(section => [h('h3', {}, section.title), h('pre', {}, section.text)]),
+      laboratory(session, record),
       h('details', {}, h('summary', {}, 'Full record (JSON)'), h('pre', {}, pretty(view.json))));
   }
   return {element, open};

@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 21
+# file: first-party/applications/aiBuddy/pack/codeEntry.py ; version: 22
 """AI Buddy AppPack CodeEntry (materialization Checkpoints A to H, rule-based Minesweeper).
 
 All AI Buddy state lives in the Application's committed Value System root
@@ -4096,6 +4096,7 @@ def executeInference(ctx, payload):
             "generatedAt": generatedAt,
             "submittedPrompt": prompt,
             "submittedPromptSha256": _sha256(prompt),
+            "replayOptions": _replayOptions(settings["providerOptions"]),
             "provider": settings["providerName"],
             "model": model,
             "generatedOutput": result.rawText,
@@ -5130,7 +5131,7 @@ def changeBreakpoint(ctx, payload):
         address = _addressOf(pause["inferenceId"])
         record = _load(ctx.memory, address)
         attemptFields = ("generatedOutput", "rawOutput", "timing", "metrics", "nativeReasoning", "formatError",
-                         "startedAt", "generatedAt", "submittedPrompt", "submittedPromptSha256", "followUp",
+                         "startedAt", "generatedAt", "submittedPrompt", "submittedPromptSha256", "replayOptions", "followUp",
                          "acceptedUnchecked")
         attempts = [*record.get("rejectedAttempts", []), {key: record[key] for key in attemptFields if key in record}]
         cleared = {key: value for key, value in record.items() if key not in (*attemptFields, "formatErrorOutputSha256")}
@@ -5670,6 +5671,55 @@ def confirmHost(ctx, payload):
 # ---------------------------------------------------------------------------
 # Capabilities: developer inspection and intervention
 # ---------------------------------------------------------------------------
+
+
+def _replayOptions(options):
+    """Only store known generation controls in browser-visible records."""
+    allowed = {"temperature", "maxTokens", "timeoutSeconds", "seed", "topP", "topK",
+               "minP", "stop", "reasoningFormat", "reasoningEffort", "chatTemplateKwargs"}
+    if options.keys() - allowed:
+        return None
+    return copy.deepcopy(options)
+
+
+def replayInference(ctx, payload):
+    """Generate once from a stored submission without entering the Buddy cycle."""
+    identifier = _requirePayload(payload, "id")["id"]
+    address = _addressOf(identifier)
+    if identifier[0] != "i" or set(payload) != {"id", "submittedPromptSha256"}:
+        raise ValueError("Replay requires an inference ID and submitted prompt digest.")
+    record = _load(ctx.memory, address) or {}
+    prompt = record.get("submittedPrompt")
+    if (not isinstance(prompt, str) or not isinstance(record.get("generatedOutput"), str)
+            or record.get("submittedPromptSha256") != _sha256(prompt)
+            or payload["submittedPromptSha256"] != record["submittedPromptSha256"]):
+        raise ValueError("Submission unavailable or changed. Reopen the inference.")
+    settings = _settings(ctx)
+    provider = settings["providerName"]
+    model = _selectedModel(ctx, ctx.memory)
+    if record.get("provider") != provider or "model" not in record or record["model"] != model:
+        raise ValueError("Select the original provider and model before replaying.")
+    options = record.get("replayOptions")
+    if options is None:
+        options = settings["providerOptions"]
+    elif record.get("nativeReasoning", {}).get("policy") != settings["nativeReasoning"]:
+        raise ValueError("Restore the original native reasoning policy before replaying.")
+    managed = _managedModels(ctx) is not None
+    if managed:
+        llama = ctx.config["llamaCpp"]
+        entry = llama["models"][model]
+        if settings["nativeReasoning"] == "off" and entry.get("serverReasoning", llama.get("serverReasoning")) == "on":
+            raise ValueError("Selected model explicitly enables server reasoning.")
+        _ensureModel(ctx, provider, model)
+    result = ctx.llm.run(
+        providerName=provider, model=model, providerOptions=copy.deepcopy(options),
+        query=LlmQuery(formatId="text/plain", payload=prompt),
+        streamObserver=lambda event: None,
+        **({"context": FreshContext()} if managed else {}),
+    )
+    return {"id": identifier, "provider": provider, "model": model,
+            "optionsSource": "current" if record.get("replayOptions") is None else "recorded",
+            "options": _replayOptions(options), "output": result.rawText}
 
 
 def describeRecord(ctx, payload):
@@ -6214,6 +6264,7 @@ CAPABILITIES = {
     "aiBuddy.outbox.pending@1": pendingOutbox,
     "aiBuddy.outbox.acknowledge@1": acknowledgeOutbox,
     "aiBuddy.debug.prompt.replace@1": replacePrompt,
+    "aiBuddy.debug.laboratory.replay@1": replayInference,
     "aiBuddy.debug.prompt.describe@1": describePromptConfiguration,
     "aiBuddy.debug.prompt.preview@1": previewPrompt,
     "aiBuddy.debug.prompt.reload@1": reloadPromptConfiguration,

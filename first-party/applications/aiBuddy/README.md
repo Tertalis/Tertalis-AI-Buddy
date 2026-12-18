@@ -299,3 +299,17 @@ schema when loaded.
 
 These tests use a scripted provider: they check orchestration, state and
 persistence, not model behaviour or retrieval quality.
+
+## Inference Laboratory
+
+Open a generated inference in the browser record viewer and choose **Replay
+submitted prompt**. This sends the original submission, including developer
+edits, through the selected provider and model. The replay shares the executor
+and can delay other work. Its raw text (including explicit thinking) stays in
+the viewer. Closing the record discards the display without cancelling the
+request. Buddy never interprets the output or applies its actions.
+
+New records capture supported request options. Older records and requests with
+unrecognized options show a warning before using current settings. A different
+provider or model selection blocks replay. An external server's default model,
+server settings and sampling can change, so outputs may differ.

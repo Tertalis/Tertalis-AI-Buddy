@@ -920,3 +920,26 @@ def test_watch_waits_for_editor_save_reconciliation(makeHarness, engine, tmp_pat
     _wait_prompt_watch(h, lambda status: not status["saveBlocked"] and status["status"] == "watching; disk matches accepted snapshot")
     assert _composer_snapshot(h)["savedOverrides"]["parts"]["introduction"] == "Saved via composer"
     h.driver.promptWatch(False)
+
+
+def test_laboratory_replays_submission_without_consuming_output_pause(makeHarness):
+    response = "<thinking>experiment</thinking><say>ignored</say><remember>ignored</remember>"
+    h = makeHarness(["<say>original</say>", response], settings={"providerOptions": {"temperature": 0.4}})
+    h.driver.setBreakBeforeInference(True)
+    h.run("hello")
+    h.driver.replacePrompt("DEVELOPER EDIT")
+    h.settle()
+    h.driver.continueExecution()
+    h.settle()
+    identifier = h.outputPauses[-1]["inferenceId"]
+    record = h.read("aiBuddy.debug.record.describe@1", {"id": identifier})
+    before = h.state.snapshot()
+    capability = "aiBuddy.debug.laboratory.replay@1"
+    with pytest.raises(ValueError, match="changed"):
+        h.developer(capability, {"id": identifier, "submittedPromptSha256": "stale"})
+    replay = h.developer(capability, {"id": identifier, "submittedPromptSha256": record["submittedPromptSha256"]})
+    assert h.providerPrompts() == ["DEVELOPER EDIT", "DEVELOPER EDIT"]
+    assert replay["output"] == response and replay["optionsSource"] == "recorded"
+    assert replay["options"]["temperature"] == 0.4
+    assert h.state.snapshot() == before
+    assert h.read("aiBuddy.debug.record.describe@1", {"id": identifier}) == record

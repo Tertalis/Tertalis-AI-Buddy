@@ -1,4 +1,4 @@
-# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 16
+# file: first-party/applications/aiBuddy/host/buddyLoop.py ; version: 17
 """Host adapter for an executor-driven AI Buddy run (application-execution step 6).
 
 The platform ApplicationExecutor runs AI Buddy: its declared step
@@ -423,7 +423,8 @@ class BuddyLoop:
         """Submits a developer intervention as a Job; the Future carries its result or error."""
         future: Future = Future()
         try:
-            self._submit("developer", capabilityId, payload, future=future, context={"capabilityId": capabilityId})
+            kind = "laboratory" if capabilityId == "aiBuddy.debug.laboratory.replay@1" else "developer"
+            self._submit(kind, capabilityId, payload, future=future, context={"capabilityId": capabilityId})
         except Exception as error:  # noqa: BLE001 - refused submission (closed, foreign capability).
             future.set_exception(error)
         return future
